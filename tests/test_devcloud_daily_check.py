@@ -91,11 +91,14 @@ def test_environment_retention_distinguishes_local_unknown_and_released_paths(tm
         dict(kept(str(local), None, host_id='local'), action='release-protection'),
         kept(str(local), None, 'environment destroyed', host_id='local'),
     ]
-    ranked = sweep.environment_retention(rows, 'local')['by_bytes']
+    items = []
+    ranked = sweep.environment_retention(rows, 'local', report_items=items)['by_bytes']
     assert [(row['reason'], row['unmeasured']) for row in ranked] == [
         ('unarchived threads', 0), ('different/unknown host', 1)]
     assert ranked[0]['bytes'] > 0
     assert ranked[1]['bytes'] is None
+    assert daily.protection_members({'items': rows, 'retention_items': items}) == {
+        'unarchived threads': {str(local): ranked[0]['bytes']}}
 
 
 @pytest.mark.parametrize('stage', list(daily.STAGES))
@@ -223,6 +226,7 @@ print(json.dumps(dict(id=args[2], projectId=args[4], execution=dict(mode="agent"
     ['dirty working tree (including untracked)'] * 3,
     ['unpushed refs and no personal or internal remote'] * 3,
     ['process 10 cwd', 'process 11 cwd', 'process 12 cwd'],
+    ['process 10', 'process 11', 'process 12'],
 ])
 @pytest.mark.parametrize('scenario', ['growth', 'flat', 'small', 'missing', 'partial', 'unmeasured'])
 def test_normal_protection_only_alerts_on_valid_three_day_growth(reasons, scenario):
@@ -234,9 +238,8 @@ def test_normal_protection_only_alerts_on_valid_three_day_growth(reasons, scenar
         sizes[-1] -= 1
     reports = {}
     for day, reason, size in zip(DAYS, reasons, sizes):
-        rows = [kept('/data/big', size, reason=reason)]
-        if day == DAYS[1] and scenario == 'unmeasured':
-            rows.append(kept('/data/unknown', None, reason=reason))
+        rows = [kept('/data/big', None if day == DAYS[1] and scenario == 'unmeasured' else size,
+                     reason=reason)]
         reports[(stage, day)] = dict(complete=(scenario != 'partial' or day != DAYS[1]),
                                      items=rows, summary=sweep.summarize(rows))
     if scenario == 'missing':
@@ -331,3 +334,102 @@ def test_bb_storage_rescan_rejects_stale_report():
         return {'report': {'hostId': 'local', 'scannedAt': 1}, 'scan': {'state': 'idle'}}
     with pytest.raises(ValueError, match='no fresh'):
         storage.fresh_report(call, 'local')
+
+
+@pytest.mark.parametrize('grow', [False, True])
+def test_protection_growth_uses_only_shared_members(grow):
+    reports = {}
+    for i, day in enumerate(DAYS):
+        rows = [kept('/data/stable', (20 + i * 2 * grow) * GIB, reason='BB project source')]
+        if i == 0:
+            rows.append(kept('/data/removed', GIB, reason='BB project source'))
+        for j in range(i):
+            rows.append(kept(f'/data/added-{j}', 10 * GIB, reason='BB project source'))
+        reports[('clones', day)] = dict(complete=True, items=rows, summary=sweep.summarize(rows))
+    report = daily.assess(DAYS, {day: day for day in DAYS}, reports, [{}, {}, {}])
+    changes = report['stages']['clones']['retention_membership_changes']
+    assert changes[0]['added'] == ['/data/added-0']
+    assert changes[0]['removed'] == ['/data/removed']
+    if grow:
+        alert, = report['alerts']
+        assert alert['bytes_by_day'] == [20 * GIB, 22 * GIB, 24 * GIB]
+        assert alert['largest_paths'] == [dict(path='/data/stable', bytes=24 * GIB, growth_bytes=4 * GIB)]
+    else:
+        assert report['alerts'] == []
+
+
+@pytest.mark.parametrize('status', ['preview', 'ready', 'checkout', 'cwd', 'exe', 'argv',
+                                    'relative-argv', 'bare-argv', 'environment', 'pid', 'port',
+                                    'broker-port', 'late-start', 'unknown'])
+def test_dev_instance_only_removes_one_proven_inactive_named_target(tmp_path, monkeypatch, status):
+    storage = load(SCRIPTS / 'bb_storage_maintenance.py')
+    monkeypatch.setenv('HOME', str(tmp_path))
+    instance = tmp_path / '.bb-dev' / 'instance'
+    instance.mkdir(parents=True)
+    source = tmp_path / 'checkout'
+    proc = tmp_path / 'proc'
+    live = proc / '123'
+    live.mkdir(parents=True)
+    if status == 'checkout':
+        source.mkdir()
+    if status in ('cwd', 'exe'):
+        (live / status).symlink_to(instance / 'entry')
+    if status == 'argv':
+        (live / 'cmdline').write_bytes(b'node\0--data-dir=' + os.fsencode(instance) + b'\0')
+    if status == 'relative-argv':
+        (live / 'cwd').symlink_to(tmp_path)
+        (live / 'cmdline').write_bytes(b'node\0--data-dir=./.bb-dev/instance\0')
+    if status in ('bare-argv', 'environment'):
+        (live / 'cwd').symlink_to(instance.parent)
+        args = b'node\0--data-dir\0instance\0' if status == 'bare-argv' else b'node\0'
+        (live / 'cmdline').write_bytes(args)
+    if status == 'environment':
+        (live / 'environ').write_bytes(b'BB_DATA_DIR=instance\0')
+    if status == 'pid':
+        (instance / 'server.pid').write_text('123')
+    if status == 'port':
+        (instance / 'bb-app-runtime.json').write_text(json.dumps(
+            {'pid': 456, 'serverUrl': 'http://localhost:12345'}))
+    if status == 'broker-port':
+        (instance / 'desktop-browser-broker.json').write_text(json.dumps(
+            {'serverUrl': 'http://localhost:12345', 'url': 'ws://localhost:12346/desktop-browser'}))
+    if status in ('port', 'broker-port'):
+        monkeypatch.setattr(storage.subprocess, 'run', lambda *args, **kw:
+                            subprocess.CompletedProcess([], 0, 'tcp LISTEN 0 5 127.0.0.1:12345 0.0.0.0:*\n'))
+    guard = storage.instance_in_use
+    def probe(path, source):
+        result = guard(path, source, proc)
+        if status == 'late-start' and result is None:
+            (live / 'cmdline').write_bytes(b'node\0--data-dir=' + os.fsencode(instance) + b'\0')
+        return result
+    monkeypatch.setattr(storage, 'instance_in_use', probe)
+    calls = []
+    def call(*args):
+        calls.append(args)
+        assert args == ('storage', 'remove-dev-instances', '--machine', 'host', '--instance', 'instance', '--yes')
+        instance.rmdir()
+        return dict(removedCount=1, removedBytes=4096, stoppedProcessCount=0)
+    entry = dict(name=instance.name, current=False, running=False, sourcePath=str(source),
+                 sourcePathState='unknown' if status == 'unknown' else 'missing', sizeBytes=4096)
+    action = dict(result='preview' if status == 'preview' else 'no measured candidates')
+    storage.remove_developer_instances(call, 'host', dict(path=str(instance.parent), entries=[entry]),
+                                       action, status != 'preview')
+    assert len(calls) == (1 if status == 'ready' else 0)
+    assert instance.exists() == (status != 'ready')
+    assert action['removed_count'] == (1 if status == 'ready' else 0)
+    assert action['removed_bytes'] == (4096 if status == 'ready' else 0)
+    if status == 'ready':
+        assert action['result'] == 'removed'
+    elif status == 'preview':
+        assert action['instances'][0]['result'] == 'ready'
+    elif status != 'unknown':
+        assert action['result'] == 'deferred'
+
+
+def test_dev_instance_keeps_process_in_deleted_checkout_via_tmp_alias(tmp_path, monkeypatch):
+    storage = load(SCRIPTS / 'bb_storage_maintenance.py')
+    monkeypatch.setattr(Path, 'samefile', lambda self, other: True)
+    process = tmp_path / 'proc' / '123'
+    process.mkdir(parents=True)
+    (process / 'cwd').symlink_to('/data/system-tmp/vanished/subdir (deleted)')
+    assert '123 cwd' in storage.instance_in_use(tmp_path / 'instance', Path('/tmp/vanished'), process.parent)

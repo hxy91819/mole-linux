@@ -3018,7 +3018,7 @@ def retention_ranking(rows):
             'by_count': [{'reason': row['reason'], 'count': row['count']} for row in by_count]}
 
 
-def environment_retention(rows, host):
+def environment_retention(rows, host, *, report_items=None):
     # This is a reporting view only: a release/refusal hands the path to Git.
     measured = []
     until = min(time.monotonic() + 20, DEADLINE - 5)
@@ -3047,6 +3047,9 @@ def environment_retention(rows, host):
             row['bytes'] = size(path)
     with cf.ThreadPoolExecutor(8) as pool:
         list(pool.map(measure, measured))
+    if report_items is not None:
+        report_items.extend({key: row[key] for key in ('action', 'path', 'reason', 'bytes')}
+                            for row in measured)
     return retention_ranking(measured)
 
 
@@ -3244,10 +3247,11 @@ def bb_environment_main(argv=None):
         except Exception as exc: error = ws.failure_text(exc)
         error = error or ('; '.join(failures) if failures else None)
         if time.monotonic() >= DEADLINE: error = error or 'time budget reached'
-        retention = environment_retention(rows, host) if host is not None else retention_ranking([])
+        retention_items = []
+        retention = environment_retention(rows, host, report_items=retention_items) if host is not None else retention_ranking([])
         report = dict(schema_version=1, policy='bb-environments', bb_cli=os.environ.get('BB_CLI'), mode='execute' if args.execute else 'dry-run',
                       timestamp=stamp,invocation_id=os.environ.get('INVOCATION_ID'),complete=not bool(error),error=error,failures=failures,items=rows,
-                      summary={'retention': retention},
+                      summary={'retention': retention}, retention_items=retention_items,
                       timings={'total_seconds':round(time.monotonic()-started,3)},output=str(output))
         with open(output,'w',opener=lambda p,flags:os.open(p,flags,0o600)) as handle: json.dump(report,handle,ensure_ascii=True,indent=2)
         for row in rows: persist(log,row)

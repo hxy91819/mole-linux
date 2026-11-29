@@ -124,53 +124,61 @@ def retention_class(reason):
 
 def stable_reason(reason):
     # PIDs are evidence, not bucket identities across dates.
-    return re.sub(r'^process \d+ ', 'live process ', reason)
+    return re.sub(r'^process \d+(?= |$)', 'live process', reason)
 
 
-def protection_totals(ranking):
-    totals = {}
-    for bucket in ranking['by_bytes']:
-        if retention_class(bucket['reason']) != 'protection':
+def protection_members(report):
+    groups = {}
+    rows = report.get('retention_items', report.get('items', []))
+    for row in rows:
+        if row.get('result', row.get('action')) not in ('keep', 'kept') or not row.get('path'):
             continue
-        key = stable_reason(bucket['reason'])
-        size = bucket.get('bytes')
-        if type(size) is not int or bucket.get('unmeasured', 0):
-            totals[key] = None
-        elif totals.get(key, 0) is not None:
-            totals[key] = totals.get(key, 0) + size
-    return totals
+        reason = row.get('reason', 'unknown').split(':', 1)[0].strip()[:80]
+        if retention_class(reason) != 'protection':
+            continue
+        members = groups.setdefault(stable_reason(reason), {})
+        path = os.path.normpath(row['path'])
+        size = row.get('bytes')
+        members[path] = (max(size, members.get(path, 0))
+                         if type(size) is int and members.get(path, 0) is not None else None)
+    return groups
 
 
-def retention_alerts(stage, ranking, history, usable):
+def retention_alerts(stage, ranking, history, usable, changes):
     if not ranking:
         return []
-    samples = []
-    for report, ok in zip(history, usable):
-        prior = report.get('summary', {}).get('retention') if ok else None
-        samples.append(protection_totals(prior) if prior else {})
-    alerts, emitted = [], set()
-    for bucket in ranking['by_bytes']:
-        reason = bucket['reason']
-        category = retention_class(reason)
-        if category == 'evidence-gap':
-            if bucket['bytes'] is not None and bucket['bytes'] > THRESHOLD:
-                alerts.append(dict(stage=stage, kind='retention_over_20_gib', **bucket))
-        if category != 'protection':
+    alerts = [dict(stage=stage, kind='retention_over_20_gib', **bucket)
+              for bucket in ranking['by_bytes'] if retention_class(bucket['reason']) == 'evidence-gap'
+              and bucket['bytes'] is not None and bucket['bytes'] > THRESHOLD]
+    samples = [protection_members(report) if ok else {} for report, ok in zip(history, usable)]
+    for i in range(1, len(samples)):
+        if not (usable[i - 1] and usable[i]):
             continue
-        key = stable_reason(reason)
-        if key in emitted:
+        for reason in sorted(samples[i - 1].keys() | samples[i].keys()):
+            before = samples[i - 1].get(reason, {}).keys()
+            after = samples[i].get(reason, {}).keys()
+            if before != after:
+                changes.append(dict(reason=reason, sample_index=i, added=sorted(after - before),
+                                    removed=sorted(before - after)))
+    if not all(usable):
+        return alerts
+    for reason in sorted(samples[-1]):
+        groups = [sample.get(reason, {}) for sample in samples]
+        common = groups[0].keys() & groups[1].keys() & groups[2].keys()
+        if not common or any(group[path] is None for group in groups for path in common):
             continue
-        emitted.add(key)
-        sizes = [sample.get(key) for sample in samples]
-        if (all(type(size) is int for size in sizes) and sizes[0] < sizes[1] < sizes[2]
-                and sizes[2] - sizes[0] >= GROWTH_THRESHOLD):
-            current = [row for row in ranking['by_bytes'] if stable_reason(row['reason']) == key]
-            paths = sorted((path for row in current for path in row['largest_paths']),
-                           key=lambda path: (-path['bytes'], path['path']))
+        # One fixed set of outer paths across all days avoids counting nested
+        # worktrees twice and keeps a newly added parent from masking growth.
+        paths = [path for path in common if not any(str(parent) in common for parent in Path(path).parents)]
+        sizes = [sum(group[path] for path in paths) for group in groups]
+        if sizes[0] < sizes[1] < sizes[2] and sizes[2] - sizes[0] >= GROWTH_THRESHOLD:
+            growth = [dict(path=path, bytes=groups[-1][path], growth_bytes=groups[-1][path] - groups[0][path])
+                      for path in paths if groups[-1][path] > groups[0][path]]
+            growth.sort(key=lambda row: (-row['growth_bytes'], row['path']))
             alerts.append(dict(stage=stage, kind='retention_protection_continuous_growth',
-                               reason=key, bytes=sizes[-1], count=sum(row['count'] for row in current),
-                               unmeasured=0, largest_paths=paths[:5],
-                               bytes_by_day=sizes, growth_total_bytes=sizes[-1] - sizes[0]))
+                               reason=reason, bytes=sizes[-1], count=len(paths), unmeasured=0,
+                               largest_paths=growth[:5], bytes_by_day=sizes,
+                               growth_total_bytes=sizes[-1] - sizes[0]))
     return alerts
 
 
@@ -183,7 +191,10 @@ def assess(days, invocations, reports, samples):
         ranking = latest.get('summary', {}).get('retention') if latest else None
         stages[stage] = status = {'report': latest.get('output') if latest else None,
                                   'complete': usable[-1], 'retention': ranking}
-        alerts.extend(retention_alerts(stage, ranking, history, usable))
+        status["retention_membership_changes"] = changes = []
+        alerts.extend(retention_alerts(stage, ranking, history, usable, changes))
+        for change in changes:
+            change["day"] = days[change.pop("sample_index")].isoformat()
         if stage == 'bb-environments':
             continue
         removed = [sum(row.get('result') == 'removed' for row in report['items']) if ok else None
