@@ -18,7 +18,7 @@
 | 增长计量 | `auto_u4kos3to-di` | `0 7 * * *` | `/usr/bin/python3 -I <snap>/storage_growth_measure.py` | 900 秒 |
 
 均用 bash 启动脚本 exec 上述命令；OpenCraft 工作目录为 `/data/code/opencraft`，其余为 `/var/tmp`。水位只调用既有任务：/data 对应
-Docker、全盘 Git 清理、pnpm 与 clean-tmp `/data/system-tmp`，/ 对应 Go 缓存修剪与 clean-tmp `/var/tmp`；旧 tmp clone ID 已停用、保存为空操作，从现行水位派发移除。
+Docker、全盘 Git 清理、pnpm 与 clean-tmp `/data/system-tmp`，/ 对应 Go/Bazel 缓存修剪与 clean-tmp `/var/tmp`；旧 tmp clone ID 已停用、保存为空操作，从现行水位派发移除。
 首次越线、级别升高或两小时冷却结束才触发并打印一行简报；正常/冷却完全静默（skipped）。
 运行查询 unknown 跳过并在简报注明。`--dry-run` 只打印计划，不查 BB、不写状态、不启动清理。
 状态在系统盘 `/var/lib/devcloud-storage-upkeep/watermark.json`，清理派发后、通知之前保存，
@@ -80,15 +80,21 @@ python3 -m pytest tests/test_devcloud_storage_upkeep.py -q
 维护脚本任务都属于 project `proj_8d3wrcajxn`，时区 `Asia/Shanghai`。
 它们跑的是 `/data/tools/devcloud-storage-upkeep/releases/<sha16>/` 下的不可变副本，
 不是仓库工作区。`<sha16>` 是 `manifest.json` 规范化内容 sha256 的前 16 位；
-Docker 使用快照 `eb8e04dc868e51f1`，Go 缓存修剪使用快照 `6117b7833a6f3773`；pnpm 使用 `8c2d819edb14ca13`。
+Docker 使用快照 `eb8e04dc868e51f1`，Go/Bazel 缓存修剪使用快照 `714a8d80278f17b8`；pnpm 使用 `8c2d819edb14ca13`。
 
 | 任务 | ID | 时间 | 工作目录 | 命令 | 无动作时 |
 |---|---|---|---|---|---|
 | Docker 残留 | `auto_1ih1erjpbqo` | 每小时第 7 分 | `/var/tmp` | `${PY} -I <snap>/docker_leftovers.py --execute --quiet` | `skipped`，exit 0 |
-| Go 缓存修剪 | `auto_vad6yvkpdeq` | 每小时第 37 分 | `/var/tmp` | `${PY} -I <snap>/go_cache_trim.py --execute --quiet` | `skipped`，exit 0 |
+| Go/Bazel 缓存修剪 | `auto_vad6yvkpdeq` | 每小时第 37 分 | `/var/tmp` | `${PY} -I <snap>/go_cache_trim.py --execute --quiet` | Go 旧缓存与失效 Bazel output base；`skipped`，exit 0 |
 | BB环境→linked→独立clone | `auto_hukidoavox0` | 每天 06:30 | `/var/tmp` | `bash <git-snap>/git_tree_sweep_run.sh --execute` | 输出异步报告位置；实际结果以完整JSON/JSONL为准 |
 | 旧 tmp 独立 clone | `auto_3jiqtmzreq8` | 已停用 | `/var/tmp` | 保留历史记录；新统一入口覆盖其范围 | enabled=false |
 | pnpm store prune | `auto_yfr5p14dvnc` | 周日 05:30 | `/data/code/mole-linux` | `${PY} -I <store-snap>/pnpm_store_prune.py --execute --quiet` | `skipped`，exit 0 |
+
+Go/Bazel 缓存任务自动发现 `~/.cache/bazel/_bazel_*` 和 XDG 缓存目录下的同类根。
+使用自定义 `--output_user_root` 的构建，把该根作为 `--bazel-output-user-root <绝对路径>`
+传给同一修剪任务，可重复指定；无须逐个登记 output base。只有 `DO_NOT_BUILD_HERE` 指向的工作区
+已不存在才进入预演；执行用 Bazel 的 `lock` 文件锁及宿主进程检查复核，只有可识别的孤儿 worker 可停止。
+运行预演时去掉 `--execute --quiet`。系统盘低水位仍由同一个 automation ID 触发。
 
 Docker 小时任务执行时最多等维护总锁 60 秒，锁忙超时明确输出未执行和缓存上限未检查，
 不再把锁饥饿伪装为零回收。prune 后读取 Docker Build Cache 总量，超过 10GB 或测量未知
@@ -255,7 +261,7 @@ linked 删除恢复时从报告 urls/object/归档 ref `git fetch <url> <ref>` �
 恢复原始 SHA 的证据必须在删除前落账，不能仅记录成功的 installer/命令输出。
 
 水位快照包含 `storage_watermark_brake.py` 和 `clean_tmp_runner.py`，计量快照包含
-`storage_growth_measure.py` 与 `storage_growth_fingerprints.md`，Go 修剪快照包含 `go_cache_trim.py`，Cursor SDK 会话清理快照包含 `cursor_session_sweep.mjs`。
+`storage_growth_measure.py` 与 `storage_growth_fingerprints.md`，Go/Bazel 修剪快照包含 `go_cache_trim.py`，Cursor SDK 会话清理快照包含 `cursor_session_sweep.mjs`。
 各快照附 manifest（每文件 sha256/mode），目录名为 **manifest 文件实际字节** sha256 前 16 位。
 文件 `0444`、目录 `0555`；Python 入口都以 `python3 -I` 跑 `--help`，复算哈希并确认无 pycache，
 发布前从 storage-rules 的 `growth-fingerprints` 标记段生成同目录指纹副本，测试核对两份表一致；

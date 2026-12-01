@@ -8,6 +8,10 @@
 
 ## 保护规则的证据
 
+Bazel output base 只在自身 `DO_NOT_BUILD_HERE` 指向的工作区已不存在、且该 output base
+没有 Bazel server 或 worker 进程时清理；孤儿 worker 先结束，再对该 base 提权写权限删除。
+这是防止删除仍被构建使用的 output base；`cache` 和 `install` 保留，未知来源不处理。
+
 BB 开发实例优先用 BB 存储盘点确认归属。仅对 checkout 已确认不存在、且无 cwd/exe/argv、
 PID 或监听端口证据的非当前实例执行 named 删除，防止误删仍可用的开发数据或停止活进程。
 来源未知的实例单列保留；不使用可能停止进程的批量删除。

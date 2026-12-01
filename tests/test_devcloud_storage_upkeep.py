@@ -4,6 +4,7 @@ Run: python3 -m pytest tests/test_devcloud_storage_upkeep.py -q
 Builds throwaway repos with a local bare remote; never touches /data/code or a real remote.
 """
 
+import argparse
 import contextlib
 import importlib.util
 import io
@@ -16,6 +17,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+import pytest
 
 
 SPEC = importlib.util.spec_from_file_location(
@@ -1228,11 +1230,50 @@ trim = _load_go_cache_trim()
 README_LINE = 'This directory holds cached build artifacts from the Go build system.\n'
 
 
+@pytest.mark.parametrize('case', ['preview', 'orphan', 'server', 'workspace'])
+def test_bazel_cache_trim(tmp_path, monkeypatch, case):
+    root = tmp_path / 'custom-user-root'
+    base = root / 'output'
+    (base / 'readonly').mkdir(parents=True)
+    (base / 'readonly').chmod(0o500)
+    (root / 'cache').mkdir()
+    (root / 'install').mkdir()
+    source = tmp_path / 'workspace'
+    (base / 'DO_NOT_BUILD_HERE').write_text(str(source))
+    if case == 'workspace':
+        source.mkdir()
+    proc = tmp_path / 'proc'
+    process = proc / '123'
+    (process / 'fd').mkdir(parents=True)
+    cmdline = b'java\0--output_base=' + os.fsencode(base) if case == 'server' else b'worker\0--persistent_worker'
+    (process / 'cmdline').write_bytes(cmdline)
+    (process / 'stat').write_text('123 (cmd) S 1 ' + '0 ' * 18)
+    (process / 'maps').touch()
+    (process / 'cwd').symlink_to(base)
+    (process / 'exe').symlink_to('/bin/java' if case == 'server' else '/bin/worker')
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    probe = trim.bazel_processes
+    monkeypatch.setattr(trim, 'bazel_processes', lambda base: probe(base, proc))
+    stopped = []
+    def stop(workers):
+        stopped.extend(workers)
+        (process / 'stat').unlink()
+    monkeypatch.setattr(trim, 'stop_bazel_workers', stop)
+    args = argparse.Namespace(execute=case != 'preview', bazel_output_user_root=[str(root)])
+    assert trim.trim_bazel(args) == (1 if case == 'server' else 0)
+    assert base.exists() == (case != 'orphan')
+    assert [pid for pid, _ in stopped] == ([123] if case == 'orphan' else [])
+    assert (root / 'cache').is_dir() and (root / 'install').is_dir()
+
+
 class GoCacheTrimTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='go-cache-trim-', dir='/var/tmp')
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
+        bazel_patch = mock.patch.object(trim, 'bazel_candidates', return_value=[])
+        bazel_patch.start(); self.addCleanup(bazel_patch.stop)
         self.cache = root / 'gocache'
         self.cache.mkdir()
         lint_patch = mock.patch.object(trim, 'lint_cache_directory', lambda: str(root / 'absent-lint'), create=True)
@@ -1367,7 +1408,6 @@ if __name__ == '__main__':
 
 
 # New owner 2026-11-14 maintenance surfaces. External services are fakes.
-import pytest
 
 
 def load_upkeep(name):
