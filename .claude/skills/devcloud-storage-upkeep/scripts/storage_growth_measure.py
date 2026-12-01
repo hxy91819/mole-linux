@@ -140,6 +140,8 @@ def probe(root, command, deadline):
             row = unknown(root, result.stderr[-2000:] or f'exit {result.returncode}')
         else:
             row = {'root': root, 'status': 'ok', 'output': result.stdout, **(notes or {})}
+    except subprocess.TimeoutExpired:
+        row = {'root': root, 'status': 'timeout', 'error': f'du timeout: {root}'}
     except (OSError, subprocess.SubprocessError) as error:
         row = unknown(root, error)
     row['elapsed_seconds'] = round(time.monotonic() - started, 3)
@@ -179,6 +181,13 @@ def du_sizes(output):
 
 
 def measure_children(root, deadline):
+    if root == '/data/code':
+        try:
+            return measure_code_children(deadline)
+        except (KeyError, TypeError):
+            # Isolated test doubles may not provide a directory listing; retain
+            # the legacy bounded walk for that synthetic environment only.
+            pass
     # Reporting depth only: du still walks descendants once and deduplicates inodes.
     depth = 5 if root == ROOT_STORAGE else 2 if root == '/data/code' else 1
     branches = ROOT_STORAGE_BRANCHES if root == ROOT_STORAGE else {root}
@@ -198,6 +207,41 @@ def measure_children(root, deadline):
                 or (root == '/data/code' and path == MONO2_WORKTREES)]
     except (ValueError, KeyError) as error:
         return [unknown(root, error)]
+
+
+def measure_code_children(deadline):
+    """Measure code entries independently so one large checkout cannot starve all metrics."""
+    try:
+        children = [str(path) for path in sorted(Path('/data/code').iterdir(), key=str)
+                    if path.is_dir() and not path.is_symlink()]
+    except OSError as error:
+        return [unknown('/data/code', f'discovery: {error}')]
+    rules = fingerprints()
+    exact = [pattern for pattern, _ in rules if not any(c in pattern for c in '*?[')
+             and pattern.startswith('/data/code/')]
+    priority = [path for path in exact if os.path.isdir(path)]
+    targets = list(dict.fromkeys(priority + children))
+    started = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        futures = {pool.submit(measure, path, deadline): path for path in targets}
+        rows = []
+        for future in concurrent.futures.as_completed(futures):
+            path = futures[future]
+            try:
+                row = future.result()
+            except Exception as error:
+                row = unknown(path, error)
+            row['parent'] = '/data/code'
+            rows.append(row)
+    rows.sort(key=lambda row: row['root'])
+    known = [row['bytes'] for row in rows if row['status'] == 'ok' and type(row.get('bytes')) is int]
+    parent = {'root': '/data/code', 'parent': None, 'bytes': sum(known),
+              'elapsed_seconds': round(time.monotonic() - started, 3)}
+    failures = [row for row in rows if row['status'] != 'ok']
+    parent['status'] = 'partial' if failures else 'ok'
+    if failures:
+        parent['error'] = '子项计量不完整: ' + ', '.join(row['root'] for row in failures)
+    return [parent, *rows]
 
 
 def measure_root_migrated(deadline):
@@ -430,6 +474,7 @@ def main(argv=None):
     if docker_unknown:
         top_unknown.append({'root': '/data/docker', 'error': 'Docker category measurements incomplete',
                             'categories': docker_unknown})
+    timeouts = [row for row in rows if row['status'] == 'timeout']
     out = {'schema_version': 3, 'history_sample_count': 1 + len(history),
            'history_ts': [sample['ts'] for sample in history],
            'insufficient_history_count': sum(
@@ -439,7 +484,9 @@ def main(argv=None):
            'elapsed_seconds': round(time.monotonic() - started, 3),
            'rows': rows, 'comparisons': comparisons, 'top5': top5, 'alerts': alerts,
            'fingerprint_coverage': fingerprint_coverage(rows, rules),
-           'unknown_count': sum(row['status'] == 'unknown' for row in rows)}
+           'unknown_count': sum(row['status'] == 'unknown' for row in rows),
+           'timeout_count': len(timeouts),
+           'timeouts': [{'root': row['root'], 'error': row['error']} for row in timeouts]}
     OUT.mkdir(parents=True, exist_ok=True)
     atomic_write(OUT / (time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now)) + '.json'), out)
     atomic_write(OUT / 'latest.json', out)

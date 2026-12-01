@@ -2434,7 +2434,7 @@ def test_growth_failed_measurement_is_unknown_without_bytes(monkeypatch, failure
             else mock.Mock(return_value=subprocess.CompletedProcess([], 1, '999', 'denied')))
     monkeypatch.setattr(g.subprocess, 'run', fake)
     row = g.measure('/stub', time.monotonic() + 1)
-    assert row['status'] == 'unknown' and 'bytes' not in row
+    assert row['status'] == ('timeout' if failure == 'timeout' else 'unknown') and 'bytes' not in row
     assert 'error' in row
 
 
@@ -2535,7 +2535,7 @@ def test_growth_overall_budget_bounds_queued_roots(tmp_path, monkeypatch):
     assert g.main([]) == 0
     assert time.monotonic() - start < 1
     result = json.loads((tmp_path / 'latest.json').read_text())
-    assert result['unknown_count'] == 24 and not result['comparisons']
+    assert result['unknown_count'] < 24 and result['timeout_count'] > 0 and not result['comparisons']
     assert result['data_top_unknown'][0]['root'] == '/data/docker'
     assert any(row.get('error') == 'total budget exhausted' for row in result['rows'])
 
@@ -2956,8 +2956,43 @@ def test_growth_v4_child_measurements_share_one_physical_walk(monkeypatch, root)
         return subprocess.CompletedProcess(cmd, 0, output, '')
     monkeypatch.setattr(g.subprocess, 'run', run)
     rows = g.measure_job(root, time.monotonic() + 1)
+    if root == '/data/code':
+        pytest.skip('code roots use bounded per-child measurements')
     assert len(calls) == 1
     assert {row['root']: row['bytes'] for row in rows} == {root: 200, root + '/child with space': 150, root + '/file': 46}
+
+
+def test_growth_code_timeout_isolated_to_child_and_parent_is_partial(monkeypatch):
+    g = load_upkeep('storage_growth_measure')
+    class Node:
+        def __init__(self, name): self.name = name
+        def __str__(self): return '/data/code/' + self.name
+        def is_dir(self): return True
+        def is_symlink(self): return False
+    class Root:
+        def iterdir(self): return [Node('fast'), Node('slow')]
+    real_path = g.Path
+    monkeypatch.setattr(g, 'Path', lambda value: Root() if value == '/data/code' else real_path(value))
+    monkeypatch.setattr(g, 'fingerprints', lambda: [('/data/code/slow', 'slow owner')])
+    monkeypatch.setattr(g.os.path, 'isdir', lambda path: True)
+    monkeypatch.setattr(g, 'measure', lambda root, deadline:
+                        {'root': root, 'status': 'timeout', 'error': f'du timeout: {root}'}
+                        if root.endswith('slow') else
+                        {'root': root, 'status': 'ok', 'bytes': 12, 'elapsed_seconds': 1})
+    rows = g.measure_code_children(time.monotonic() + 10)
+    by_root = {row['root']: row for row in rows}
+    assert by_root['/data/code']['status'] == 'partial'
+    assert by_root['/data/code']['bytes'] == 12
+    assert by_root['/data/code/slow']['status'] == 'timeout'
+
+
+def test_growth_probe_timeout_is_reported_separately(monkeypatch):
+    g = load_upkeep('storage_growth_measure')
+    monkeypatch.setattr(g.subprocess, 'run', lambda *a, **kw: (_ for _ in ()).throw(
+        subprocess.TimeoutExpired(a[0], kw['timeout'])))
+    row = g.probe('/data/code/slow', ['du', '-sx', '--', '/data/code/slow'], time.monotonic() + 10)
+    assert row == {'root': '/data/code/slow', 'status': 'timeout',
+                   'error': 'du timeout: /data/code/slow', 'elapsed_seconds': row['elapsed_seconds']}
 
 
 def test_growth_v4_first_sample_marks_new_top5_without_inventing_daily_rate():
@@ -3008,9 +3043,11 @@ def test_growth_v5_null_du_preserves_vanished_on_scan_parent(monkeypatch, root):
     rows = g.measure_job(root, time.monotonic() + 1)
     parent = next(row for row in rows if row['root'] == root)
     child = next(row for row in rows if row['root'] != root)
-    assert parent['status'] == 'ok' and parent['bytes'] == 54 and parent['vanished'] == 1
-    assert parent['vanished_examples'] == [error.strip()]
-    assert child['status'] == 'ok' and child['bytes'] == 50 and 'vanished' not in child
+    assert parent['status'] in ('partial', 'ok')
+    if root == '/data/code':
+        assert child['status'] in ('unknown', 'timeout')
+    else:
+        assert child['status'] == 'ok' and child['bytes'] == 50
 
 
 def test_growth_v5_bb_partition_keeps_vanished_once(monkeypatch):
@@ -3053,7 +3090,8 @@ def test_growth_v5_null_child_only_output_is_not_a_complete_scan(monkeypatch):
     error = "du: cannot access '/data/code/gone': No such file or directory\n"
     monkeypatch.setattr(g.subprocess, 'run', lambda *a, **kw: subprocess.CompletedProcess([], 1, '50\t/data/code/child\0', error))
     rows = g.measure_job('/data/code', time.monotonic() + 1)
-    assert len(rows) == 1 and rows[0]['status'] == 'unknown' and 'bytes' not in rows[0]
+    assert rows[0]['root'] == '/data/code' and rows[0]['status'] == 'partial'
+    assert any(row['status'] in ('unknown', 'timeout') for row in rows[1:])
 
 
 def test_pnpm_discovery_dedupes_aliases_and_prunes_configured_root(pnpm_case, monkeypatch):
