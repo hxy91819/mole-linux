@@ -2984,37 +2984,58 @@ def test_growth_v4_registered_new_child_is_top5_only(tmp_path, monkeypatch):
     assert not data['alerts']
 
 
-@pytest.mark.parametrize('root', ['/data/code', '/root/.cache'])
-def test_growth_v4_child_measurements_share_one_physical_walk(monkeypatch, root):
+def test_growth_v4_cache_measurements_share_one_physical_walk(monkeypatch):
     g = load_upkeep('storage_growth_measure')
+    root = '/root/.cache'
     output = f'150\t{root}/child with space\0' + f'140\t{root}/child with space/nested\0' + f'46\t{root}/file\0' + f'200\t{root}\0'
     calls = []
     def run(cmd, **kw):
         calls.append(cmd)
         assert cmd[:2] == ['ionice', '-c3']
-        assert ('--max-depth=2' if root == '/data/code' else '--max-depth=1') in cmd and '--null' in cmd
+        assert '--max-depth=1' in cmd and '--null' in cmd
         return subprocess.CompletedProcess(cmd, 0, output, '')
     monkeypatch.setattr(g.subprocess, 'run', run)
     rows = g.measure_job(root, time.monotonic() + 1)
-    if root == '/data/code':
-        pytest.skip('code roots use bounded per-child measurements')
     assert len(calls) == 1
     assert {row['root']: row['bytes'] for row in rows} == {root: 200, root + '/child with space': 150, root + '/file': 46}
 
 
-def test_growth_code_timeout_isolated_to_child_and_parent_is_partial(monkeypatch):
+@pytest.fixture
+def growth_code_tree(tmp_path, monkeypatch):
+    """Map code discovery and stat calls into a fixture while retaining metric paths."""
     g = load_upkeep('storage_growth_measure')
-    class Node:
-        def __init__(self, name): self.name = name
-        def __str__(self): return '/data/code/' + self.name
-        def is_dir(self): return True
-        def is_symlink(self): return False
-    class Root:
-        def iterdir(self): return [Node('fast'), Node('slow')]
-    real_path = g.Path
-    monkeypatch.setattr(g, 'Path', lambda value: Root() if value == '/data/code' else real_path(value))
+    code = Path('/data/code')
+    local = tmp_path / 'code'
+    local.mkdir()
+
+    def mapped(path):
+        path = Path(path)
+        return local / path.relative_to(code) if path.is_relative_to(code) else path
+
+    class FixturePath(type(Path())):
+        def iterdir(self):
+            if self.is_relative_to(code):
+                return iter(self / child.name for child in mapped(self).iterdir())
+            return super().iterdir()
+
+        def stat(self, *, follow_symlinks=True):
+            return mapped(self).stat(follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(g, 'Path', FixturePath)
+    filesystem = mock.Mock(wraps=os)
+    filesystem.environ = os.environ
+    filesystem.lstat.side_effect = lambda path: mapped(path).lstat()
+    filesystem.path = mock.Mock(wraps=os.path)
+    filesystem.path.isdir.side_effect = lambda path: mapped(path).is_dir()
+    monkeypatch.setattr(g, 'os', filesystem)
+    return g, local
+
+
+def test_growth_code_timeout_isolated_to_child_and_parent_is_partial(monkeypatch, growth_code_tree):
+    g, local = growth_code_tree
+    (local / 'fast').mkdir()
+    (local / 'slow').mkdir()
     monkeypatch.setattr(g, 'fingerprints', lambda: [('/data/code/slow', 'slow owner')])
-    monkeypatch.setattr(g.os.path, 'isdir', lambda path: True)
     monkeypatch.setattr(g, 'measure', lambda root, deadline:
                         {'root': root, 'status': 'timeout', 'error': f'du timeout: {root}'}
                         if root.endswith('slow') else
@@ -3074,20 +3095,17 @@ def test_growth_v5_vanished_count_keeps_at_most_five_examples(monkeypatch):
     assert row['vanished_examples'] == lines[:5]
 
 
-@pytest.mark.parametrize('root', ['/data/code', '/root/.cache'])
-def test_growth_v5_null_du_preserves_vanished_on_scan_parent(monkeypatch, root):
+def test_growth_v5_null_du_preserves_vanished_on_scan_parent(monkeypatch):
     g = load_upkeep('storage_growth_measure')
+    root = '/root/.cache'
     output = f'50\t{root}/child\0' + f'54\t{root}\0'
     error = f"du: cannot read directory '{root}/gone': No such file or directory\n"
     monkeypatch.setattr(g.subprocess, 'run', lambda *a, **kw: subprocess.CompletedProcess([], 1, output, error))
     rows = g.measure_job(root, time.monotonic() + 1)
     parent = next(row for row in rows if row['root'] == root)
     child = next(row for row in rows if row['root'] != root)
-    assert parent['status'] in ('partial', 'ok')
-    if root == '/data/code':
-        assert child['status'] in ('unknown', 'timeout')
-    else:
-        assert child['status'] == 'ok' and child['bytes'] == 50
+    assert parent['status'] == 'ok' and parent['bytes'] == 54 and parent['vanished'] == 1
+    assert child['status'] == 'ok' and child['bytes'] == 50
 
 
 def test_growth_v5_bb_partition_keeps_vanished_once(monkeypatch):
@@ -3125,13 +3143,24 @@ def test_growth_v5_other_du_failures_stay_unknown(monkeypatch, stdout, stderr, r
     assert row['status'] == 'unknown' and 'bytes' not in row and 'vanished' not in row
 
 
-def test_growth_v5_null_child_only_output_is_not_a_complete_scan(monkeypatch):
-    g = load_upkeep('storage_growth_measure')
-    error = "du: cannot access '/data/code/gone': No such file or directory\n"
-    monkeypatch.setattr(g.subprocess, 'run', lambda *a, **kw: subprocess.CompletedProcess([], 1, '50\t/data/code/child\0', error))
-    rows = g.measure_job('/data/code', time.monotonic() + 1)
-    assert rows[0]['root'] == '/data/code' and rows[0]['status'] == 'partial'
-    assert any(row['status'] in ('unknown', 'timeout') for row in rows[1:])
+def test_growth_v5_missing_child_total_does_not_discard_code_siblings(monkeypatch, growth_code_tree):
+    g, local = growth_code_tree
+    for name in ('broken', 'good'):
+        (local / name).mkdir()
+    broken, good = '/data/code/broken', '/data/code/good'
+
+    def run(cmd, **kwargs):
+        root = cmd[-1]
+        error = f"du: cannot access '{root}/gone': No such file or directory\n"
+        assert root in (broken, good)
+        output = f'50\t{good}\n' if root == good else f'999\t{broken}/nested\n'
+        return subprocess.CompletedProcess(cmd, 1, output, error)
+
+    monkeypatch.setattr(g.subprocess, 'run', run)
+    rows = {row['root']: row for row in g.measure_job('/data/code', time.monotonic() + 1)}
+    assert rows['/data/code']['status'] == 'partial' and rows['/data/code']['bytes'] == 50
+    assert rows[broken]['status'] == 'unknown' and 'bytes' not in rows[broken]
+    assert rows[good]['status'] == 'ok' and rows[good]['bytes'] == 50 and rows[good]['vanished'] == 1
 
 
 def test_pnpm_discovery_dedupes_aliases_and_prunes_configured_root(pnpm_case, monkeypatch):
@@ -3204,8 +3233,8 @@ def test_pnpm_inventory_only_tolerates_vanished_entries():
     assert not p.local.vanished_only(b'')
 
 
-def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monkeypatch):
-    g = load_upkeep('storage_growth_measure')
+def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monkeypatch, growth_code_tree):
+    g, local = growth_code_tree
     # A fixture host with all optional producers present. Paths are independent
     # of the fingerprint table, so a typo or an unmeasured layout fails here.
     listings = {
@@ -3216,10 +3245,13 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
                              'saienscreditsystemrails_fixture', 'fast-feedback-rules-followup_fixture',
                              'scan-preview-drag-experiment_fixture'],
     }
-    monkeypatch.setattr(g.Path, 'iterdir', lambda p: [p / n for n in listings[str(p)]])
+    for path in ('mono2/.worktrees', 'mono2/unrelated', 'opencraft'):
+        (local / path).mkdir(parents=True)
+    fixture_iterdir = g.Path.iterdir
+    monkeypatch.setattr(g.Path, 'iterdir', lambda p: [p / n for n in listings[str(p)]]
+                        if str(p) in listings else fixture_iterdir(p))
     monkeypatch.setattr(g, 'OUT', tmp_path)
     direct = {
-        '/data/code': ['mono2', 'mono2/.worktrees', 'mono2/unrelated', 'opencraft'],
         '/data/root-storage-20260912': ['root/.local/share/pnpm/store', 'root/.local/share/cursor-agent/versions'],
         '/data/root-migrated': ['agent-state/cursor/projects/mono2/sdk-agent-store/a/agents',
                                 'agent-state/bb-deployment-checkpoints'],
@@ -3237,7 +3269,7 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
     monkeypatch.setattr(g.os, 'scandir', lambda _: contextlib.nullcontext([]))
     monkeypatch.setattr(g, 'measure', lambda root, deadline:
                         {'root': root, 'status': 'ok', 'output': DOCKER_DF_STUB}
-                        if root == 'docker system df' else {'root': root, 'status': 'ok', 'bytes': 1})
+                        if root == 'docker system df' else {'root': root, 'status': 'ok', 'bytes': 10})
     assert g.main([]) == 0
     latest = json.loads((tmp_path / 'latest.json').read_text())
     assert latest['fingerprint_coverage'] == {'missing_exact': [], 'unmatched_globs': []}
