@@ -2608,9 +2608,11 @@ def local_state(path, kind, inventory, anchors, refs, live_parents=False):
         for name in (*ws.IN_PROGRESS, 'index.lock', 'HEAD.lock', 'packed-refs.lock', 'config.lock'):
             if os.path.lexists(os.path.join(directory, name)):
                 raise ws.Keep(f'git operation in progress: {name}')
-    latest = os.lstat(path).st_mtime
+    initial = os.lstat(path)
+    latest = initial.st_mtime
     def failed(exc):
-        raise exc
+        if not isinstance(exc, FileNotFoundError) or exc.filename == path:
+            raise exc
     for parent, dirs, files in os.walk(path, followlinks=False, onerror=failed):
         checkpoint()
         if parent == path:
@@ -2621,7 +2623,17 @@ def local_state(path, kind, inventory, anchors, refs, live_parents=False):
         for index, name in enumerate(dirs + files):
             if index % 128 == 0:
                 checkpoint()
-            latest = max(latest, os.lstat(os.path.join(parent, name)).st_mtime)
+            try:
+                latest = max(latest, os.lstat(os.path.join(parent, name)).st_mtime)
+            except FileNotFoundError:
+                # Walk entries may vanish after readdir. Recheck the parent
+                # below so a concurrent removal still counts as activity.
+                continue
+        try:
+            latest = max(latest, os.lstat(parent).st_mtime)
+        except FileNotFoundError:
+            if parent == path:
+                raise
     workspace_latest = latest
     for directory in dict.fromkeys([common, gitdir]):
         # Borrowers may be removed. The lender is protected by references();
@@ -2666,6 +2678,8 @@ def local_state(path, kind, inventory, anchors, refs, live_parents=False):
                    '--format=%(refname) %(objectname)', 'refs/heads', 'refs/tags').stdout.splitlines())
     objects['HEAD'] = head
     info = os.lstat(path)
+    if not os.path.samestat(initial, info):
+        raise ws.Keep('worktree directory changed')
     return {'head': head, 'objects': objects, 'main': primary, 'gitdir': gitdir,
             'identity': [info.st_dev, info.st_ino], 'idle_hours': (time.time() - latest) / 3600,
             **({'worktree_status': status} if status and status['class'] != 'clean' else {}),
@@ -2741,6 +2755,16 @@ def plan(path, kind, inventory, anchors, refs, error=None, *, live_parents=False
             if url:
                 item['archive_url'] = url
         item['action'] = 'archive+remove' if item['archive_objects'] or item.get('dirty_archive') else 'remove'
+    except FileNotFoundError as exc:
+        # Missing Git metadata inside a surviving tree is still unknown.
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            item.update(result='vanished', reason='checkout vanished during scan')
+        except OSError:
+            item['reason'] = 'check unknown: ' + ws.failure_text(exc)
+        else:
+            item['reason'] = 'check unknown: ' + ws.failure_text(exc)
     except Exception as exc:
         item['reason'] = str(exc) if isinstance(exc, ws.Keep) else 'check unknown: ' + ws.failure_text(exc)
         if isinstance(exc, DirtyClone):

@@ -2508,7 +2508,7 @@ def test_growth_discovery_measures_children_not_data_aggregate(tmp_path, monkeyp
     monkeypatch.setattr(g.Path, 'iterdir', lambda p: [p / name for name in listings[str(p)]])
     roots, errors = g.discover()
     assert not errors and '/data' not in roots and '/root/.bb' not in roots
-    assert {'/data/code', '/data/system-tmp/clone', '/root/.bb/plugins',
+    assert {'/data/code', '/data/system-tmp', '/root/.bb/plugins',
             '/var/tmp', '/root/.cache', '/data/bb-data'} <= set(roots)
     assert '/data/docker' not in roots
 
@@ -2668,17 +2668,16 @@ def test_growth_plain_files_use_allocated_blocks_without_du(tmp_path, monkeypatc
     assert g.subprocess.run.call_count == 0
 
 
-def test_growth_critical_roots_start_before_large_tmp_inventory(monkeypatch):
+def test_growth_discovery_defers_tmp_children_to_shared_pool(monkeypatch):
     g = load_upkeep('storage_growth_measure')
-    listings = {'/data': ['code', 'bb-data', 'docker'], '/root/.bb': ['logs'], '/data/system-tmp': [f'file-{i}' for i in range(10000)]}
+    listings = {'/data': ['code', 'system-tmp', 'bb-data', 'docker'], '/root/.bb': ['logs']}
     monkeypatch.setattr(g.Path, 'iterdir', lambda p: [p / name for name in listings[str(p)]])
     roots, _ = g.discover()
-    tmp_start = min(i for i, root in enumerate(roots) if root.startswith('/data/system-tmp/'))
-    assert all(roots.index(root) < tmp_start for root in
-               ('/data/code', '/data/bb-data', '/var/tmp', '/root/.cache', '/root/.bb/logs'))
+    assert '/data/system-tmp' in roots
+    assert not any(root.startswith('/data/system-tmp/') for root in roots)
     assert roots.index('/data/code') < roots.index('/var/tmp')
     assert '/data/docker' not in roots
-    assert len(roots) == 10005
+    assert len(roots) == 6
 
 
 @pytest.mark.parametrize('source_owner,daily,expected', [
@@ -3005,16 +3004,20 @@ def growth_code_tree(tmp_path, monkeypatch):
     """Map code discovery and stat calls into a fixture while retaining metric paths."""
     g = load_upkeep('storage_growth_measure')
     code = Path('/data/code')
+    tmp = Path('/data/system-tmp')
     local = tmp_path / 'code'
     local.mkdir()
+    (tmp_path / 'system-tmp').mkdir()
 
     def mapped(path):
         path = Path(path)
+        if path.is_relative_to(tmp):
+            return tmp_path / 'system-tmp' / path.relative_to(tmp)
         return local / path.relative_to(code) if path.is_relative_to(code) else path
 
     class FixturePath(type(Path())):
         def iterdir(self):
-            if self.is_relative_to(code):
+            if self.is_relative_to(code) or self.is_relative_to(tmp):
                 return iter(self / child.name for child in mapped(self).iterdir())
             return super().iterdir()
 
@@ -3031,20 +3034,27 @@ def growth_code_tree(tmp_path, monkeypatch):
     return g, local
 
 
-def test_growth_code_timeout_isolated_to_child_and_parent_is_partial(monkeypatch, growth_code_tree):
+@pytest.mark.parametrize('root', ['/data/code', '/data/system-tmp'])
+def test_growth_child_timeout_isolated_and_fingerprint_starts_first(monkeypatch, growth_code_tree, root):
     g, local = growth_code_tree
+    local = local.parent / Path(root).name
     (local / 'fast').mkdir()
     (local / 'slow').mkdir()
-    monkeypatch.setattr(g, 'fingerprints', lambda: [('/data/code/slow', 'slow owner')])
-    monkeypatch.setattr(g, 'measure', lambda root, deadline:
-                        {'root': root, 'status': 'timeout', 'error': f'du timeout: {root}'}
-                        if root.endswith('slow') else
-                        {'root': root, 'status': 'ok', 'bytes': 12, 'elapsed_seconds': 1})
-    rows = g.measure_code_children(time.monotonic() + 10)
+    (local / 'file').touch()
+    monkeypatch.setattr(g, 'fingerprints', lambda: [(root + '/slow', 'slow owner')])
+    monkeypatch.setattr(g, 'WORKERS', 1)
+    measure = mock.Mock(side_effect=lambda path, deadline:
+                        {'root': path, 'status': 'timeout', 'error': f'du timeout: {path}'}
+                        if path.endswith('/slow') else
+                        {'root': path, 'status': 'ok', 'bytes': 12, 'elapsed_seconds': 1})
+    monkeypatch.setattr(g, 'measure', measure)
+    rows = g.measure_job(root, time.monotonic() + 10)
     by_root = {row['root']: row for row in rows}
-    assert by_root['/data/code']['status'] == 'partial'
-    assert by_root['/data/code']['bytes'] == 12
-    assert by_root['/data/code/slow']['status'] == 'timeout'
+    assert measure.call_args_list[0].args[0] == root + '/slow'
+    assert by_root[root]['status'] == 'partial'
+    assert by_root[root]['bytes'] == 24 + local.stat().st_blocks * 512
+    assert by_root[root]['incomplete_children'] == [root + '/slow']
+    assert by_root[root + '/slow']['status'] == 'timeout'
 
 
 def test_growth_probe_timeout_is_reported_separately(monkeypatch):
@@ -3158,7 +3168,8 @@ def test_growth_v5_missing_child_total_does_not_discard_code_siblings(monkeypatc
 
     monkeypatch.setattr(g.subprocess, 'run', run)
     rows = {row['root']: row for row in g.measure_job('/data/code', time.monotonic() + 1)}
-    assert rows['/data/code']['status'] == 'partial' and rows['/data/code']['bytes'] == 50
+    assert rows['/data/code']['status'] == 'partial'
+    assert rows['/data/code']['bytes'] == 50 + local.stat().st_blocks * 512
     assert rows[broken]['status'] == 'unknown' and 'bytes' not in rows[broken]
     assert rows[good]['status'] == 'ok' and rows[good]['bytes'] == 50 and rows[good]['vanished'] == 1
 
@@ -3277,6 +3288,7 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
     assert rows['/data/code/mono2/.worktrees']['bytes'] == 10
     assert rows['/data/code/mono2/.worktrees']['owner'].startswith('mono2 agent worktrees')
     assert rows['/data/code/mono2']['alert_excluded']
+    assert rows['/data/code']['bytes'] == 20 + local.stat().st_blocks * 512
     assert '/data/code/mono2/unrelated' not in rows
 
 

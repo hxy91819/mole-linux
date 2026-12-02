@@ -84,6 +84,38 @@ def linked(c):
     return target
 
 
+def test_clone_disappears_after_discovery(case):
+    inventory = inv(case)
+    path = str(case.repo)
+    case.repo.rename(case.repo.with_name('moved'))
+    row = case.m.plan(path, 'clone', inventory, {}, {})
+    assert row['action'] == 'keep' and row['result'] == 'vanished'
+    assert not case.m.summarize([row])['retention']['by_bytes']
+
+
+@pytest.mark.parametrize('error', [FileNotFoundError, PermissionError])
+def test_clone_worktree_entry_vanishes_or_is_unreadable(case, monkeypatch, error):
+    entry = case.repo / 'transient'
+    entry.touch()
+    age(case.repo)
+    inventory = inv(case)
+    original = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if str(path) == str(entry):
+            if error is FileNotFoundError:
+                entry.unlink()
+            raise error(str(entry))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(case.m.os, 'lstat', lstat)
+    row = case.m.plan(str(case.repo), 'clone', inventory, {}, {})
+    if error is FileNotFoundError:
+        assert row['action'] == 'keep' and row['reason'].startswith('active within 7d')
+    else:
+        assert row['action'] == 'keep' and row['reason'].startswith('check unknown')
+
+
 def test_discovers_deep_hidden_nested_clones_and_foreign_linked(case):
     c = case
     inner = c.repo / '.worktrees' / 'independent'

@@ -24,9 +24,8 @@ Docker、全盘 Git 清理、pnpm 与 clean-tmp `/data/system-tmp`，/ 对应 Go
 状态在系统盘 `/var/lib/devcloud-storage-upkeep/watermark.json`，清理派发后、通知之前保存，
 通知失败不丢冷却（该次仍非零退出）。
 
-增长优先安排 `/data` 顶层各目录（`code`、`system-tmp`、`bb-data` 最先），再测
-`/var/tmp`、`/root/.cache`、`/root/.bb` 各项，`system-tmp` 的逐项条目最后。
-所有外部计量命令用 `ionice -c3`；8 并发，单根最多 780 秒，全轮最多 840 秒，BB 任务超时 900 秒。
+增长优先安排 `/data/code` 和 `/data/system-tmp` 的已登记子项，再排其他顶层根与未登记子项。
+所有外部计量命令用 `ionice -c3`；全轮共享 8 路并发，单项最多 780 秒，全轮最多 840 秒，BB 任务超时 900 秒。
 07:00 启动，最迟约 07:15 终止，早于 07:30 检查；不靠延后每日检查解决测量超时。
 
 `/data/bb-data` 一次 du 物理遍历（深度 2 输出，递归尺寸仍完整）产生父根与 thread-storage 两项。Go/lint 缓存来自 `/root/.cache` 遍历的直接子项：
@@ -38,10 +37,11 @@ Docker、全盘 Git 清理、pnpm 与 clean-tmp `/data/system-tmp`，/ 对应 Go
 | `bb:threads` | BB thread directories，`thr_*` 真实目录合计 | >20 GiB/天 |
 | `bb:non-thread` | thread-storage 的其余空间，含目录元数据 | >20 GiB/天 |
 
-`/data/code`、`/root/.cache` 各用一次物理 du 遍历输出父根与直接子项；只增加输出深度，
-不对每个子目录重新遍历，硬链接仍由同一次du去重。它们与 `/data/system-tmp`、两个BB父根
+`/data/code` 和 `/data/system-tmp` 的直接子项独立计量，父根加总已测子项与自身目录块。
+失败子项单列，父根标为 `partial` 且不比较；嵌套指纹不重复加总，跨直接子项的硬链接可能重复计量。
+`/root/.cache` 仍用一次物理 du 遍历。它们与两个BB父根
 只进Top5、不告警，`alert_excluded` 标明聚合原因。未登记子目录保持unknown，不凭名字猜归属。
-同一次 `/data/code` 扫描另外输出 `/data/code/mono2/.worktrees`，mono2 父根只观察。
+`/data/code/mono2/.worktrees` 单独采样，mono2 父根只观察。
 报告的 `fingerprint_coverage` 列出未命中的精确指纹和通配指纹；精确项缺失需要排查，
 临时目录通配规则当天无匹配不告警。
 不再 du `/data/docker`；`docker system df --format '{{json .}}'` 一次取得镜像、容器、卷、
@@ -186,7 +186,7 @@ BB owner 盘点任务 `auto_ziaxnfa6kx4` 每天 05:45（Asia/Shanghai），调�
 
 ## 2. 不可变快照与发布
 
-仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `e191f6884ea1f44b`），包含
+仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `b5b789021cf99fbf`），包含
 `git_tree_sweep_bb_cli.py`、`bb_environment_sweep.py`、`git_tree_sweep.py`、`git_tree_sweep_run.sh`、
 `git_tree_sweep_worker.sh`、`worktree_sweep.py`、`tmp_clone_sweep.py`、
 `daily_git_cleanup_check.py`、`bb_storage_maintenance.py` 九个脚本和 `manifest.json`。上一版七脚本性能快照为 `3c35f7ad513b5140`。
@@ -479,7 +479,7 @@ clone预演/执行预算均30分钟，worker仍先环境5分钟、linked15分钟
 不冻结或重写 opencraft owner 工具；其保留契约见 `docs/operations/local-runtime-retention.md`。
 PR #670 合并后与线上 owner handoff 同步：Node 26.7.0，保留 `.runtime`、`.local/execution-separation` 和 personal-relay 下的恢复配置等 19 个精确路径（完整清单见包装器 `PROTECTED_PATHS` 与 storage-rules）。不再整棵保护 personal-relay；owner 按 current/previous 回收更旧 releases，按 `.opencraft-disposable.json` 回收已登记验收产物。凭据、工作簿/Git、审计、恢复状态、进程、容器 bind mount（含 stopped/created）及检查未知继续保留。
 
-增长计量 `auto_u4kos3to-di` 切换为快照 `<git-snap>`；`/data/code` 按直接子项独立计量，登记指纹优先，单项 `timeout` 保留路径并将父根标为部分，不计入 unknown owner。
+增长计量 `auto_u4kos3to-di` 使用快照 `d7ffde747e23010a`；`/data/code` 与 `/data/system-tmp` 的直接子项共享有界计量队列，登记指纹优先，单项 `timeout` 保留路径并将父根标为部分，不计入 unknown owner。
 更新每日 prompt 后执行 `python3 -I scripts/sync_daily_check_prompt.py --apply` 和 `--check`。
 任务保存命令、enabled、cron、时区、timeout、工作目录须读回一致；人工执行不替代首次 schedule 验收。
 逐项首次清理清单、df/du、PR #286 后新增路径的生产证据只保存在本机账本及

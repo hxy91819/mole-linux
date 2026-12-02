@@ -26,6 +26,7 @@
 6. 读取 `/var/lib/devcloud-storage-upkeep/metrics/latest.json`：`schema_version` 为3，`ts` 距 NOW 不超过25小时；07:00计量任务必须已经结束，单根预算780秒、全轮840秒、任务超时900秒，应在07:30前完成。
    - 列 `top5` 的根、`daily_bytes`（按 `interval_seconds` 折算日增）、`owner`。归属按当前计量任务指向快照内的 `storage_growth_fingerprints.md` 核对，unknown 不猜测项目；父子根不相加。子项 `timeout` 单列路径和耗时，不计入 unknown owner。
    - 核 `fingerprint_coverage`：`missing_exact` 非空须报告准确路径并算不符合；`unmatched_globs` 单列观察，临时生产者当天无目录可以正常不命中。
+   - `/data/code` 与 `/data/system-tmp` 按子项独立计量，共用全轮 8 路并发。父根 `partial` 时只显示已测直接子项之和，列 `incomplete_children`，不作增长比较；单列 `timeouts`，不混入 unknown owner。
    - 单列 `/root/.cache/go-build`、`/root/.cache/golangci-lint`、`bb:threads`（`thr_*` 真实目录合计）、`bb:non-thread`（thread-storage 的其余空间，含目录元数据）的 bytes、归属与可用的日增。Go/lint 来自 `/root/.cache` 的直接子项，由第 2 项检查大小和年龄，增长告警排除原因见 `alert_excluded`。父根 `/data/bb-data`、`/data/bb-data/thread-storage`、`/data/system-tmp`、`/data/code`、`/root/.cache` 只观察 Top5。code/cache 按直接子项展示，父子根不叠加。
    - Cursor CLI 旧版本由 Personal 的 `auto_bgngb9bbyqk`（04:22）更新后清理；核对该任务的最新 schedule 记录及 `~/.local/state/agent-cli-updates/cursor.json`。版本校验失败或清理错误算不符合；有活进程引用的版本保留。
    - 单列 `/data/root-storage-20260912/root/.local/share/cursor-agent/versions` 和 `/data/root-storage-20260912/root/.local/share/pnpm/store` 的 bytes、日增、owner 与清理任务；迁移父根和中间节点只观察。两个已登记子项也适用下述三次持续增长规则。
@@ -58,6 +59,7 @@
      最近三个连续日期的完整定时执行均为零删除、且其保留路径所在的最具体计量根同期连续
      增长，也要告警，点名阶段、根路径、三日计量值和保留原因。
    - 定时执行以 BB launcher 的 systemd invocation ID 对应报告；人工或预演不算。
+     `result=vanished` 表示候选在扫描期间已消失，不计 Git 删除或保留。根增长告警列出的保留项是关联线索，不能据此认定它们贡献了增长。
      旧版缺 invocation ID、缺已完成报告或缺计量样本时明示证据不足；不补凑，也不把
      缺测当零。第 1 项仍负责判断当日任务是否已完成。脚本非零时，把 JSON 内的告警或错误纳入结果。
 

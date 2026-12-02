@@ -37,7 +37,8 @@ ROOT_STORAGE_BRANCHES = frozenset(ROOT_STORAGE + suffix for suffix in (
     '/root/.local/share/pnpm', '/root/.local/share/zed'))
 ROOT_STORAGE_WATCH = frozenset(ROOT_STORAGE + '/root/.local/share/' + leaf
                                for leaf in ('cursor-agent/versions', 'pnpm/store'))
-CHILD_ROOTS = ('/data/code', '/root/.cache', ROOT_STORAGE, ROOT_MIGRATED)
+SPLIT_ROOTS = ('/data/code', '/data/system-tmp')
+CHILD_ROOTS = ('/root/.cache', ROOT_STORAGE, ROOT_MIGRATED)
 DOCKER_TYPES = {'Images': 'docker:images', 'Containers': 'docker:containers',
                 'Local Volumes': 'docker:volumes', 'Build Cache': 'docker:build-cache'}
 
@@ -64,12 +65,11 @@ def discover():
     except OSError as error:
         errors.append(unknown('/data', f'discovery: {error}'))
     roots.extend(('/var/tmp', '/root/.cache'))
-    # The large /data roots get workers before secondary roots and tmp entries.
-    for parent in ('/root/.bb', '/data/system-tmp'):
-        try:
-            roots.extend(str(p) for p in sorted(Path(parent).iterdir()))
-        except OSError as error:
-            errors.append(unknown(parent, f'discovery: {error}'))
+    parent = '/root/.bb'
+    try:
+        roots.extend(str(p) for p in sorted(Path(parent).iterdir()))
+    except OSError as error:
+        errors.append(unknown(parent, f'discovery: {error}'))
     return list(dict.fromkeys(roots)), errors
 
 
@@ -181,15 +181,8 @@ def du_sizes(output):
 
 
 def measure_children(root, deadline):
-    if root == '/data/code':
-        try:
-            return measure_code_children(deadline)
-        except (KeyError, TypeError):
-            # Isolated test doubles may not provide a directory listing; retain
-            # the legacy bounded walk for that synthetic environment only.
-            pass
-    # Reporting depth only: du still walks descendants once and deduplicates inodes.
-    depth = 5 if root == ROOT_STORAGE else 2 if root == '/data/code' else 1
+    # These roots still use one physical walk to deduplicate inodes.
+    depth = 5 if root == ROOT_STORAGE else 1
     branches = ROOT_STORAGE_BRANCHES if root == ROOT_STORAGE else {root}
     row = probe(root, ['du', '-ax', '-B1', f'--max-depth={depth}', '--null', '--', root], deadline)
     if row['status'] != 'ok':
@@ -203,44 +196,33 @@ def measure_children(root, deadline):
                  'elapsed_seconds': row['elapsed_seconds'],
                  **(du_notes(row) if path == root else {})}
                 for path, size in sizes.items()
-                if path == root or str(Path(path).parent) in branches
-                or (root == '/data/code' and path == MONO2_WORKTREES)]
+                if path == root or str(Path(path).parent) in branches]
     except (ValueError, KeyError) as error:
         return [unknown(root, error)]
 
 
-def measure_code_children(deadline):
-    """Measure code entries independently so one large checkout cannot starve all metrics."""
-    try:
-        children = [str(path) for path in sorted(Path('/data/code').iterdir(), key=str)
-                    if path.is_dir() and not path.is_symlink()]
-    except OSError as error:
-        return [unknown('/data/code', f'discovery: {error}')]
-    rules = fingerprints()
-    exact = [pattern for pattern, _ in rules if not any(c in pattern for c in '*?[')
-             and pattern.startswith('/data/code/')]
-    priority = [path for path in exact if os.path.isdir(path)]
-    targets = list(dict.fromkeys(priority + children))
-    started = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        futures = {pool.submit(measure, path, deadline): path for path in targets}
-        rows = []
-        for future in concurrent.futures.as_completed(futures):
-            path = futures[future]
-            try:
-                row = future.result()
-            except Exception as error:
-                row = unknown(path, error)
-            row['parent'] = '/data/code'
-            rows.append(row)
+def split_targets(root, rules):
+    # Include plain files and symlinks: measure() accounts for their own blocks.
+    children = sorted(str(path) for path in Path(root).iterdir())
+    nested = [pattern for pattern, _ in rules if pattern.startswith(root + '/')
+              and '/' in pattern[len(root) + 1:] and not any(c in pattern for c in '*?[')
+              and os.path.isdir(pattern)]
+    return sorted(set(children + nested), key=lambda path: (owner(path, rules) == 'unknown', path))
+
+
+def summarize_split(root, rows, started, own_bytes):
     rows.sort(key=lambda row: row['root'])
-    known = [row['bytes'] for row in rows if row['status'] == 'ok' and type(row.get('bytes')) is int]
-    parent = {'root': '/data/code', 'parent': None, 'bytes': sum(known),
-              'elapsed_seconds': round(time.monotonic() - started, 3)}
-    failures = [row for row in rows if row['status'] != 'ok']
-    parent['status'] = 'partial' if failures else 'ok'
+    for row in rows:
+        row['parent'] = root
+    failures = [row['root'] for row in rows if row['status'] != 'ok']
+    # Nested fingerprint rows are observations inside their direct child,
+    # never add them to the parent's sum.
+    size = sum(row['bytes'] for row in rows
+               if row['status'] == 'ok' and str(Path(row['root']).parent) == root)
+    parent = {'root': root, 'parent': None, 'status': 'partial' if failures else 'ok',
+              'bytes': size + own_bytes, 'elapsed_seconds': round(time.monotonic() - started, 3)}
     if failures:
-        parent['error'] = '子项计量不完整: ' + ', '.join(row['root'] for row in failures)
+        parent['incomplete_children'] = failures
     return [parent, *rows]
 
 
@@ -337,6 +319,8 @@ def split_docker_output(row):
 
 
 def measure_job(root, deadline):
+    if root in SPLIT_ROOTS:
+        return collect([root], deadline)
     if root == ROOT_MIGRATED:
         return measure_root_migrated(deadline)
     if root in CHILD_ROOTS:
@@ -348,8 +332,48 @@ def measure_job(root, deadline):
 
 
 def collect(roots, deadline):
+    split, errors, jobs = {}, [], []
+    rules = fingerprints() if any(root in SPLIT_ROOTS for root in roots) else []
+    for root in roots:
+        if root not in SPLIT_ROOTS:
+            jobs.append((1, root, root, measure_job))
+            continue
+        try:
+            own = os.lstat(root).st_blocks * 512
+            targets = split_targets(root, rules)
+        except OSError as error:
+            errors.append(unknown(root, f'discovery: {error}'))
+            continue
+        split[root] = (time.monotonic(), own, [])
+        jobs.extend((0 if owner(path, rules) != 'unknown' else 2, root, path, measure)
+                    for path in targets)
+    # Registered children go first across both split roots. Use one pool for
+    # every du; an outer root must never start another pool of IO workers.
+    jobs.sort(key=lambda job: job[0])
+    pending = {root: 0 for root in split}
+    for _, root, _, _ in jobs:
+        if root in pending:
+            pending[root] += 1
     with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        return [row for group in pool.map(lambda root: measure_job(root, deadline), roots) for row in group]
+        futures = {pool.submit(fn, path, deadline): root for _, root, path, fn in jobs}
+        rows = errors
+        for future in concurrent.futures.as_completed(futures):
+            root = futures[future]
+            result = future.result()
+            if root in split:
+                if result.get('error') == 'total budget exhausted':
+                    result.update(status='timeout')
+                split[root][2].append(result)
+                pending[root] -= 1
+                if pending[root] == 0:
+                    started, own, items = split[root]
+                    rows.extend(summarize_split(root, items, started, own))
+            else:
+                rows.extend(result)
+        for root, (started, own, items) in split.items():
+            if not items:
+                rows.extend(summarize_split(root, items, started, own))
+    return sorted(rows, key=lambda row: row['root'])
 
 
 def load_history(directory, before_ts):
