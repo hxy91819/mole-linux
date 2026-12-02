@@ -67,9 +67,12 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
   `test_go_cache_quiet_is_silent_when_nothing_is_deleted`。
 - **Docker 残留由 `docker_leftovers.py` 清（每小时定时任务）**，清理满 1 小时的匿名测试 DB 卷、
   满 24 小时的悬空镜像，以及下述带标签镜像和 BuildKit 缓存。
-  执行时取得 `/root/.local/share/fork-maintenance/state/run.lock`；2026-11-28 修复小时任务与
-  repair-queue 同时启动导致的锁饥饿：每秒重试，最多等 60 秒，超时明确输出
-  `maintenance lock busy`、未执行 Docker 清理及未检查缓存上限，不绕锁；预演不等待。
+  小时、手动及水位触发共用 Docker 清理专属锁 `/run/devcloud-docker-cleanup.lock`，防止两轮清理
+  同时使用各自的候选库存。执行最多等 60 秒，预演不等；锁忙明确标记未执行和缓存上限未检查，
+  日检对连续两轮计划任务锁忙告警。fork-maintenance 的 Git/修复队列锁不参与。
+  启动时及每条删除/prune 前复核宿主 Docker/Compose/Buildx/BuildKit 构建或推送客户端；
+  有活动或探针失败则停止本轮剩余动作。Docker 自身保护容器引用和 BuildKit 正在使用的记录；
+  镜像删除不加 force。进程探针用于避开本机客户端，不是对直接调用 daemon API 的全局锁。
   删卷前先排除 `/data/metrics/ai-storage-maintenance/local-data-modes.json` 的 `retained_volumes`。
 - **2026-11-28 owner 修订：带提交/版本标签的镜像按构建批次保留**，替代原 30 天规则。
   同 repository 内，纯 7–64 位十六进制提交 tag 或以 `-`/`_` 接提交哈希的变体 tag

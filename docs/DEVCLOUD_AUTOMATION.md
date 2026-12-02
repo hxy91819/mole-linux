@@ -80,7 +80,7 @@ python3 -m pytest tests/test_devcloud_storage_upkeep.py -q
 维护脚本任务都属于 project `proj_8d3wrcajxn`，时区 `Asia/Shanghai`。
 它们跑的是 `/data/tools/devcloud-storage-upkeep/releases/<sha16>/` 下的不可变副本，
 不是仓库工作区。`<sha16>` 是 `manifest.json` 规范化内容 sha256 的前 16 位；
-Docker 使用快照 `eb8e04dc868e51f1`，Go/Bazel 缓存修剪使用快照 `714a8d80278f17b8`；pnpm 使用 `8c2d819edb14ca13`。
+Docker 使用快照 `dbb3741fd44a79ee`，Go/Bazel 缓存修剪使用快照 `714a8d80278f17b8`；pnpm 使用 `8c2d819edb14ca13`。
 
 | 任务 | ID | 时间 | 工作目录 | 命令 | 无动作时 |
 |---|---|---|---|---|---|
@@ -96,12 +96,14 @@ Go/Bazel 缓存任务自动发现 `~/.cache/bazel/_bazel_*` 和 XDG 缓存目录
 已不存在才进入预演；执行用 Bazel 的 `lock` 文件锁及宿主进程检查复核，只有可识别的孤儿 worker 可停止。
 运行预演时去掉 `--execute --quiet`。系统盘低水位仍由同一个 automation ID 触发。
 
-Docker 小时任务执行时最多等维护总锁 60 秒，锁忙超时明确输出未执行和缓存上限未检查，
-不再把锁饥饿伪装为零回收。prune 后读取 Docker Build Cache 总量，超过 10GB 或测量未知
+Docker 小时、水位和手动清理用专属锁 `/run/devcloud-docker-cleanup.lock` 串行，执行最多等 60 秒。
+连续两个定时周期锁忙由日检告警。启动和每次删除前探测宿主上的 Docker build/push 等客户端，
+有活动或探测失败时停止剩余清理并说明缓存上限未检查；不等待 fork-maintenance 的队列锁。
+prune 后读取 Docker Build Cache 总量，超过 10GB 或测量未知
 输出告警并 exit 1；无回收且确认未超限才静默。提交/版本镜像保留同仓库最新整批、固定别名、
 容器引用及 protect 标签，旧批 Created >24h 才删。具体匹配和兼容参数见 storage-rules。
-Docker 发布只替换其任务的不可变快照；manifest 含 docker_leftovers.py、go_cache_trim.py、
-worktree_sweep.py，各文件 sha256/mode，目录名取 manifest 字节哈希前16位，文件0444/目录0555。
+Docker 发布只替换其任务的不可变快照，包含 `docker_leftovers.py` 和 manifest。
+清单记录脚本 sha256/mode，目录名取 manifest 字节哈希前 16 位，文件 0444、目录 0555。
 先预演，再 execute，查看 JSON 的删除/保留原因、cap 兼容尝试及 limit verification；不要只看 BB 状态。
 
 脚本任务共同的解释器与 PATH：

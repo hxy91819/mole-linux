@@ -780,13 +780,15 @@ class DockerLeftoversTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='cache-caps-test-', dir='/var/tmp')
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
-        self.lock = root / 'run.lock'
+        self.lock = root / 'docker-cleanup.lock'
+        self.real_docker_producer = leftovers.docker_producer
+        self.enterContext(mock.patch.object(leftovers, 'docker_producer', return_value=None))
         free_bytes = leftovers.free_bytes
         self.enterContext(mock.patch.object(leftovers, 'free_bytes', lambda: free_bytes(root)))
         self.lock.touch()
         self.retained = root / 'modes.json'
         self.retained.write_text('{"retained_volumes": []}\n')
-        for name, value in (('MAINTENANCE_LOCK_WAIT_SECONDS', 0), ('MAINTENANCE_LOCK', str(self.lock)), ('RETAINED_VOLUMES_PATH', str(self.retained))):
+        for name, value in (('DOCKER_LOCK_WAIT_SECONDS', 0), ('DOCKER_LOCK', str(self.lock)), ('RETAINED_VOLUMES_PATH', str(self.retained))):
             patch = mock.patch.object(leftovers, name, value, create=True)
             patch.start()
             self.addCleanup(patch.stop)
@@ -920,7 +922,7 @@ class DockerLeftoversTests(unittest.TestCase):
         self.assertIn('retained volumes unreadable', out)
         self.assertFalse(any(cmd[:3] == ['docker', 'volume', 'rm'] for cmd in commands))
 
-    def test_busy_maintenance_lock_skips_docker(self):
+    def test_busy_docker_cleanup_lock_skips_docker(self):
         held = open(self.lock, 'a')
         self.addCleanup(held.close)
         import fcntl
@@ -940,10 +942,66 @@ class DockerLeftoversTests(unittest.TestCase):
         rc, out, err = self.invoke(
             ['--execute', '--quiet'], run=run, which=lambda name: '/usr/bin/docker' if name == 'docker' else None)
         self.assertEqual(rc, 0, out + err)
-        self.assertIn('maintenance lock busy', out)
+        self.assertIn('Docker cleanup lock busy', out)
         self.assertIn('cache limit not checked', out)
         self.assertEqual(err, '')
         self.assertEqual(commands, [])
+
+    def test_fork_maintenance_lock_does_not_block_docker(self):
+        fork_lock = Path(self.temp.name) / 'run.lock'
+        with fork_lock.open('a') as held:
+            leftovers.fcntl.flock(held, leftovers.fcntl.LOCK_EX | leftovers.fcntl.LOCK_NB)
+            commands = []
+
+            def run(cmd, **kwargs):
+                commands.append(cmd)
+                stdout = '--keep-storage' if '--help' in cmd else ''
+                return subprocess.CompletedProcess(cmd, 0, stdout, '')
+
+            rc, out, _ = self.invoke([], run=run, which=lambda _: '/usr/bin/docker')
+        self.assertEqual(rc, 0, out)
+        self.assertIn(['docker', 'image', 'ls', '-aq', '--no-trunc'], commands)
+
+    def test_build_starting_after_discovery_stops_before_prune(self):
+        commands = []
+
+        def run(cmd, **kwargs):
+            commands.append(cmd)
+            stdout = '--keep-storage' if '--help' in cmd else ''
+            return subprocess.CompletedProcess(cmd, 0, stdout, '')
+
+        with mock.patch.object(leftovers, 'docker_producer', side_effect=[None, 42]):
+            rc, out, _ = self.invoke(['--execute', '--quiet'], run=run, which=lambda _: '/usr/bin/docker')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('Docker build/push active (PID 42)', out)
+        self.assertFalse(any('prune' in cmd and '-f' in cmd for cmd in commands), commands)
+
+    def test_push_or_unknown_process_listing_reports_blocked_cleanup(self):
+        for probe, message, code in (
+                (dict(return_value=42), 'Docker build/push active (PID 42)', 0),
+                (dict(side_effect=PermissionError('proc denied')), 'activity unknown', 1)):
+            with self.subTest(message=message), mock.patch.object(leftovers, 'docker_producer', **probe):
+                rc, out, _ = self.invoke(['--execute', '--quiet'], run=mock.Mock(side_effect=AssertionError),
+                                         which=lambda _: '/usr/bin/docker')
+                self.assertEqual(rc, code, out)
+                self.assertIn(message, out)
+                self.assertIn('cache limit not checked', out)
+
+    def test_process_probe_finds_build_and_push_clients(self):
+        root = Path(self.temp.name)
+        process = root / '42'
+        process.mkdir()
+        for argv, expect in (
+                (b'/usr/bin/docker\0--context\0local\0buildx\0bake', 42),
+                (b'docker\0image\0push\0app:tag', 42),
+                (b'/usr/lib/docker/cli-plugins/docker-compose\0--file\0compose.yml\0build', 42),
+                (b'buildctl\0--addr\0unix:///run/buildkit.sock\0build', 42),
+                (b'docker\0container\0exec\0dev\0build', None),
+                (b'dockerd\0--host=fd://', None),
+                (b'docker\0builder\0prune', None)):
+            with self.subTest(argv=argv):
+                (process / 'cmdline').write_bytes(argv + b'\0')
+                self.assertEqual(self.real_docker_producer(root), expect)
 
     def test_quiet_reports_a_real_prune_and_omits_zero_reclaim(self):
         commands = []
@@ -1175,7 +1233,7 @@ class TaggedImagePolicyTests(unittest.TestCase):
         held = open(self.lock, 'a')
         self.addCleanup(held.close)
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with mock.patch.object(leftovers, 'MAINTENANCE_LOCK_WAIT_SECONDS', 120, create=True), \
+        with mock.patch.object(leftovers, 'DOCKER_LOCK_WAIT_SECONDS', 120, create=True), \
                 mock.patch.object(leftovers.time, 'sleep', side_effect=lambda _: held.close()):
             rc, out, _, commands = self.policy(latest=True, quiet=True)
         self.assertEqual(rc, 0, out)

@@ -17,6 +17,7 @@ from decimal import Decimal
 import fcntl
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -25,8 +26,8 @@ import time
 
 GIB = 2**30
 BUILD_CACHE_LIMIT_BYTES = 10_000_000_000
-MAINTENANCE_LOCK_WAIT_SECONDS = 60
-MAINTENANCE_LOCK = "/root/.local/share/fork-maintenance/state/run.lock"
+DOCKER_LOCK_WAIT_SECONDS = 60
+DOCKER_LOCK = "/run/devcloud-docker-cleanup.lock"
 RETAINED_VOLUMES_PATH = "/data/metrics/ai-storage-maintenance/local-data-modes.json"
 FAILED_ACTIONS = {"measure failed", "retained volumes unreadable"}
 
@@ -136,9 +137,9 @@ def reclaimed_is_zero(amount):
     return bool(amount) and re.fullmatch(r"0+(?:\.0+)?B", amount.replace(" ", "")) is not None
 
 
-def hold_maintenance_lock(wait_seconds=0):
-    """Wait through short competing maintenance jobs; never bypass their owner lock."""
-    handle = open(MAINTENANCE_LOCK, 'a')
+def hold_docker_lock(wait_seconds=0):
+    """Serialize hourly, manual and watermark-triggered runs of this cleaner."""
+    handle = open(DOCKER_LOCK, 'a')
     deadline = time.monotonic() + wait_seconds
     try:
         while True:
@@ -156,21 +157,91 @@ def hold_maintenance_lock(wait_seconds=0):
         raise
 
 
+def producer_command(argv):
+    if not argv:
+        return False
+    name = os.path.basename(argv[0])
+    if name == b'buildctl':
+        return b'build' in argv[1:]
+    if name not in (b'docker', b'docker-buildx', b'docker-compose'):
+        return False
+    # Global options can precede the command or plugin. Ignore their values.
+    args = iter(argv[1:])
+    for arg in args:
+        if arg in (b'-H', b'--host', b'-c', b'--context', b'--config', b'-l', b'--log-level',
+                   b'--tlscacert', b'--tlscert', b'--tlskey'):
+            next(args, None)
+        elif arg != b'--' and arg.startswith(b'-'):
+            continue
+        else:
+            break
+    else:
+        return False
+    if name == b'docker-compose' or arg == b'compose':
+        # Compose has additional global flags; up and run can also build.
+        return any(part in (b'build', b'push', b'up', b'run')
+                   for part in (arg, *args))
+    if name == b'docker-buildx' or arg == b'buildx':
+        return any(part in (b'build', b'bake', b'b') for part in (arg, *args))
+    if arg in (b'image', b'builder', b'buildkit'):
+        arg = next(args, b'')
+    return arg in (b'build', b'push')
+
+
+def docker_producer(proc=Path('/proc')):
+    """Report a local build/push client; never expose its arguments."""
+    for entry in proc.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            argv = (entry / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if producer_command(argv):
+            return int(entry.name)
+    return None
+
+
+class DockerCleanupBlocked(RuntimeError):
+    pass
+
+
+def check_docker_activity():
+    try:
+        pid = docker_producer()
+    except OSError as exc:
+        raise DockerCleanupBlocked(f'Docker build/push activity unknown: {exc}') from exc
+    if pid is not None:
+        raise DockerCleanupBlocked(f'Docker build/push active (PID {pid})')
+
+
+def docker_mutation(cmd, timeout):
+    # Check again after discovery and after any earlier mutation. Docker itself
+    # protects container references and in-use BuildKit records at the sink.
+    check_docker_activity()
+    return run(cmd, timeout=timeout)
+
+
 def docker_caps(args, report, quiet_notes):
     if not shutil.which("docker"):
         return
     try:
-        lock = hold_maintenance_lock(MAINTENANCE_LOCK_WAIT_SECONDS if args.execute else 0)
+        lock = hold_docker_lock(DOCKER_LOCK_WAIT_SECONDS if args.execute else 0)
     except OSError as exc:
-        report.append({'target': 'docker', 'action': 'maintenance lock unavailable', 'failed': True})
-        quiet_notes.append(f'docker: maintenance lock unavailable: {exc}; cache limit not checked')
+        report.append({'target': 'docker', 'action': 'Docker cleanup lock unavailable', 'failed': True})
+        quiet_notes.append(f'docker: Docker cleanup lock unavailable: {exc}; cache limit not checked')
         return
     if lock is None:
-        report.append({"target": "docker", "action": "skipped: maintenance lock busy"})
-        quiet_notes.append('docker: skipped: maintenance lock busy; no Docker cleanup executed; cache limit not checked')
+        report.append({"target": "docker", "action": "skipped: Docker cleanup lock busy"})
+        quiet_notes.append('docker: skipped: Docker cleanup lock busy; no Docker cleanup executed; cache limit not checked')
         return
     try:
+        check_docker_activity()
         _docker_caps_locked(args, report, quiet_notes)
+    except DockerCleanupBlocked as exc:
+        reason = f'cleanup blocked: {exc}; remaining Docker cleanup not executed; cache limit not checked'
+        report.append({'target': 'docker', 'action': reason, 'failed': isinstance(exc.__cause__, OSError)})
+        quiet_notes.append(f'docker: {reason}')
     finally:
         lock.close()
 
@@ -323,7 +394,7 @@ def tagged_images(args, report, quiet_notes):
                             reason = 'container reference'
             entry['action'] = f'keep: {reason}' if reason else 'docker image rm ' + tag
             if reason is None and args.execute:
-                result = run(['docker', 'image', 'rm', tag], timeout=600)
+                result = docker_mutation(['docker', 'image', 'rm', tag], timeout=600)
                 entry.update(rc=result.returncode, removed=result.returncode == 0,
                              failed=result.returncode != 0, result=result.stdout.strip(), error=result.stderr.strip())
                 quiet_notes.append(f'{tag}: removed={result.returncode == 0} rc={result.returncode}')
@@ -399,7 +470,7 @@ def _docker_caps_locked(args, report, quiet_notes):
                 rc = 0
                 for offset in range(0, len(chosen), 25):
                     batch = [vol["id"] for vol in chosen[offset:offset + 25]]
-                    result = run(["docker", "volume", "rm", *batch], timeout=600)
+                    result = docker_mutation(["docker", "volume", "rm", *batch], timeout=600)
                     if result.returncode != 0:
                         rc = result.returncode
                     removed += result.stdout.split()  # in-use volumes are refused by Docker itself
@@ -422,7 +493,7 @@ def _docker_caps_locked(args, report, quiet_notes):
     for target, cmd in prunes:
         entry = {"target": target, "action": " ".join(cmd)}
         if args.execute:
-            result = run(cmd, timeout=1800)
+            result = docker_mutation(cmd, timeout=1800)
             # New buildx clients advertise this flag even with an older BuildKit daemon.
             # That version check rejects before pruning; only this exact refusal permits
             # the older keep-storage protocol, never a retry on permission/daemon errors.
@@ -432,7 +503,7 @@ def _docker_caps_locked(args, report, quiet_notes):
                                                 'error': result.stderr.strip()}
                 cmd = ['docker', 'builder', 'prune', '-f', '--keep-storage', str(BUILD_CACHE_LIMIT_BYTES)]
                 entry['action'] = ' '.join(cmd)
-                result = run(cmd, timeout=1800)
+                result = docker_mutation(cmd, timeout=1800)
             entry.update(rc=result.returncode, result=(result.stdout.strip().splitlines() or [""])[-1][:200],
                          error=result.stderr.strip())
             if result.returncode != 0:
