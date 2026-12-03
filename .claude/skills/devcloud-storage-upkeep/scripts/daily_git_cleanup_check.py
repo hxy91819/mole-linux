@@ -127,6 +127,12 @@ def stable_reason(reason):
     return re.sub(r'^process \d+(?= |$)', 'live process', reason)
 
 
+def sustained_growth(sizes):
+    return (len(sizes) == 3 and all(type(size) is int for size in sizes)
+            and sizes[0] < sizes[1] < sizes[2]
+            and sizes[2] - sizes[0] >= GROWTH_THRESHOLD)
+
+
 def protection_members(report):
     groups = {}
     rows = report.get('retention_items', report.get('items', []))
@@ -171,7 +177,7 @@ def retention_alerts(stage, ranking, history, usable, changes):
         # worktrees twice and keeps a newly added parent from masking growth.
         paths = [path for path in common if not any(str(parent) in common for parent in Path(path).parents)]
         sizes = [sum(group[path] for path in paths) for group in groups]
-        if sizes[0] < sizes[1] < sizes[2] and sizes[2] - sizes[0] >= GROWTH_THRESHOLD:
+        if sustained_growth(sizes):
             growth = [dict(path=path, bytes=groups[-1][path], growth_bytes=groups[-1][path] - groups[0][path])
                       for path in paths if groups[-1][path] > groups[0][path]]
             growth.sort(key=lambda row: (-row['growth_bytes'], row['path']))
@@ -192,7 +198,8 @@ def assess(days, invocations, reports, samples):
         stages[stage] = status = {'report': latest.get('output') if latest else None,
                                   'complete': usable[-1], 'retention': ranking}
         status["retention_membership_changes"] = changes = []
-        alerts.extend(retention_alerts(stage, ranking, history, usable, changes))
+        trends = retention_alerts(stage, ranking, history, usable, changes)
+        alerts.extend(trends)
         for change in changes:
             change["day"] = days[change.pop("sample_index")].isoformat()
         if stage == 'bb-environments':
@@ -206,7 +213,17 @@ def assess(days, invocations, reports, samples):
             status['affected_roots'] = affected_root_sizes(kept, samples)
             for growth in status['affected_roots']:
                 sizes = growth['bytes_by_day']
-                if not all(type(size) is int for size in sizes) or not sizes[0] < sizes[1] < sizes[2]:
+                if not sustained_growth(sizes):
+                    continue
+                # Report a single alert when the same tree dominates a protection
+                # trend and its measured growth also explains the zero-delete alert.
+                matching = next((trend for trend in trends
+                                 if trend['kind'] == 'retention_protection_continuous_growth'
+                                 and trend['largest_paths'][0]['path'] == growth['path']
+                                 and trend['largest_paths'][0]['bytes'] == sizes[2]
+                                 and trend['largest_paths'][0]['growth_bytes'] == sizes[2] - sizes[0]), None)
+                if matching is not None:
+                    matching['corroborating_zero_deletions'] = growth
                     continue
                 alerts.append(dict(stage=stage, kind='zero_deletions_for_3_days_with_growth',
                                    reason='no removals in three complete scheduled executions', **growth))

@@ -9,7 +9,7 @@
 
 ## 1. 现行任务
 
-水位刹车使用快照 `98fb64b672657560`，增长计量使用快照 `a2a7554c334dc601`：
+水位刹车使用快照 `98fb64b672657560`，增长计量使用快照 `e26d65416a51cfdd`：
 
 | 任务 | ID | cron（Asia/Shanghai） | 命令 | 超时 |
 |---|---|---|---|---|
@@ -188,7 +188,7 @@ BB owner 盘点任务 `auto_ziaxnfa6kx4` 每天 05:45（Asia/Shanghai），调�
 
 ## 2. 不可变快照与发布
 
-仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `b5b789021cf99fbf`），包含
+仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `638972ad96f8eb47`），包含
 `git_tree_sweep_bb_cli.py`、`bb_environment_sweep.py`、`git_tree_sweep.py`、`git_tree_sweep_run.sh`、
 `git_tree_sweep_worker.sh`、`worktree_sweep.py`、`tmp_clone_sweep.py`、
 `daily_git_cleanup_check.py`、`bb_storage_maintenance.py` 九个脚本和 `manifest.json`。上一版七脚本性能快照为 `3c35f7ad513b5140`。
@@ -475,13 +475,14 @@ clone预演/执行预算均30分钟，worker仍先环境5分钟、linked15分钟
 
 ### OpenCraft owner prune（2026-11-28）
 
-`auto_-vwoibpctju` 每日 06:20（Asia/Shanghai），工作目录 `/data/code/opencraft`，保存脚本执行
-`/usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/7ec41b4155854883/opencraft_local_runtime.py --apply`。
+`auto_-vwoibpctju` 每日 06:20（Asia/Shanghai），工作目录 `/data/code/opencraft`，保存脚本先执行
+`/usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/830c855007d04cdd/opencraft_local_runtime.py --apply`。
 命令使用 `/usr/bin/timeout --signal=TERM 840`，BB 超时 900 秒。包装器调用 checkout 当前的 `npm run maintenance:local-runtime -- --apply`，
+然后限时 45 秒运行同快照的 `opencraft_workspace_trim.mjs --apply`：只回收独立工作台中登记的产物，见 storage-rules。
 不冻结或重写 opencraft owner 工具；其保留契约见 `docs/operations/local-runtime-retention.md`。
 PR #670 合并后与线上 owner handoff 同步：Node 26.7.0，保留 `.runtime`、`.local/execution-separation` 和 personal-relay 下的恢复配置等 19 个精确路径（完整清单见包装器 `PROTECTED_PATHS` 与 storage-rules）。不再整棵保护 personal-relay；owner 按 current/previous 回收更旧 releases，按 `.opencraft-disposable.json` 回收已登记验收产物。凭据、工作簿/Git、审计、恢复状态、进程、容器 bind mount（含 stopped/created）及检查未知继续保留。
 
-增长计量 `auto_u4kos3to-di` 使用快照 `d7ffde747e23010a`；`/data/code` 与 `/data/system-tmp` 的直接子项共享有界计量队列，登记指纹优先，单项 `timeout` 保留路径并将父根标为部分，不计入 unknown owner。
+增长计量 `auto_u4kos3to-di` 使用快照 `e26d65416a51cfdd`；`/data/code` 与 `/data/system-tmp` 的直接子项共享有界计量队列，登记指纹优先，单项 `timeout` 保留路径并将父根标为部分，不计入 unknown owner。
 更新每日 prompt 后执行 `python3 -I scripts/sync_daily_check_prompt.py --apply` 和 `--check`。
 任务保存命令、enabled、cron、时区、timeout、工作目录须读回一致；人工执行不替代首次 schedule 验收。
 逐项首次清理清单、df/du、PR #286 后新增路径的生产证据只保存在本机账本及
@@ -490,4 +491,4 @@ PR #670 合并后与线上 owner handoff 同步：Node 26.7.0，保留 `.runtime
 此次 #670 同步将任务的 inline owner 命令替换为仓库 `scripts/opencraft_local_runtime_run.sh` 的精确副本，
 其中仅有不可变快照入口，不执行维护记录中的可变脚本路径。发布后须比较 BB 读回 `execution.script`
 与该源文件逐字一致、快照包装器与仓库逐字一致，并核 manifest 哈希、0444/0555、19 个精确保护路径、
-Node 26.7.0、06:20/Asia/Shanghai、cwd 和 timeout。只更新此任务，不修改增长计量快照。
+Node 26.7.0、06:20/Asia/Shanghai、cwd 和 timeout。工作台清理和增长计量分别发布并读回。

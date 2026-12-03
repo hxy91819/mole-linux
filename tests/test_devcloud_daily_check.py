@@ -121,7 +121,7 @@ def test_three_completed_zero_delete_days_only_alert_for_matching_growth(stage, 
     invocations = {day: str(day) for day in DAYS}
     reports = {(stage, invocations[day]): dict(complete=True, items=[kept('/tmp/project/sub', 1)]) for day in DAYS}
     root = '/data/system-tmp'
-    sizes = [{root: size, '/data/code': size + 1} for size in (101, 102, 103)]
+    sizes = [{root: size, '/data/code': size + 1} for size in (30 * GIB, 31 * GIB, 33 * GIB)]
     middle = reports[(stage, invocations[DAYS[1]])]
     if case == 'deleted':
         middle['items'][0]['result'] = 'removed'
@@ -138,10 +138,34 @@ def test_three_completed_zero_delete_days_only_alert_for_matching_growth(stage, 
         [alert] = result['alerts']
         assert alert['stage'] == stage
         assert alert['path'] == root
-        assert alert['bytes_by_day'] == [101, 102, 103]
+        assert alert['bytes_by_day'] == [30 * GIB, 31 * GIB, 33 * GIB]
         assert alert['retention_reasons'] == ['locked']
     else:
         assert result['alerts'] == []
+
+
+def test_zero_deletions_small_three_day_growth_is_not_an_alert():
+    stage = 'clones'
+    reports = {(stage, day): dict(complete=True, items=[kept('/tmp/project', 1)]) for day in DAYS}
+    sizes = [{'/data/system-tmp': 1, '/data/code': 2},
+             {'/data/system-tmp': 2, '/data/code': 3},
+             {'/data/system-tmp': 2 * GIB, '/data/code': 3}]
+    result = daily.assess(DAYS, {day: day for day in DAYS}, reports, sizes)
+    assert result['alerts'] == []
+
+
+def test_same_growth_in_protection_and_zero_delete_reports_is_reported_once():
+    root = '/data/code/project'
+    sizes = [GIB, 2 * GIB, 4 * GIB]
+    reports = {}
+    for i, (day, size) in enumerate(zip(DAYS, sizes)):
+        rows = [kept(root, size, reason=f'process {100 + i} cwd')]
+        reports[('clones', day)] = dict(complete=True, items=rows, summary=sweep.summarize(rows))
+    [alert] = daily.assess(DAYS, {day: day for day in DAYS}, reports,
+                           [{root: size} for size in sizes])['alerts']
+    assert alert['kind'] == 'retention_protection_continuous_growth'
+    assert alert['corroborating_zero_deletions']['path'] == root
+    assert alert['corroborating_zero_deletions']['bytes_by_day'] == sizes
 
 
 def test_only_scheduled_invocation_with_execute_report_counts(tmp_path):

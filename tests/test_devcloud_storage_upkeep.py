@@ -2558,6 +2558,7 @@ def test_growth_fingerprints_assign_mono2_and_root_migrated_owners():
     assert g.owner('/data/code/mono2/.worktrees', rules).startswith('mono2 agent worktrees')
     assert g.owner('/data/root-migrated/agent-state/cursor/projects', rules).startswith('BB Cursor provider sessions')
     assert g.owner('/data/root-migrated/agent-state/bb-deployment-checkpoints', rules).startswith('BB deployment checkpoints')
+    assert g.owner('/data/code/opencraft-workspace', rules).startswith('opencraft agent 工作区暂存')
 
 
 def test_growth_discovery_measures_children_not_data_aggregate(tmp_path, monkeypatch):
@@ -3314,7 +3315,7 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
                              'saienscreditsystemrails_fixture', 'fast-feedback-rules-followup_fixture',
                              'scan-preview-drag-experiment_fixture'],
     }
-    for path in ('mono2/.worktrees', 'mono2/unrelated', 'opencraft'):
+    for path in ('mono2/.worktrees', 'mono2/unrelated', 'opencraft', 'opencraft-workspace'):
         (local / path).mkdir(parents=True)
     fixture_iterdir = g.Path.iterdir
     monkeypatch.setattr(g.Path, 'iterdir', lambda p: [p / n for n in listings[str(p)]]
@@ -3346,7 +3347,7 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
     assert rows['/data/code/mono2/.worktrees']['bytes'] == 10
     assert rows['/data/code/mono2/.worktrees']['owner'].startswith('mono2 agent worktrees')
     assert rows['/data/code/mono2']['alert_excluded']
-    assert rows['/data/code']['bytes'] == 20 + local.stat().st_blocks * 512
+    assert rows['/data/code']['bytes'] == 30 + local.stat().st_blocks * 512
     assert '/data/code/mono2/unrelated' not in rows
 
 
@@ -3680,10 +3681,51 @@ def test_opencraft_launcher_references_snapshot_of_current_wrapper():
     import hashlib
     import shlex
     scripts = Path(__file__).resolve().parents[1] / '.claude/skills/devcloud-storage-upkeep/scripts'
-    wrapper = scripts / 'opencraft_local_runtime.py'
-    manifest = {'files': [{'mode': '0444', 'name': wrapper.name,
-                           'sha256': hashlib.sha256(wrapper.read_bytes()).hexdigest()}]}
+    names = ('opencraft_local_runtime.py', 'opencraft_workspace_trim.mjs')
+    manifest = {'files': [{'mode': '0444', 'name': name,
+                           'sha256': hashlib.sha256((scripts / name).read_bytes()).hexdigest()}
+                          for name in names]}
     digest = hashlib.sha256((json.dumps(manifest, indent=2) + '\n').encode()).hexdigest()[:16]
-    command = shlex.split((scripts / 'opencraft_local_runtime_run.sh').read_text().splitlines()[-1])
-    assert command == ['exec', '/usr/bin/python3', '-I',
-                       f'/data/tools/devcloud-storage-upkeep/releases/{digest}/{wrapper.name}', '--apply']
+    commands = [shlex.split(line) for line in
+                (scripts / 'opencraft_local_runtime_run.sh').read_text().splitlines()[2:]]
+    root = f'/data/tools/devcloud-storage-upkeep/releases/{digest}'
+    assert commands == [
+        ['/usr/bin/python3', '-I', f'{root}/{names[0]}', '--apply'],
+        ['exec', '/usr/bin/timeout', '45', '/root/.nvm/versions/node/v26.7.0/bin/node',
+         f'{root}/{names[1]}', '--apply'],
+    ]
+
+
+def test_opencraft_workspace_trim_removes_only_idle_declared_artifacts(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node unavailable')
+    root = tmp_path / '.local'
+    stage = root / 'arbitrary-stage'
+    for name in ('old', 'recent', 'live', 'unregistered', 'mounted', 'protected'):
+        (stage / name).mkdir(parents=True)
+    (stage / '.opencraft-disposable.json').write_text(json.dumps(
+        dict(version=1, paths=['old', 'recent', 'live', 'mounted', 'protected'])))
+    module = Path(__file__).resolve().parents[1] / (
+        '.claude/skills/devcloud-storage-upkeep/scripts/opencraft_workspace_trim.mjs')
+    snippet = f"""
+import {{ trim }} from {json.dumps(module.as_uri())};
+import {{ basename }} from 'node:path';
+const args = {{
+    root: {json.dumps(str(root))}, report: () => {{}},
+    mounted: async path => basename(path) === 'mounted',
+    dockerReferences: async () => ({{ roots: [], unknown: false }}),
+    inspect: async path => ({{
+        ageDays: basename(path) === 'recent' ? 6.999 : 7,
+        refs: basename(path) === 'live' ? [1] : [],
+        gitDescendant: basename(path) === 'protected',
+    }}),
+}};
+console.log(JSON.stringify([await trim(args), await trim({{...args, apply: true}})]));
+"""
+    preview, actual = json.loads(subprocess.check_output(
+        [node, '--input-type=module', '-e', snippet], text=True, timeout=20))
+    assert [Path(row['path']).name for row in preview if row['status'] == 'would-remove'] == ['old']
+    assert [Path(row['path']).name for row in actual if row['status'] == 'removed'] == ['old']
+    assert {path.name for path in stage.iterdir()} == {
+        'recent', 'live', 'unregistered', 'mounted', 'protected', '.opencraft-disposable.json'}

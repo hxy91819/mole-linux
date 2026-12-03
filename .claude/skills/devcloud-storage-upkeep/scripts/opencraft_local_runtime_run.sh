@@ -1,3 +1,4 @@
 #!/bin/bash
 set -euo pipefail
-exec /usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/7ec41b4155854883/opencraft_local_runtime.py --apply
+/usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/830c855007d04cdd/opencraft_local_runtime.py --apply
+exec /usr/bin/timeout 45 /root/.nvm/versions/node/v26.7.0/bin/node /data/tools/devcloud-storage-upkeep/releases/830c855007d04cdd/opencraft_workspace_trim.mjs --apply

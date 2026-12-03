@@ -382,6 +382,7 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
 | `/data/root-storage-20260912/root/.local/share/pnpm/store` | pnpm store (pnpm_store_prune.py) |
 | `/data/root-storage-20260912/root/.local/share/cursor-agent/versions` | agent-cli-updates 更新器 |
 | `/data/code/opencraft` | opencraft（owner maintenance:local-runtime；mole-linux 每日调度） |
+| `/data/code/opencraft-workspace` | opencraft agent 工作区暂存（闲置后清理 `.local` 可重建旧版本） |
 | `/data/code/mono2/.worktrees` | mono2 agent worktrees（linked/clone sweep） |
 | `/data/root-migrated/agent-state/cursor/projects` | BB Cursor provider sessions（cursor_session_sweep.mjs 每日） |
 | `/data/root-migrated/agent-state/bb-deployment-checkpoints` | BB deployment checkpoints（保留最近两次成功部署的检查点） |
@@ -406,11 +407,16 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
 
 ## OpenCraft checkout 本地运行目录
 
-- owner 是 opencraft，清理方是其 `npm run maintenance:local-runtime -- --apply`；mole-linux 只负责每日调度，不新增递归删除逻辑。工作目录固定 `/data/code/opencraft`，包装入口为 upkeep 的 `scripts/opencraft_local_runtime.py`（默认预演，`--apply` 执行），Node 26.7.0。保存任务脚本逐字使用仓库的 `opencraft_local_runtime_run.sh`，该脚本只调用不可变快照中的包装器；发布时核对快照字节与仓库一致。
+- owner 是 opencraft，清理方是其 `npm run maintenance:local-runtime -- --apply`；主检出的删除仍由此 owner 命令处理。工作目录固定 `/data/code/opencraft`，包装入口为 upkeep 的 `scripts/opencraft_local_runtime.py`（默认预演，`--apply` 执行），Node 26.7.0。保存任务脚本逐字使用仓库的 `opencraft_local_runtime_run.sh`，该脚本只调用不可变快照中的入口；发布时核对快照字节与仓库一致。
 - 扫描根显式固定为 checkout 的 `.local` 与 `.runtime`，进程根固定为宿主 `/proc`，不能继承测试 proc/root 覆盖。凭据、`team-credentials`/`credentials`/`private`、工作簿/Git 历史、审计记录、活进程 cwd/root/exe/maps/fd、Docker bind mount（含 stopped/created 容器）和显式保护根保留；无法完整检查进程、Docker、声明或指针时保留。删除前由 owner 重新检查声明、指针、引用与保护条件，无引用历史目录不按年龄等待。
 - PR #670 已修复显式下载/暂存的生产端。`record-core-official`/`record-core-669-official` 使用临时 artifact workspace，结束或失败即收尾；验收凭据与小型 receipt 保留。维护工具单独检查 `.local/<owner>/compose/releases`，保留 `current` 和 `previous`，旧部署无 previous 时保留最新其他 release；缺失/无效/断链指针保留全部。过期 release 仍受凭据、其他链接、进程、容器和显式根保护。工作簿只回收 direct stage 中 `.opencraft-disposable.json` 明确登记且已完成验收的可重建产物，不删除工作簿本身、Git 历史、receipt 或恢复状态。
 - 11-18 恢复契约沿用，11-28 owner 将旧 `.local/personal-relay` 整棵保护收窄为 19 个精确路径（以包装器 `PROTECTED_PATHS` 为执行清单）：`.runtime`、`.local/execution-separation`；`.local/personal-relay/` 下的 `__pycache__`、`deployment`、`releases`、`reports`、`private`、`current`、`artifacts`、`backups`；其 `compose/` 下的 `known_hosts`、`mason-env-new.json`、`site.env`、`compose.sh`、`migration-receipt.json`、`mason-smoke-expected.json`、`sync-codex-auth.py`、`compose.mason.yaml`、`migrate-mason-state.py`。外部额外保护根只追加。不得重新保护整个 personal-relay、compose 或 compose/releases，否则会阻止 owner 的细粒度回收。
 - 每天 06:20 执行 owner apply，900 秒 BB 任务超时、命令边界 `/usr/bin/timeout --signal=TERM 840`。结果由 BB 保存 stdout/stderr/exit，owner 删除记录在 `.local/maintenance/local-runtime-retention.jsonl`。首次预演和执行已在 owner #670 维护记录中完成；后续按上述规则自动执行，不修改 opencraft 源码或绕过 owner 工具递归删除。
+- **独立 agent 工作台** `/data/code/opencraft-workspace/.local` 不在上述 owner 命令的扫描根内。
+  06:20 任务随后运行 `opencraft_workspace_trim.mjs`，只认直属阶段（含 steward 下直属阶段）的
+  `.opencraft-disposable.json`（`version: 1`、`paths` 为阶段内可重建产物的相对路径），不按版本名称猜测。
+  只处理物理目录，最新后代 mtime 满 7 天、无进程或容器引用、无宿主挂载、无凭据、数据库、Git 或私有内容才清理；
+  无登记或证据未知时保留。owner 只在本地阶段目录登记可重建产物；工作簿、发版回执和恢复资料不登记。
 
 ## 包缓存
 
