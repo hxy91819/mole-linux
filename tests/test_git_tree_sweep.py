@@ -1674,6 +1674,22 @@ def test_configuration_name_collision_keeps_all_matching_clones(case):
     assert all(x['collision'] for x in inventory['configuration_name_references'])
 
 
+def test_chrome_dictionary_is_not_a_name_reference(case):
+    c = case
+    path = c.root / 'google-chrome/ZxcvbnData/1/words.txt'
+    path.parent.mkdir(parents=True)
+    checkout = c.root / 'distinctive-project'
+    path.write_text(checkout.name)
+    inventory = {'trees': {str(checkout): 'clone'}}
+    anchors = {}
+    c.m.configuration_name_anchors(anchors, inventory, [str(path)])
+    assert anchors == {}
+    config = c.root / 'settings.txt'
+    config.write_text(path.read_text())
+    c.m.configuration_name_anchors(anchors, inventory, [str(config)])
+    assert str(checkout) in anchors
+
+
 def test_reviewed_preview_detects_additional_candidates_and_types(case):
     c=case;p=c.root/'reviewed.json'
     p.write_text(json.dumps({'mode':'dry-run','complete':True,'error':None,
@@ -3805,3 +3821,20 @@ def test_dirty_guard_never_releases_live_owner_evidence(case, monkeypatch, bound
             'project-source': 'BB project source', 'undestroyed-environment': 'undestroyed',
             'process': 'process 123 cwd', 'mount': 'mounted path'}[boundary]):
         c.m.dirty_live_guard(path)
+
+
+def test_linked_inventory_preview_uses_registration_but_sink_rechecks(case, monkeypatch):
+    c = case
+    target = linked(c)
+    ctx = linked_empty_context(c)
+    registration = linked_row(c, target)
+    original = c.m.linked_registrations
+    monkeypatch.setattr(c.m, 'linked_registrations',
+                        lambda _main: pytest.fail('preview re-listed the main'))
+    row = c.m.linked_plan(registration, ctx, inventoried=True)
+    assert row['action'] == 'remove', row
+    monkeypatch.setattr(c.m, 'linked_registrations', original)
+    monkeypatch.setattr(c.m, 'linked_context', lambda: ctx)
+    shell('git', 'worktree', 'lock', str(target), cwd=c.repo)
+    c.m.linked_execute([row], c.root / 'events', 'test')
+    assert row['result'] == 'kept' and 'locked' in row['reason'] and target.exists()

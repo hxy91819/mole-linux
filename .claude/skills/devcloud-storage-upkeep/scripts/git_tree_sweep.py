@@ -1817,6 +1817,12 @@ def configuration_name_anchors(anchors, inventory, sources=None, refs=None):
     evidence = []
     for path in sorted(set(name_config_sources() if sources is None else sources)):
         checkpoint()
+        # Chrome/Chromium ship zxcvbn word lists as data, not configuration.
+        physical = Path(canonical(path))
+        if (physical.suffix == '.txt' and 'ZxcvbnData' in physical.parts
+                and {'google-chrome', 'chromium', 'google-chrome-beta', 'google-chrome-unstable'}
+                .intersection(physical.parts)):
+            continue
         try:
             info = os.stat(path)
             if not stat.S_ISREG(info.st_mode) or info.st_size > CONFIG_TEXT_LIMIT:
@@ -3435,10 +3441,13 @@ def linked_inventory(sources):
     return mains, failures
 
 
-def linked_state(registration, context):
+def linked_state(registration, context, *, inventoried=False):
     path, main = registration['path'], registration['main']
-    _, current = linked_registrations(main)
-    live = next((r for r in current if r['path'] == path), None)
+    if inventoried:
+        live = registration
+    else:
+        _, current = linked_registrations(main)
+        live = next((r for r in current if r['path'] == path), None)
     if not live:
         raise ws.Keep('linked registration disappeared')
     if 'locked' in live:
@@ -3455,6 +3464,8 @@ def linked_state(registration, context):
         raise ws.Keep(identity_reason)
     if not stat.S_ISDIR(before.st_mode) or path != canonical(path):
         raise ws.Keep('worktree directory identity unknown')
+    if time.time() - before.st_mtime < 86400:
+        raise ws.Keep('active within 24h')
     common, gitdir, primary = metadata(path, 'linked')
     if primary != main:
         raise ws.Keep('worktree main changed')
@@ -3467,7 +3478,7 @@ def linked_state(registration, context):
         raise exc
     nested_git = False
     # Shared common-dir fetches/other worktrees do not refresh this worktree.
-    for root in (path, gitdir):
+    for root in (gitdir, path):
         for parent, dirs, files in os.walk(root, followlinks=False, onerror=failed):
             checkpoint()
             if parent == path:
@@ -3528,11 +3539,11 @@ def linked_state(registration, context):
                 **({'dirty_archive': dirty} if dirty else {}))
 
 
-def linked_plan(registration, context):
+def linked_plan(registration, context, *, inventoried=False):
     row = dict(registration, action='keep', archives=[])
     row.pop('dirty_archive', None)
     try:
-        row.update(linked_state(registration, context))
+        row.update(linked_state(registration, context, inventoried=inventoried))
         if row.get('dirty_archive'):
             url = dirty_origin(row['path'])
             dirty_live_guard(row['path'])
@@ -3669,17 +3680,26 @@ def linked_main(argv=None):
             mains, failures = linked_inventory(sources)
             registrations = [row for entries in mains.values() for row in entries]
             with cf.ThreadPoolExecutor(8) as pool:
-                rows = list(pool.map(lambda row: linked_plan(row, context), registrations))
+                rows = list(pool.map(lambda row: linked_plan(row, context, inventoried=True), registrations))
             registered_paths = {row['path'] for row in rows}
             rows.extend(dict(failure, type='linked', action='keep', archives=[], reason='Git registration unavailable: ' + failure['reason'])
                         for failure in failures if failure['path'] not in registered_paths and os.path.isfile(os.path.join(failure['path'], '.git')))
-            def measure(row):
-                try:
-                    out = command(['du','-sx','-B1','--',row['path']],timeout=60,check=False)
-                    row['bytes'] = int(out.stdout.split()[0]) if out.returncode == 0 else None
-                except Exception: row['bytes'] = None
-            with cf.ThreadPoolExecutor(8) as pool: list(pool.map(measure, rows))
             scope_dirty_batch(rows, args.dirty_only)
+            def measure(rows_to_measure, seconds):
+                deadline = min(DEADLINE, time.monotonic() + seconds)
+                def size(row):
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return
+                    try:
+                        out = command(['du','-sx','-B1','--',row['path']],timeout=min(45,left),check=False)
+                        row['bytes'] = int(out.stdout.split()[0]) if out.returncode == 0 else None
+                    except Exception:
+                        row['bytes'] = None
+                with cf.ThreadPoolExecutor(4) as pool:
+                    list(pool.map(size, rows_to_measure))
+            # Best-effort sizing cannot consume the time needed for cleanup.
+            measure([row for row in rows if row['action'] != 'keep'], 30)
             persist(log, {'event':'planned','seconds':time.monotonic()-started,'summary':summarize(rows)})
             if args.reviewed_preview:
                 prior = json.loads(Path(args.reviewed_preview).read_text())
@@ -3687,13 +3707,19 @@ def linked_main(argv=None):
                 comparison = reviewed_comparison(rows,args.reviewed_preview)
                 if comparison['added']: raise ws.Keep('new linked candidates outside reviewed preview; no actions performed')
             if args.execute: linked_execute(rows,log,stamp)
-            for main in (() if args.dirty_only else mains):
+            def prune(main):
                 try:
                     flags = [] if args.execute else ['--dry-run']
                     out = source_git(main,'worktree','prune','--verbose',*flags)
                     entry = {'main':main,'mode':'execute' if args.execute else 'dry-run','result':'ok','output':out.stdout+out.stderr}
                 except Exception as exc: entry = {'main':main,'result':'kept','reason':ws.failure_text(exc)}
-                prunes.append(entry); persist(log,dict(entry,event='prune'))
+                return entry
+            if not args.dirty_only:
+                with cf.ThreadPoolExecutor(8) as pool:
+                    for entry in pool.map(prune, mains):
+                        prunes.append(entry); persist(log,dict(entry,event='prune'))
+            measure([row for row in rows if row['action'] == 'keep'],
+                    max(0, min(120, DEADLINE - time.monotonic() - 2)))
         except Exception as exc: error = ws.failure_text(exc)
         if time.monotonic() >= DEADLINE: error = error or 'time budget reached'
         report = {'schema_version':3,'policy':'linked','mode':'execute' if args.execute else 'dry-run','timestamp':stamp,'bb_cli':os.environ.get('BB_CLI'),

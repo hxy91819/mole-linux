@@ -1,6 +1,8 @@
-// Trim only owner-declared artifacts in the OpenCraft agent workbench.
+// Trim declared artifacts and verifiably generated paths in an agent workbench.
 import { lstat, readFile, readdir, realpath, rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
 const ROOT = '/data/code/opencraft-workspace/.local';
@@ -30,6 +32,82 @@ async function declarations(stage) {
   return [...new Set(paths.map(name => join(stage, name)))];
 }
 
+const execute = promisify(execFile);
+const outputs = new Set(['node_modules', '.pnpm', 'dist', 'build', '.next', 'target', '.turbo', '__pycache__']);
+const retained = /^(?:\.git|\.runtime|maintenance|private|team-credentials|credentials)$|^(?:releases?|backups?|receipts?|recovery)(?:$|[-_])/i;
+const packageLocks = ['pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'npm-shrinkwrap.json', 'bun.lock'];
+async function regular(path) {
+  try { return (await lstat(path)).isFile(); }
+  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+}
+
+export async function generated(path, stage) {
+  const name = basename(path), parent = dirname(path);
+  if (!outputs.has(name)) return false;
+  if (name === '__pycache__') {
+    const entries = await readdir(path, { withFileTypes: true });
+    if (!entries.length) return false;
+    for (const entry of entries) {
+      const match = /^(.*)\.(?:cpython|pypy)-[0-9]+(?:\.opt-[0-9]+)?\.pyc$/.exec(entry.name);
+      if (!entry.isFile() || !match || !await regular(join(parent, match[1] + '.py'))) return false;
+    }
+    return true;
+  }
+  if (name === 'target') return await regular(join(parent, 'Cargo.toml')) && await regular(join(path, '.rustc_info.json'));
+  let packageRoot = parent;
+  while (under(packageRoot, stage) && !await regular(join(packageRoot, 'package.json'))) packageRoot = dirname(packageRoot);
+  if (!under(packageRoot, stage)) return false;
+  if (name === 'node_modules' || name === '.pnpm') {
+    for (let directory = packageRoot; under(directory, stage); directory = dirname(directory)) {
+      if ((await Promise.all(packageLocks.map(lock => regular(join(directory, lock))))).some(Boolean)) return true;
+    }
+    return name === 'node_modules' && await regular(join(path, '.modules.yaml'));
+  }
+  if (name === '.next') return await regular(join(path, 'BUILD_ID'));
+  if (name === '.turbo') return await regular(join(packageRoot, 'turbo.json'));
+  // A package build plus Git's ignore rule distinguish generated output from
+  // source directories coincidentally called build or dist.
+  if (!await regular(join(parent, 'package.json'))) return false;
+  const pkg = JSON.parse(await readFile(join(parent, 'package.json'), 'utf8'));
+  if (typeof pkg.scripts?.build !== 'string') return false;
+  try {
+    const { stdout } = await execute('git', ['-C', parent, 'check-ignore', '-v', '--', name], { timeout: 5000 });
+    const pattern = stdout.split('\t', 1)[0].split(':').at(-1);
+    return [name, '/' + name, '**/' + name, name + '/', '/' + name + '/', '**/' + name + '/'].includes(pattern);
+  } catch (error) {
+    if (error.code === 1) return false;
+    throw error;
+  }
+}
+
+async function generatedPaths(stage, mounted) {
+  const pending = [stage], paths = [];
+  while (pending.length) {
+    const parent = pending.pop();
+    for (const path of await directories(parent)) {
+      const name = basename(path);
+      if (retained.test(name)) continue;
+      if (outputs.has(name)) {
+        if (await generated(path, stage)) paths.push(path);
+      } else if (!await mounted(path)) pending.push(path);
+    }
+  }
+  return paths;
+}
+
+async function tracked(path) {
+  const parent = dirname(path);
+  try {
+    const { stdout } = await execute('git', ['-C', parent, 'ls-files', '-z', '--', basename(path)], { timeout: 5000 });
+    return Boolean(stdout);
+  } catch (error) {
+    // No enclosing checkout cannot have tracked files. Nested Git markers
+    // are checked by the owner inspector before any removal.
+    if (error.code === 128 && error.stderr.includes('not a git repository')) return false;
+    throw error;
+  }
+}
+
 async function mountedBelow(path) {
   const mounts = await readFile('/proc/self/mountinfo', 'utf8');
   return mounts.trimEnd().split('\n').some(line => {
@@ -40,7 +118,7 @@ async function mountedBelow(path) {
 }
 
 export async function trim({ root = ROOT, apply = false, now = Date.now(), inspect, dockerReferences,
-  mounted = mountedBelow, report = console.log }) {
+  mounted = mountedBelow, stageReferences, report = console.log }) {
   if (await realpath(root) !== root) throw new Error('nonphysical workbench root');
   const steward = join(root, 'steward');
   const owners = await directories(root);
@@ -49,7 +127,12 @@ export async function trim({ root = ROOT, apply = false, now = Date.now(), inspe
   const rows = [];
   for (const stage of stages) {
     try {
-      const paths = await declarations(stage);
+      const declared = await declarations(stage);
+      const stageStat = await lstat(stage);
+      let stageMtime = stageStat.mtimeMs;
+      const automatic = stageStat.mtimeMs <= now - 7 * 86400_000 && !await mounted(stage)
+        ? await generatedPaths(stage, mounted) : [];
+      const paths = [...new Set([...declared, ...automatic])];
       for (const path of paths.filter(path => !paths.some(parent => parent !== path && under(path, parent)))) {
         let status = 'kept';
         let reason;
@@ -63,19 +146,25 @@ export async function trim({ root = ROOT, apply = false, now = Date.now(), inspe
           } else {
             const docker = await dockerReferences();
             const state = await inspect(path, now);
-            if (state.unknown || docker.unknown) reason = 'reference check unknown';
-            else if (state.refs.length || docker.roots.some(p => under(path, p) || under(p, path))) reason = 'live reference';
+            const explicit = declared.includes(path);
+            const refs = !explicit && stageReferences ? await stageReferences(stage) : { refs: [], unknown: false };
+            if (state.unknown || refs.unknown || docker.unknown) reason = 'reference check unknown';
+            else if (state.refs.length || refs.refs.length || docker.roots.some(p => under(path, p) || under(p, path))) reason = 'live reference';
             else if (state.sensitive || state.credential || state.protectedDescendant || state.gitDescendant) reason = 'protected contents';
             else if (!(state.ageDays >= 7)) reason = 'idle less than 7 days';
-            else if (!(await declarations(stage)).includes(path) || await realpath(path) !== path ||
+            else if (explicit ? !(await declarations(stage)).includes(path) :
+                     await tracked(path) || !await generated(path, stage) ||
+                     (await lstat(stage)).mtimeMs !== stageMtime) reason = 'disposable evidence changed';
+            else if (await realpath(path) !== path ||
                      await mounted(path)) reason = 'candidate changed';
             else {
               const fresh = await lstat(path);
               if (initial.dev !== fresh.dev || initial.ino !== fresh.ino ||
                   initial.mtimeMs !== fresh.mtimeMs || initial.ctimeMs !== fresh.ctimeMs) reason = 'candidate changed';
               else if (apply) {
-                // SAFE: owner-declared physical artifact with fresh identity and usage checks.
+                // SAFE: physical artifact with owner or ecosystem evidence with fresh identity and usage checks.
                 await rm(path, { recursive: true });
+                if (dirname(path) === stage) stageMtime = (await lstat(stage)).mtimeMs;
                 status = 'removed';
               } else status = 'would-remove';
             }
@@ -83,21 +172,21 @@ export async function trim({ root = ROOT, apply = false, now = Date.now(), inspe
         } catch (error) {
           reason = error.code === 'ENOENT' ? 'vanished' : error.message;
         }
-        rows.push({ path, status, ...(reason ? { reason } : {}) });
+        rows.push({ path, status, source: declared.includes(path) ? 'declared' : 'generated', ...(reason ? { reason } : {}) });
       }
     } catch (error) {
       rows.push({ path: stage, status: 'kept', reason: error.message });
     }
   }
-  report(JSON.stringify({ workspace_trim: apply ? 'apply' : 'dry-run', declared_candidates: rows.length, rows }));
+  report(JSON.stringify({ workspace_trim: apply ? 'apply' : 'dry-run', declared_candidates: rows.length - rows.filter(row => row.source === "generated").length, generated_candidates: rows.filter(row => row.source === "generated").length, rows }));
   return rows;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   if (process.argv.includes('--help')) console.log('opencraft_workspace_trim.mjs [--apply]');
   else {
-    const { inspect } = await import(OWNER + '/prune-local-runtime.mjs');
+    const { inspect, processReferences } = await import(OWNER + '/prune-local-runtime.mjs');
     const { dockerReferences } = await import(OWNER + '/artifact-retention.mjs');
-    await trim({ inspect, dockerReferences, apply: process.argv.includes('--apply') });
+    await trim({ inspect, stageReferences: processReferences, dockerReferences, apply: process.argv.includes('--apply') });
   }
 }

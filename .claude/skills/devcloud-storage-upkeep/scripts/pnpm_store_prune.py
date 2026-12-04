@@ -159,13 +159,13 @@ def installed_pnpm():
             yield str(binary)
 
 
-def discovery_paths():
+def discovery_paths(failures=None):
     # Dependency/package cache configs are not project configuration.
     return local.inventory(['(', '-type', 'd', '(', '-name', 'node_modules',
                             '-o', '-name', '.git', ')', '-prune', '-false', '-o', '(',
                             '-name', '.npmrc', '-o', '-name', 'npmrc', '-o',
                             '(', '-type', 'd', '-name', 'v[0-9]*', ')', ')', ')'],
-                           exclude={str(DOCKER_STORAGE)})
+                           exclude={str(DOCKER_STORAGE)}, failures=failures)
 
 
 def configured_stores(config):
@@ -243,7 +243,8 @@ def discover_roots(selected=None):
                 errors.append(f'{binary} in {cwd}: {ws.failure_text(exc)}')
     configs = []
     layout_roots = set()
-    for path in discovery_paths():
+    failed_shards = []
+    for path in discovery_paths(failed_shards):
         if path.name in ('.npmrc', 'npmrc'):
             configs.append(path)
         elif path.name in STORE_MAJORS:
@@ -253,6 +254,8 @@ def discover_roots(selected=None):
                     layout_roots.add(str(path.parent))
             except FileNotFoundError:
                 continue
+            except OSError as exc:
+                failed_shards.append(([str(path)], str(exc)))
     configs.extend(Path(ws.ENV[key]) for key in ('NPM_CONFIG_USERCONFIG', 'NPM_CONFIG_GLOBALCONFIG',
                                                  'npm_config_userconfig', 'npm_config_globalconfig')
                    if ws.ENV.get(key))
@@ -267,6 +270,11 @@ def discover_roots(selected=None):
     for root in sorted(layout_roots, key=lambda path: (path.count('/'), path)):
         if not any(other in map(str, Path(root).parents) for other in roots):
             add(root)
+    for paths, detail in failed_shards:
+        errors.append(f'filesystem discovery skipped {", ".join(paths)}: {detail}')
+        for root in tuple(roots):
+            if any(Path(root).is_relative_to(path) or Path(path).is_relative_to(root) for path in paths):
+                roots.discard(root)
     # realpath resolves symlinks but cannot collapse bind mounts such as
     # /tmp and /data/system-tmp. Keep one stable path per physical store.
     physical = {}
@@ -349,8 +357,17 @@ def main(argv=None):
                 roots = [root for root in roots if os.path.samefile(root, selected)]
                 if not roots:
                     raise RuntimeError('requested root is not a discovered pnpm store')
-            versions = [p for root in roots for p in sorted(Path(root).iterdir())
-                        if re.fullmatch(r'v[0-9]+', p.name)]
+            versions = []
+            for root in roots:
+                try:
+                    versions.extend(p for p in sorted(Path(root).iterdir())
+                                    if re.fullmatch(r'v[0-9]+', p.name))
+                except OSError as exc:
+                    failed = True
+                    reason = f'store enumeration failed: {root}: {exc}'
+                    print('pnpm discovery: ' + reason, file=sys.stderr)
+                    with open(log, 'a') as handle:
+                        handle.write(json.dumps({'result': 'discovery-error', 'reason': reason}) + '\n')
             try:
                 native = ws.run(['pnpm', '--version'], cwd=NEUTRAL_CWD, timeout=120).stdout.strip()
                 native_major = int(native.split('.', 1)[0])

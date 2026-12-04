@@ -327,6 +327,24 @@ class CleanupTests(unittest.TestCase):
                         mock.patch.object(m.time, 'sleep', side_effect=exits):
                     self.assertEqual(self.probe()['processes'], [])
 
+    def test_proc_exit_during_second_stat_is_not_a_candidate_failure(self):
+        proc = self.fake_process()
+        (proc / 'cwd').unlink()
+        real_read = Path.read_text
+        calls = 0
+
+        def read(path, *args, **kwargs):
+            nonlocal calls
+            if path == proc / 'stat':
+                calls += 1
+                if calls == 2:
+                    raise FileNotFoundError('pid exited')
+            return real_read(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'read_text', read):
+            assert not self.probe()['processes']
+        assert calls == 2
+
     def test_live_process_with_persistently_missing_evidence_is_refused(self):
         proc = self.fake_process()
         original = Path.read_text
@@ -532,6 +550,25 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(output['deferred'], 72)
         self.assertEqual(output['deferred_reason'], 'execution budget')
 
+    def test_ca_exception_requires_intact_package_record(self):
+        import base64
+        import hashlib
+
+        for relative, package in [('certifi/cacert.pem', 'certifi'),
+                                  ('pip/_vendor/certifi/cacert.pem', 'pip')]:
+            site = self.root / package / 'site-packages'
+            bundle = self.old(f'{package}/site-packages/{relative}', '-----BEGIN CERTIFICATE-----\nfixture')
+            record = site / f'{package}-1.0.dist-info' / 'RECORD'
+            digest = base64.urlsafe_b64encode(hashlib.sha256(bundle.read_bytes()).digest()).decode().rstrip('=')
+            self.assertFalse(m.installed_public_ca(bundle))
+            self.old(str(record.relative_to(self.root)), f'{relative},sha256={digest},{bundle.stat().st_size}\n')
+            self.assertTrue(m.installed_public_ca(bundle))
+            self.tree(self.root / package)
+            bundle.write_text('-----BEGIN CERTIFICATE-----\nchanged')
+            self.assertFalse(m.installed_public_ca(bundle))
+            with self.assertRaisesRegex(m.CandidateSkipped, 'credential or backup'):
+                self.tree(self.root / package)
+
     def test_timeout_discards_plan_instead_of_deleting_prefix(self):
         self.old('first.log')
         code, output = self.run_cli(['--execute'], validate_root=lambda _: self.root,
@@ -542,7 +579,7 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue((self.root / 'first.log').exists())
 
     def test_recheck_races_are_logged_and_later_batches_delete(self):
-        names = ('active.log', 'changed.log', 'staged.log', 'later.log')
+        names = ('active.log', 'changed.log', 'staged.log', 'proc.log', 'later.log')
         plan = [self.candidate(name) for name in names]
         self.old('changed.log', 'updated since preview')
         staged_inode = (self.root / 'staged.log').stat().st_ino
@@ -550,6 +587,8 @@ class CleanupTests(unittest.TestCase):
         def probe(path, deadline, known=None):
             if path == self.root:
                 return {**self.live, 'reserved': {'active.log'}}
+            if path.name == 'proc.log':
+                raise m.ProcessEvidenceMissing('live PID evidence missing')
             reserved = {'.'} if path.name == 'staged.log' else set()
             return {**self.live, 'reserved': reserved}
 
@@ -557,15 +596,15 @@ class CleanupTests(unittest.TestCase):
             if not preview:
                 item.unlink()  # Private fixture.
 
-        with mock.patch.object(m, 'BATCH_SIZE', 3), mock.patch.object(m, 'process_snapshot', side_effect=probe):
+        with mock.patch.object(m, 'BATCH_SIZE', 4), mock.patch.object(m, 'process_snapshot', side_effect=probe):
             code, output = self.run_cli(['--execute'], validate_root=lambda _: self.root,
                                         trusted=lambda _: None, build_plan=lambda *args: (plan, {'recent': 4}),
                                         owner_delete=sink)
         self.assertEqual(code, 0, output)
         self.assertEqual({key: output[key] for key in ('status', 'deleted', 'failed', 'skipped', 'deferred')},
-                         {'status': 'ok', 'deleted': 1, 'failed': 0, 'skipped': 3, 'deferred': 0})
+                         {'status': 'ok', 'deleted': 1, 'failed': 0, 'skipped': 4, 'deferred': 0})
         reasons = ['candidate acquired a live reference', 'candidate changed since preview',
-                   'staged item acquired a process or mount reference']
+                   'staged item acquired a process or mount reference', 'live PID evidence missing']
         self.assertEqual(output['skipped_reasons'], dict.fromkeys(reasons, 1))
         self.assertEqual(output['scan_skipped'], {'recent': 4})
         rows = [json.loads(line) for line in m.LOG.read_text().splitlines()]

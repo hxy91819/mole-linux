@@ -404,6 +404,21 @@ def tagged_images(args, report, quiet_notes):
         quiet_notes.append(f'{target}: measure failed: {exc}')
 
 
+def verify_old_images(report, quiet_notes):
+    """Use the same image policy on a new inventory after successful cleanup."""
+    rows, notes = [], []
+    tagged_images(argparse.Namespace(execute=False), rows, notes)
+    if report_failed(rows):
+        report.extend(rows)
+        quiet_notes.extend(notes)
+        return
+    remaining = [row['target'] for row in rows if row['action'].startswith('docker image rm ')]
+    report.append({'target': 'docker old image verification', 'action': 'checked',
+                   'remaining': remaining})
+    if remaining:
+        quiet_notes.append('WARNING: eligible Docker images remain after cleanup: ' + ', '.join(remaining))
+
+
 def builder_cap(report, quiet_notes):
     try:
         help_result = run(['docker', 'builder', 'prune', '--help'], timeout=60)
@@ -423,7 +438,7 @@ def verify_builder_limit(report, quiet_notes):
     """Check Docker's post-prune total even when prune reports successful zero reclaim."""
     target = 'docker BuildKit cache limit verification'
     try:
-        result = run(['docker', 'system', 'df', '--format', '{{json .}}'], timeout=120)
+        result = run(['docker', 'system', 'df', '--format', '{{json .}}'], timeout=240)
         if result.returncode:
             raise ValueError(result.stderr.strip() or 'docker system df failed')
         rows = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
@@ -516,6 +531,8 @@ def _docker_caps_locked(args, report, quiet_notes):
 
     if args.execute:
         verify_builder_limit(report, quiet_notes)
+        if not report_failed(report):
+            verify_old_images(report, quiet_notes)
 
 
 def report_failed(report):

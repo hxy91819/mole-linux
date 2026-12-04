@@ -13,6 +13,8 @@ Examples: python3 bin/devcloud.py clean-tmp --json
 from __future__ import annotations
 
 import argparse
+import base64
+import csv
 import ctypes
 import fcntl
 import hashlib
@@ -89,6 +91,13 @@ class Refused(RuntimeError):
 
 class CandidateSkipped(Refused):
     """Local evidence that an item must be retained."""
+
+
+class ProcessEvidenceMissing(CandidateSkipped):
+    """A live PID still has missing evidence after retries."""
+
+
+PROCESS_GUARD_SKIP = 'devcloud-clean: live process evidence temporarily missing'
 
 
 def checkpoint(deadline):
@@ -253,7 +262,7 @@ def process_snapshot(root, deadline, known=None):
                 before = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
                 if known is not None and known.get(proc.name) == before[19]:
                     break
-                if before[0] == 'Z' or int(before[6]) & 0x200000:
+                if before[0] in ('Z', 'X', 'x') or int(before[6]) & 0x200000:
                     break
                 if original_start is not None and before[19] != original_start:
                     break  # The original process exited and this PID was reused.
@@ -305,10 +314,11 @@ def process_snapshot(root, deadline, known=None):
             except OSError as error:
                 try:
                     current = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
-                    if current[0] == 'Z' or (original_start is not None and current[19] != original_start):
+                    if current[0] in ('Z', 'X', 'x') or (original_start is not None and current[19] != original_start):
                         break
                     if attempt == 3:
-                        raise Refused(f'incomplete evidence for live PID {proc.name}: '
+                        kind = ProcessEvidenceMissing if isinstance(error, FileNotFoundError) else Refused
+                        raise kind(f'incomplete evidence for live PID {proc.name}: '
                                       f'{type(error).__name__} errno={error.errno}') from error
                 except (FileNotFoundError, ProcessLookupError):
                     break
@@ -514,6 +524,37 @@ class UnixSockets:
                 raise CandidateSkipped('live Unix socket')
 
 
+def installed_public_ca(path):
+    """Accept only the exact intact bundle recorded by certifi or pip."""
+    for relative, package in ((Path('certifi/cacert.pem'), 'certifi'),
+                              (Path('pip/_vendor/certifi/cacert.pem'), 'pip')):
+        if tuple(path.parts[-len(relative.parts):]) != relative.parts:
+            continue
+        candidate = path.parents[len(relative.parts) - 1]
+        if candidate.name not in ('site-packages', 'dist-packages'):
+            continue
+        try:
+            if path.resolve(strict=True) != path:
+                return False
+            with path.open('rb') as stream:
+                content = stream.read(1024 * 1024 + 1)
+            if len(content) > 1024 * 1024 or b'PRIVATE KEY-----' in content or not content.count(b'-----BEGIN CERTIFICATE-----'):
+                return False
+            digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).decode().rstrip('=')
+            claim = [relative.as_posix(), 'sha256=' + digest, str(len(content))]
+            for directory in candidate.glob(package + '-*.dist-info'):
+                record = directory / 'RECORD'
+                if record.resolve(strict=True) != record or not record.is_file():
+                    continue
+                with record.open(encoding='utf-8', newline='') as stream:
+                    data = stream.read(1024 * 1024 + 1)
+                if len(data) <= 1024 * 1024 and claim in csv.reader(data.splitlines()):
+                    return True
+        except (OSError, ValueError, csv.Error):
+            return False
+    return False
+
+
 def tree_snapshot(path, cutoff, watches, deadline, cache_type=None, sockets=None):
     digest, size, entries, latest = hashlib.sha256(), 0, 0, 0.0
     relaxed, hardlinks = set(), {}
@@ -540,7 +581,8 @@ def tree_snapshot(path, cutoff, watches, deadline, cache_type=None, sockets=None
         if item.name == '.git':
             raise CandidateSkipped('Git state')
         name = item.name.lower()
-        if name in PERSISTENT_NAMES or name.startswith('.env.') or name.endswith(PERSISTENT_SUFFIXES):
+        if ((name in PERSISTENT_NAMES or name.startswith('.env.') or name.endswith(PERSISTENT_SUFFIXES))
+                and not (is_reg and name == 'cacert.pem' and installed_public_ca(item))):
             raise CandidateSkipped('credential or backup')
         if DATABASE_NAME.search(name) and not owner_database:
             raise CandidateSkipped('database or SQL data')
@@ -777,6 +819,8 @@ mole_delete "$4" false
             child.communicate()
         raise
     if child.returncode:
+        if PROCESS_GUARD_SKIP in stderr.splitlines() and os.path.lexists(item):
+            raise CandidateSkipped(PROCESS_GUARD_SKIP)
         raise Refused(f'Mole refused or failed ({child.returncode}): {(stdout + stderr)[-600:]}')
     if not preview and os.path.lexists(item):
         raise Refused('Mole reported success but staged item remains')
@@ -848,6 +892,9 @@ def _main(argv=None):
         try:
             final_guard(Path(args[1]))
             return 0
+        except ProcessEvidenceMissing:
+            print(PROCESS_GUARD_SKIP, file=sys.stderr)
+            return 2
         except Exception as error:
             print(str(error), file=sys.stderr)
             return 2

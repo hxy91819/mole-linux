@@ -8,6 +8,11 @@
 
 ## 保护规则的证据
 
+- 临时目录中的 PEM 仅对 Python 安装包自带的 `certifi/cacert.pem` 和
+  `pip/_vendor/certifi/cacert.pem` 放行；须在对应包的物理 `RECORD` 中匹配路径、SHA-256 和大小，
+  且没有私钥。其他 PEM 和既有凭据保护不变。
+- 名称引用扫描不把 Chrome/Chromium 自带的 `ZxcvbnData` 文本词典作为配置；真实路径引用照查。
+
 Bazel output base 只在自身 `DO_NOT_BUILD_HERE` 指向的工作区已不存在、且该 output base
 没有 Bazel server 或 worker 进程时清理；孤儿 worker 先结束，再对该 base 提权写权限删除。
 这是防止删除仍被构建使用的 output base；`cache` 和 `install` 保留，未知来源不处理。
@@ -244,7 +249,7 @@ node_modules/虚拟环境内凭据不阻塞、ls-remote 失败保留、/proc 非
 
 每 15 分钟读取 `/` 与 `/data` 的 `statvfs` 可用字节；低于 150 GiB 预警、低于 50 GiB 危险。首次越线、warning→danger 升级或两小时冷却结束后再次触发才通知；冷却期静默，恢复正常后重新越线视为首次。运行中或查询未知的任务跳过并在触发简报注明；clean-tmp 与 cron 共用 `clean_tmp_runner.py`，非阻塞锁由后台执行链持有到结束，两盘同时越线合并为同一 worker 顺序执行两根；新入口用 `-I`，旧执行器仍用 `-B`（同目录依赖）。路径、timeout、预算与 JSONL 记账只有一个入口。派发后先保存冷却再通知，通知失败仍非零退出。`--dry-run` 仅打印计划，不写状态、不调用 BB 或包装器。真实触发 stdout 输出一行摘要，正常/冷却完全静默。每日07:00以全轮最多8并发、ionice空闲级计量，优先安排已登记的拆分子项；单根最多780秒、全轮840秒，BB超时900秒，须在07:30检查前结束。/data/docker不du，改Docker system df分类数值比较（镜像、容器、卷、构建缓存）；/data顶层未测根单列data_top_unknown。超时/失败/缺类不当0比较，历史保留30天。
 
-thread-storage由一次物理du遍历拆成共享go-build、共享golangci-lint、thr_*真实目录合计（bb:threads）、非线程条目合计（bb:non-thread）；后者排除两共享Go缓存，包含共享缓存其他项与目录元数据。各项按下表登记归属。/data/bb-data、thread-storage、/data/system-tmp、/data/code与/root/.cache父根只进Top5、不重复报警；/data/code和/data/system-tmp分别计量直接子项，父根汇总不叠加嵌套指纹；失败标为partial，只加已测子项，不参与比较。独立du可能重复计入跨子项硬链接。/root/.cache仍以单次du遍历输出子项；两共享Go缓存也只观察，由每日检查第2项核≤100GiB与无超过1520分钟的哈希条目。unknown分项只在本次与前两次三样本有效、严格递增、累计≥3GiB时告警；缺测/缺项中断连续性，不足三样本明示insufficient_samples。已登记分项仍按单日>20GiB告警。前次无指标的新子项以0作合成基线进Top5并标baseline=new，告警只用真实历史，不把前次unknown改成0。
+thread-storage由一次物理du遍历拆成共享go-build、共享golangci-lint、thr_*真实目录合计（bb:threads）、非线程条目合计（bb:non-thread）；后者排除两共享Go缓存，包含共享缓存其他项与目录元数据。各项按下表登记归属。/data/bb-data、thread-storage、/data/system-tmp、/data/code与/root/.cache父根只进Top5、不重复报警；/data/code和/data/system-tmp分别计量直接子项，父根汇总不叠加嵌套指纹；失败标为partial，只加已测子项，不参与比较。独立du可能重复计入跨子项硬链接。/root/.cache仍以单次du遍历输出子项；两共享Go缓存也只观察，由每日检查第2项核≤100GiB与无超过1520分钟的哈希条目。unknown分项只在本次与前两次三样本有效、严格递增、累计≥3GiB时告警；缺测/缺项中断连续性，不足三样本明示insufficient_samples。已登记分项仍按单日>20GiB告警；Docker 镜像只观察体积，清理成功后的重新盘点发现仍符合旧批删除规则的标签才告警。前次无指标的新子项以0作合成基线进Top5并标baseline=new，告警只用真实历史，不把前次unknown改成0。
 
 计量du固定LC_ALL=C；非零退出仅在stdout有本根合法总量、stderr每行全为条目消失（No such file or directory）时记ok，附vanished诊断行数与最多5条vanished_examples，不作为每日检查不符合。分项遍历只在扫描父根附备注，不重复计数。混有权限/I/O等错误、无本根合法总量、信号退出或超时仍记unknown；此例外只用于只读计量，不用于清理候选扫描。
 
@@ -414,10 +419,11 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
 - 11-18 恢复契约沿用，11-28 owner 将旧 `.local/personal-relay` 整棵保护收窄为 19 个精确路径（以包装器 `PROTECTED_PATHS` 为执行清单）：`.runtime`、`.local/execution-separation`；`.local/personal-relay/` 下的 `__pycache__`、`deployment`、`releases`、`reports`、`private`、`current`、`artifacts`、`backups`；其 `compose/` 下的 `known_hosts`、`mason-env-new.json`、`site.env`、`compose.sh`、`migration-receipt.json`、`mason-smoke-expected.json`、`sync-codex-auth.py`、`compose.mason.yaml`、`migrate-mason-state.py`。外部额外保护根只追加。不得重新保护整个 personal-relay、compose 或 compose/releases，否则会阻止 owner 的细粒度回收。
 - 每天 06:20 执行 owner apply，900 秒 BB 任务超时、命令边界 `/usr/bin/timeout --signal=TERM 840`。结果由 BB 保存 stdout/stderr/exit，owner 删除记录在 `.local/maintenance/local-runtime-retention.jsonl`。首次预演和执行已在 owner #670 维护记录中完成；后续按上述规则自动执行，不修改 opencraft 源码或绕过 owner 工具递归删除。
 - **独立 agent 工作台** `/data/code/opencraft-workspace/.local` 不在上述 owner 命令的扫描根内。
-  06:20 任务随后运行 `opencraft_workspace_trim.mjs`，只认直属阶段（含 steward 下直属阶段）的
-  `.opencraft-disposable.json`（`version: 1`、`paths` 为阶段内可重建产物的相对路径），不按版本名称猜测。
-  只处理物理目录，最新后代 mtime 满 7 天、无进程或容器引用、无宿主挂载、无凭据、数据库、Git 或私有内容才清理；
-  无登记或证据未知时保留。owner 只在本地阶段目录登记可重建产物；工作簿、发版回执和恢复资料不登记。
+  06:20 任务随后运行 `opencraft_workspace_trim.mjs`，按目录形态发现生成目录（如有包锁的依赖、
+  Cargo 生成的 target、可证明由 Git 忽略的包构建目录及只有 .pyc 的缓存）；直属阶段含 steward 的子阶段。
+  自动路径要求阶段和产物闲置至少 7 天、无活引用、无宿主挂载、无 Git 跟踪文件及凭据/数据库。
+  `.opencraft-disposable.json` 仍可声明整目录可丢弃；工作簿、发布包、验收回执、恢复资料和
+  凭据不登记、不按名字猜测。
 
 ## 包缓存
 
@@ -444,7 +450,7 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
   均 kill-after 10 秒，外层仍为 1790 秒。
   包装器加 `--dry-run` 即预览，不接受其他路径。
   `systemd-private-*`（及已有 `systemd-*`）始终跳过。普通项保留期 3 天。唯一执行器为固定部署版
-  `/data/tools/devcloud-maintenance/releases/71d282c3d6426609/bin/devcloud.py`；上一版
+  `/data/tools/devcloud-maintenance/releases/2825c1d66d4a55f2/bin/devcloud.py`；上一版
   `64a16a707b7a1da1`、`cbb5caf329a61b57` 及旧版 `7ca528d7c5f3f004`、`df3e2b353d8e1c72`（仅 /tmp）、
   `f1e330c325c73fd0`、`1c2d71d3ab21cc79` 保留作回滚。后续升级先验收新快照，再同步 cron、
   水位入口与每日 DSH 检查，不执行共享工作区。
@@ -459,7 +465,7 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
   与 `::test_policy_shard_refusal_discards_the_whole_candidate_set`。
 - 2026-11-04 的分片吞吐验证、容量统计口径修正和旧快照升级过程只用于解读历史报告，
   已移到设计文档「决策记录」和「经验教训」；现行预算、分片和容量规则见本节和
-  `/data/tools/devcloud-maintenance/releases/71d282c3d6426609/` 的部署清单。
+  `/data/tools/devcloud-maintenance/releases/2825c1d66d4a55f2/` 的部署清单。
 - 容量统计固定用 statvfs：总量 `f_blocks`、物理空闲 `f_bfree`、普通可用 `f_bavail`，
   保留差额为 `f_bfree - f_bavail`；同时输出物理已用与含保留块的占用百分比，不能混用分母。
   零、负或不一致容量拒绝；`used_percent` 兼容字段明确表示物理已用。

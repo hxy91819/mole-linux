@@ -1040,7 +1040,7 @@ class TaggedImagePolicyTests(unittest.TestCase):
                execute=True, help_text='--max-used-space bytes', rm_failure=False, old_buildkit=False,
                prune_failure=False, final_query_failure=False, fallback_failure=False,
                multiple=False, final_inspect_failure=False, images_override=None, quiet=False,
-               cache_size="9GB", cache_error=False, older_witness=False):
+               cache_size="9GB", cache_error=False, older_witness=False, rm_keeps_tag=False):
         from datetime import datetime, timezone
         old = {'Id': 'sha256:old', 'RepoTags': ['registry:5000/team/app:v1.0.0'],
                'Created': '2020-01-01T00:00:00Z', 'Size': 1234, 'Config': {'Labels': labels or {}}}
@@ -1091,7 +1091,7 @@ class TaggedImagePolicyTests(unittest.TestCase):
             elif cmd[:3] == ['docker', 'image', 'rm']:
                 rc = int(rm_failure)
                 data = 'Untagged: ' + cmd[3]
-                if not rc:
+                if not rc and not rm_keeps_tag:
                     for image in images:
                         image['RepoTags'] = [t for t in image['RepoTags'] if t != cmd[3]]
             elif cmd[:3] == ['docker', 'builder', 'prune'] and '--help' in cmd:
@@ -1160,6 +1160,15 @@ class TaggedImagePolicyTests(unittest.TestCase):
 
     def test_tagged_remove_failure_exits_1(self):
         self.assertEqual(self.policy(rm_failure=True)[0], 1)
+
+    def test_post_cleanup_only_warns_for_still_eligible_old_tags(self):
+        # This simulated daemon leaves inventory unchanged after a successful rm.
+        rc, out, _, _ = self.policy(quiet=True, rm_keeps_tag=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('eligible Docker images remain after cleanup: registry:5000/team/app:v1.0.0', out)
+        rc, out, _, _ = self.policy(quiet=True, referenced=True)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('eligible Docker images remain', out)
 
     def test_builder_cap_is_separate_from_age_prune(self):
         for flag in ('--max-used-space', '--keep-storage'):
@@ -1659,7 +1668,7 @@ else: sys.exit(2)
     monkeypatch.setattr(p.ws, 'ENV', dict(p.ws.ENV, PATH=str(bindir) + ':' + os.environ['PATH'], PNPM_STORE=str(store), PNPM_CALLS=str(tmp_path / 'calls')))
     monkeypatch.setattr(p, 'package_process_state', lambda: (1, 'idle'))
     monkeypatch.setattr(p, 'installed_pnpm', lambda: [str(fake)] if p.ws.ENV['PATH'] != '/nonexistent' else [])
-    monkeypatch.setattr(p, 'discovery_paths', lambda: [])
+    monkeypatch.setattr(p, 'discovery_paths', lambda failures: [])
     monkeypatch.setattr(p.Path, 'home', classmethod(lambda cls: tmp_path / 'home'))
     (tmp_path / 'home').mkdir()
     return p, store, tmp_path
@@ -2146,7 +2155,7 @@ else:sys.exit(2)
     monkeypatch.setattr(p.ws,'ENV',dict(p.ws.ENV,PATH=str(bindir)+':'+os.environ['PATH'],MULTI_ROOT=str(root),MULTI_STATE=str(state)))
     monkeypatch.setattr(p,'package_process_state',lambda:(1,'idle'))
     monkeypatch.setattr(p, 'installed_pnpm', lambda: [str(bindir / 'pnpm')])
-    monkeypatch.setattr(p, 'discovery_paths', lambda: [])
+    monkeypatch.setattr(p, 'discovery_paths', lambda failures: [])
     monkeypatch.setattr(p.Path, 'home', classmethod(lambda cls: tmp_path / 'home'))
     (tmp_path / 'home').mkdir()
     return p,root,state,tmp_path/'logs'
@@ -3243,7 +3252,7 @@ def test_pnpm_discovery_dedupes_aliases_and_prunes_configured_root(pnpm_case, mo
     other.mkdir()
     config = root / '.npmrc'
     config.write_text('store-dir="second store"\n')
-    monkeypatch.setattr(p, 'discovery_paths', lambda: [config])
+    monkeypatch.setattr(p, 'discovery_paths', lambda failures: [config])
     assert p.discover_roots() == ([str(other), str(store.parent)], [])
     assert p.main(['--execute', '--root', str(default), '--state-dir', str(root / 'log')]) == 0
     assert not (store / 'cached').exists()
@@ -3291,7 +3300,7 @@ def test_pnpm_physical_inventory_discovers_cli_only_store_but_not_nested_format(
         (path / 'files' / '00' / ('a' * 126)).touch()
     (incomplete / 'files' / '00').mkdir(parents=True)
     (incomplete / 'files' / 'ff').mkdir()
-    monkeypatch.setattr(p, 'discovery_paths', lambda: [standalone, nested, incomplete])
+    monkeypatch.setattr(p, 'discovery_paths', lambda failures: [standalone, nested, incomplete])
     assert p.discover_roots() == ([str(standalone.parent), str(store.parent)], [])
 
 
@@ -3703,10 +3712,16 @@ def test_opencraft_workspace_trim_removes_only_idle_declared_artifacts(tmp_path)
         pytest.skip('Node unavailable')
     root = tmp_path / '.local'
     stage = root / 'arbitrary-stage'
-    for name in ('old', 'recent', 'live', 'unregistered', 'mounted', 'protected'):
+    for name in ('old', 'recent', 'live', 'unregistered', 'mounted', 'protected', 'node_modules', 'build', 'dist'):
         (stage / name).mkdir(parents=True)
     (stage / '.opencraft-disposable.json').write_text(json.dumps(
         dict(version=1, paths=['old', 'recent', 'live', 'mounted', 'protected'])))
+    subprocess.run(['git', 'init', '-q', str(stage)], check=True)
+    (stage / '.gitignore').write_text('/dist/\n')
+    (stage / 'package.json').write_text('{"scripts":{"build":"fixture"}}')
+    (stage / 'pnpm-lock.yaml').write_text('lockfileVersion: 9')
+    old = time.time() - 8 * 86400
+    os.utime(stage, (old, old))
     module = Path(__file__).resolve().parents[1] / (
         '.claude/skills/devcloud-storage-upkeep/scripts/opencraft_workspace_trim.mjs')
     snippet = f"""
@@ -3726,7 +3741,54 @@ console.log(JSON.stringify([await trim(args), await trim({{...args, apply: true}
 """
     preview, actual = json.loads(subprocess.check_output(
         [node, '--input-type=module', '-e', snippet], text=True, timeout=20))
-    assert [Path(row['path']).name for row in preview if row['status'] == 'would-remove'] == ['old']
-    assert [Path(row['path']).name for row in actual if row['status'] == 'removed'] == ['old']
+    assert {Path(row['path']).name for row in preview if row['status'] == 'would-remove'} == {'old', 'dist', 'node_modules'}
+    assert {Path(row['path']).name for row in actual if row['status'] == 'removed'} == {'old', 'dist', 'node_modules'}
     assert {path.name for path in stage.iterdir()} == {
-        'recent', 'live', 'unregistered', 'mounted', 'protected', '.opencraft-disposable.json'}
+        'recent', 'live', 'unregistered', 'mounted', 'protected', 'build', '.opencraft-disposable.json',
+        'package.json', 'pnpm-lock.yaml', '.git', '.gitignore'}
+
+
+def test_pnpm_failed_discovery_shard_does_not_block_other_store(multi_store_case, monkeypatch):
+    p, root, _, logs = multi_store_case
+    bad = root.parent / 'broken-store'
+    bad.mkdir()
+    config = root.parent / '.npmrc'
+    config.write_text(f'store-dir={bad}\n')
+
+    def inventory(failures):
+        failures.append(([str(bad)], 'timed out'))
+        return [config]
+
+    monkeypatch.setattr(p, 'discovery_paths', inventory)
+    assert p.main(['--execute', '--state-dir', str(logs)]) == 1
+    rows = [json.loads(line) for line in next(logs.glob('pnpm*.jsonl')).read_text().splitlines()]
+    assert str(bad) in rows[0]['reason']
+    assert {row['store_root'] for row in rows[1:] if row['result'] == 'pruned'} == {str(root)}
+    assert not (root / 'v11/cached').exists()
+
+
+def test_docker_image_growth_is_observable_but_does_not_alert():
+    g = load_upkeep('storage_growth_measure')
+    root = 'docker:images'
+    row = dict(root=root, status='ok', bytes=72 * g.GIB, owner='Docker images',
+               alert_excluded=g.alert_exclusion(root))
+    previous = dict(ts=0, rows=[dict(row, bytes=40 * g.GIB)])
+    compared, top = g.compare([row], previous, 86400)
+    assert top[0]['daily_bytes'] == 32 * g.GIB
+    assert not g.is_alert(compared[0])
+
+
+def test_pnpm_inventory_ignores_docker_mount_churn_and_isolates_other_changes(monkeypatch):
+    p = load_upkeep('pnpm_store_prune')
+    local = p.local
+    snapshots = iter([
+        {'/': 'ext4', '/data/docker/container-1': 'overlay'},
+        {'/': 'ext4', '/data/docker/container-2': 'overlay', '/data/changed': 'tmpfs'},
+    ])
+    monkeypatch.setattr(local, 'mounts', lambda: next(snapshots))
+    monkeypatch.setattr(local.os, 'scandir', lambda _: contextlib.nullcontext([]))
+    monkeypatch.setattr(local.subprocess, 'run', lambda *a, **k: subprocess.CompletedProcess(
+        a[0], 0, b'/data/store/v11\0/data/changed/v11\0', b''))
+    failures = []
+    assert local.inventory([], exclude={'/data/docker'}, failures=failures) == [Path('/data/store/v11')]
+    assert failures == [(['/data/changed'], 'mount inventory changed during scan')]

@@ -32,9 +32,10 @@ def vanished_only(stderr):
     )
 
 
-def inventory(predicate, timeout=650, *, exclude=()):
+def inventory(predicate, timeout=650, *, exclude=(), failures=None):
     started = time.monotonic()
     before = mounts()
+    explicitly_excluded = tuple(Path(path) for path in exclude)
     if before.get('/') not in LOCAL:
         raise RuntimeError('unrecognized host root filesystem')
     excluded = {path for path, fs in before.items() if fs not in LOCAL} | set(exclude)
@@ -58,7 +59,7 @@ def inventory(predicate, timeout=650, *, exclude=()):
 
     partition('/')
 
-    def scan(job):
+    def scan_one(job):
         paths, flags = job
         if not paths:
             return []
@@ -75,6 +76,15 @@ def inventory(predicate, timeout=650, *, exclude=()):
             raise RuntimeError(f'filesystem inventory incomplete: {os.fsdecode(run.stderr)[-1000:]}')
         return [Path(os.fsdecode(p)) for p in run.stdout.split(b'\0') if p]
 
+    def scan(job):
+        try:
+            return scan_one(job), None
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            if failures is None:
+                raise
+            detail = 'timed out' if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
+            return [], (job[0], detail)
+
     # Start known large shards before batching ordinary top-level entries.
     heavy = [p for p in recursive if p.startswith(('/data/', '/root/')) or p in {'/tmp', '/var', '/opt'}]
     heavy_set = set(heavy)
@@ -82,7 +92,18 @@ def inventory(predicate, timeout=650, *, exclude=()):
     jobs = [(shallow, ['-maxdepth', '0']), *(([p], []) for p in heavy)]
     jobs.extend((light[i:i+48], []) for i in range(0, len(light), 48))
     with ThreadPoolExecutor(max_workers=8) as pool:
-        result = [path for group in pool.map(scan, jobs) for path in group]
-    if before != mounts():
-        raise RuntimeError('mount inventory changed during scan')
+        result = []
+        for paths, failure in pool.map(scan, jobs):
+            result.extend(paths)
+            if failure is not None:
+                failures.append(failure)
+    after = mounts()
+    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)
+               and not any(Path(path).is_relative_to(root) for root in explicitly_excluded)}
+    if changed:
+        if failures is None:
+            raise RuntimeError('mount inventory changed during scan')
+        for path in sorted(changed):
+            failures.append(([path], 'mount inventory changed during scan'))
+        result = [path for path in result if not any(path.is_relative_to(root) for root in changed)]
     return result

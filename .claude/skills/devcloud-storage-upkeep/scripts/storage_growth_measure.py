@@ -50,6 +50,8 @@ def unknown(root, error):
 def alert_exclusion(root):
     if root in ROOT_STORAGE_BRANCHES or root in (BB_DATA, BB_STORAGE, '/root/.bb/thread-storage', '/data/system-tmp', '/data/code', '/root/.cache', ROOT_MIGRATED, MONO2):
         return 'parent aggregate; alert on components'
+    if root == 'docker:images':
+        return 'Docker image retention is checked after cleanup'
     if root in (GO_CACHE, LINT_CACHE):
         return 'shared Go cache; daily check 2 owns size and age limits'
     return None

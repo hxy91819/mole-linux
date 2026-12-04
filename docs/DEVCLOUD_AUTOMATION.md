@@ -9,7 +9,7 @@
 
 ## 1. 现行任务
 
-水位刹车使用快照 `98fb64b672657560`，增长计量使用快照 `ef305b1f5d438038`：
+水位刹车使用快照 `3c8797f7b9762cd6`，增长计量使用快照 `7a996e217eb7f19a`：
 
 | 任务 | ID | cron（Asia/Shanghai） | 命令 | 超时 |
 |---|---|---|---|---|
@@ -80,7 +80,7 @@ python3 -m pytest tests/test_devcloud_storage_upkeep.py -q
 维护脚本任务都属于 project `proj_8d3wrcajxn`，时区 `Asia/Shanghai`。
 它们跑的是 `/data/tools/devcloud-storage-upkeep/releases/<sha16>/` 下的不可变副本，
 不是仓库工作区。`<sha16>` 是 `manifest.json` 规范化内容 sha256 的前 16 位；
-Docker 使用快照 `dbb3741fd44a79ee`，Go/Bazel 缓存修剪使用快照 `714a8d80278f17b8`；pnpm 使用 `8c2d819edb14ca13`。
+Docker 使用快照 `a6ab6aeb5a2bc23e`，Go/Bazel 缓存修剪使用快照 `714a8d80278f17b8`；pnpm 使用 `c7be0ed4beaf2b7c`。
 
 | 任务 | ID | 时间 | 工作目录 | 命令 | 无动作时 |
 |---|---|---|---|---|---|
@@ -99,9 +99,13 @@ Go/Bazel 缓存任务自动发现 `~/.cache/bazel/_bazel_*` 和 XDG 缓存目录
 Docker 小时、水位和手动清理用专属锁 `/run/devcloud-docker-cleanup.lock` 串行，执行最多等 60 秒。
 连续两个定时周期锁忙由日检告警。启动和每次删除前探测宿主上的 Docker build/push 等客户端，
 有活动或探测失败时停止剩余清理并说明缓存上限未检查；不等待 fork-maintenance 的队列锁。
-prune 后读取 Docker Build Cache 总量，超过 10GB 或测量未知
+prune 后给 Docker Build Cache 总量复核 240 秒；超过 10GB 或测量未知
 输出告警并 exit 1；无回收且确认未超限才静默。提交/版本镜像保留同仓库最新整批、固定别名、
-容器引用及 protect 标签，旧批 Created >24h 才删。具体匹配和兼容参数见 storage-rules。
+容器引用及 protect 标签，旧批 Created >24h 才删。清理成功后重新盘点同一规则下仍可清的旧标签，单列该告警。具体匹配和兼容参数见 storage-rules。
+linked 每轮用主仓登记快照做并发预判，近期目录和 Git 管理文件先判；
+删除前重读登记、BB/进程证据及状态，主仓登记 prune 在不同主仓间并发。容量测量有独立限时，
+先测实际候选，已保护项在 Git 操作之后尽力计量；超时的大小保持未知。阶段预算仍为 15 分钟。
+
 Docker 发布只替换其任务的不可变快照，包含 `docker_leftovers.py` 和 manifest。
 清单记录脚本 sha256/mode，目录名取 manifest 字节哈希前 16 位，文件 0444、目录 0555。
 先预演，再 execute，查看 JSON 的删除/保留原因、cap 兼容尝试及 limit verification；不要只看 BB 状态。
@@ -146,7 +150,7 @@ SDK 升级时先用隔离 SQLite 副本核对删除边界，再更新运行时�
 日检按 `run_id` 对应定时记录。候选占用、实际删除字节和文件系统可用空间变化分别记录。
 首轮人工预演与执行使用同一目录下的 `initial-preview.json`、`initial-execution.json`。
 
-脚本任务超时：Docker/Go 600 秒，pnpm 900 秒（宿主清单有独立 650 秒预算）。Git 的 BB launcher 超时120秒（仅启动/检查 worker）；宿主机 worker 先给BB环境回收5分钟，再给 linked 15分钟，再给独立 clone 预演/执行各30分钟，systemd 整体硬限均53分钟。预算按两条路径实测分别设置，不缩小发现范围。`--quiet` 只表示“没有实际
+脚本任务超时：Docker/Go 600 秒，pnpm 900 秒（宿主清单有独立 650 秒预算；局部分片失败或挂载变化只跳过相交 store；已排除的 Docker 子树挂载变化不计）。Git 的 BB launcher 超时120秒（仅启动/检查 worker）；宿主机 worker 先给BB环境回收5分钟，再给 linked 15分钟，再给独立 clone 预演/执行各30分钟，systemd 整体硬限均53分钟。预算按两条路径实测分别设置，不缩小发现范围。`--quiet` 只表示“没有实际
 清理且命令没有失败时保持安静”，BB 把它记为 `skipped`；`skipped` 不是失败。
 
 每日检查是 agent 任务，不是脚本任务：
@@ -188,7 +192,7 @@ BB owner 盘点任务 `auto_ziaxnfa6kx4` 每天 05:45（Asia/Shanghai），调�
 
 ## 2. 不可变快照与发布
 
-仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `638972ad96f8eb47`），包含
+仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `ae3e60e665fc6be8`），包含
 `git_tree_sweep_bb_cli.py`、`bb_environment_sweep.py`、`git_tree_sweep.py`、`git_tree_sweep_run.sh`、
 `git_tree_sweep_worker.sh`、`worktree_sweep.py`、`tmp_clone_sweep.py`、
 `daily_git_cleanup_check.py`、`bb_storage_maintenance.py` 九个脚本和 `manifest.json`。上一版七脚本性能快照为 `3c35f7ad513b5140`。
@@ -271,7 +275,7 @@ linked 删除恢复时从报告 urls/object/归档 ref `git fetch <url> <ref>` �
 只更新使用改动入口的任务，用短名称 bash `--script-file`，回读命令、时区、cron、enabled。已知坏目录
 `8f4acd16bb88facd` 不保留；`916428875da4edee` 保留作回滚；其他旧快照按引用情况维护。
 
-`clean-tmp` 执行器快照为 `/data/tools/devcloud-maintenance/releases/71d282c3d6426609/`，
+`clean-tmp` 执行器快照为 `/data/tools/devcloud-maintenance/releases/2825c1d66d4a55f2/`，
 由包装器的 `EXECUTOR` 引用。上一版 `64a16a707b7a1da1`、`cbb5caf329a61b57` 和旧版 `7ca528d7c5f3f004`、
 `df3e2b353d8e1c72`、`f1e330c325c73fd0`、`1c2d71d3ab21cc79` 保留作回滚。升级执行器时按原 manifest
 清单发布只读版本，复算文件哈希、权限和 manifest 目录名，再发布引用它的包装器快照。用新包装器
@@ -283,7 +287,7 @@ linked 删除恢复时从报告 urls/object/归档 ref `git fetch <url> <ref>` �
 
 ```cron
 # devcloud-clean-tmp: ordinary entries 3d; structural caches idle 24h (owner-approved 2026-11-14)
-30 3 * * * PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/timeout --signal=TERM --kill-after=10s 1790 /usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/50d05aa5be8479af/clean_tmp_runner.py # devcloud-clean-tmp
+30 3 * * * PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/timeout --signal=TERM --kill-after=10s 1790 /usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/b6bfdb3011449af3/clean_tmp_runner.py # devcloud-clean-tmp
 ```
 
 - 先 `/var/tmp`（内部预算 300 秒，timeout 325 秒），再 `/data/system-tmp`（内部预算 1400 秒，
@@ -476,13 +480,13 @@ clone预演/执行预算均30分钟，worker仍先环境5分钟、linked15分钟
 ### OpenCraft owner prune（2026-11-28）
 
 `auto_-vwoibpctju` 每日 06:20（Asia/Shanghai），工作目录 `/data/code/opencraft`，保存脚本先执行
-`/usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/830c855007d04cdd/opencraft_local_runtime.py --apply`。
+`/usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/b1f5fa7cb9a9a4bf/opencraft_local_runtime.py --apply`。
 命令使用 `/usr/bin/timeout --signal=TERM 840`，BB 超时 900 秒。包装器调用 checkout 当前的 `npm run maintenance:local-runtime -- --apply`，
-然后限时 45 秒运行同快照的 `opencraft_workspace_trim.mjs --apply`：只回收独立工作台中登记的产物，见 storage-rules。
+然后限时 45 秒运行同快照的 `opencraft_workspace_trim.mjs --apply`：回收工作台有生态证据的生成目录和 owner 登记的产物，见 storage-rules。
 不冻结或重写 opencraft owner 工具；其保留契约见 `docs/operations/local-runtime-retention.md`。
 PR #670 合并后与线上 owner handoff 同步：Node 26.7.0，保留 `.runtime`、`.local/execution-separation` 和 personal-relay 下的恢复配置等 19 个精确路径（完整清单见包装器 `PROTECTED_PATHS` 与 storage-rules）。不再整棵保护 personal-relay；owner 按 current/previous 回收更旧 releases，按 `.opencraft-disposable.json` 回收已登记验收产物。凭据、工作簿/Git、审计、恢复状态、进程、容器 bind mount（含 stopped/created）及检查未知继续保留。
 
-增长计量 `auto_u4kos3to-di` 使用快照 `ef305b1f5d438038`；`/data/code` 与 `/data/system-tmp` 的直接子项共享有界计量队列，登记指纹优先，单项 `timeout` 保留路径并将父根标为部分，不计入 unknown owner。
+增长计量 `auto_u4kos3to-di` 使用快照 `7a996e217eb7f19a`；`/data/code` 与 `/data/system-tmp` 的直接子项共享有界计量队列，登记指纹优先，单项 `timeout` 保留路径并将父根标为部分，不计入 unknown owner。
 更新每日 prompt 后执行 `python3 -I scripts/sync_daily_check_prompt.py --apply` 和 `--check`。
 任务保存命令、enabled、cron、时区、timeout、工作目录须读回一致；人工执行不替代首次 schedule 验收。
 逐项首次清理清单、df/du、PR #286 后新增路径的生产证据只保存在本机账本及
