@@ -384,6 +384,7 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
 | `/data/code/opencraft` | opencraft（owner maintenance:local-runtime；mole-linux 每日调度） |
 | `/data/code/opencraft-workspace` | opencraft agent 工作区暂存（闲置后清理 `.local` 可重建旧版本） |
 | `/data/code/mono2/.worktrees` | mono2 agent worktrees（linked/clone sweep） |
+| `/data/code/mono2-worktrees` | mono2 agent worktrees（linked/clone sweep） |
 | `/data/root-migrated/agent-state/cursor/projects` | BB Cursor provider sessions（cursor_session_sweep.mjs 每日） |
 | `/data/root-migrated/agent-state/bb-deployment-checkpoints` | BB deployment checkpoints（保留最近两次成功部署的检查点） |
 | `/data/codex` | Codex sessions |

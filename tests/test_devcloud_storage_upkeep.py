@@ -2556,6 +2556,7 @@ def test_growth_fingerprints_assign_mono2_and_root_migrated_owners():
     g = load_upkeep('storage_growth_measure')
     rules = g.fingerprints()
     assert g.owner('/data/code/mono2/.worktrees', rules).startswith('mono2 agent worktrees')
+    assert g.owner('/data/code/mono2-worktrees', rules).startswith('mono2 agent worktrees')
     assert g.owner('/data/root-migrated/agent-state/cursor/projects', rules).startswith('BB Cursor provider sessions')
     assert g.owner('/data/root-migrated/agent-state/bb-deployment-checkpoints', rules).startswith('BB deployment checkpoints')
     assert g.owner('/data/code/opencraft-workspace', rules).startswith('opencraft agent 工作区暂存')
@@ -3315,7 +3316,7 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
                              'saienscreditsystemrails_fixture', 'fast-feedback-rules-followup_fixture',
                              'scan-preview-drag-experiment_fixture'],
     }
-    for path in ('mono2/.worktrees', 'mono2/unrelated', 'opencraft', 'opencraft-workspace'):
+    for path in ('mono2/.worktrees', 'mono2/unrelated', 'opencraft', 'opencraft-workspace', 'mono2-worktrees'):
         (local / path).mkdir(parents=True)
     fixture_iterdir = g.Path.iterdir
     monkeypatch.setattr(g.Path, 'iterdir', lambda p: [p / n for n in listings[str(p)]]
@@ -3347,7 +3348,7 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
     assert rows['/data/code/mono2/.worktrees']['bytes'] == 10
     assert rows['/data/code/mono2/.worktrees']['owner'].startswith('mono2 agent worktrees')
     assert rows['/data/code/mono2']['alert_excluded']
-    assert rows['/data/code']['bytes'] == 30 + local.stat().st_blocks * 512
+    assert rows['/data/code']['bytes'] == 40 + local.stat().st_blocks * 512
     assert '/data/code/mono2/unrelated' not in rows
 
 

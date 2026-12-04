@@ -9,7 +9,7 @@
 
 ## 1. 现行任务
 
-水位刹车使用快照 `98fb64b672657560`，增长计量使用快照 `e26d65416a51cfdd`：
+水位刹车使用快照 `98fb64b672657560`，增长计量使用快照 `ef305b1f5d438038`：
 
 | 任务 | ID | cron（Asia/Shanghai） | 命令 | 超时 |
 |---|---|---|---|---|
@@ -482,7 +482,7 @@ clone预演/执行预算均30分钟，worker仍先环境5分钟、linked15分钟
 不冻结或重写 opencraft owner 工具；其保留契约见 `docs/operations/local-runtime-retention.md`。
 PR #670 合并后与线上 owner handoff 同步：Node 26.7.0，保留 `.runtime`、`.local/execution-separation` 和 personal-relay 下的恢复配置等 19 个精确路径（完整清单见包装器 `PROTECTED_PATHS` 与 storage-rules）。不再整棵保护 personal-relay；owner 按 current/previous 回收更旧 releases，按 `.opencraft-disposable.json` 回收已登记验收产物。凭据、工作簿/Git、审计、恢复状态、进程、容器 bind mount（含 stopped/created）及检查未知继续保留。
 
-增长计量 `auto_u4kos3to-di` 使用快照 `e26d65416a51cfdd`；`/data/code` 与 `/data/system-tmp` 的直接子项共享有界计量队列，登记指纹优先，单项 `timeout` 保留路径并将父根标为部分，不计入 unknown owner。
+增长计量 `auto_u4kos3to-di` 使用快照 `ef305b1f5d438038`；`/data/code` 与 `/data/system-tmp` 的直接子项共享有界计量队列，登记指纹优先，单项 `timeout` 保留路径并将父根标为部分，不计入 unknown owner。
 更新每日 prompt 后执行 `python3 -I scripts/sync_daily_check_prompt.py --apply` 和 `--check`。
 任务保存命令、enabled、cron、时区、timeout、工作目录须读回一致；人工执行不替代首次 schedule 验收。
 逐项首次清理清单、df/du、PR #286 后新增路径的生产证据只保存在本机账本及
