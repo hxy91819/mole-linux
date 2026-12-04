@@ -480,7 +480,7 @@ clone预演/执行预算均30分钟，worker仍先环境5分钟、linked15分钟
 ### OpenCraft owner prune（2026-11-28）
 
 `auto_-vwoibpctju` 每日 06:20（Asia/Shanghai），工作目录 `/data/code/opencraft`，保存脚本先执行
-`/usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/b1f5fa7cb9a9a4bf/opencraft_local_runtime.py --apply`。
+`/usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/afff16d097f97475/opencraft_local_runtime.py --apply`。
 命令使用 `/usr/bin/timeout --signal=TERM 840`，BB 超时 900 秒。包装器调用 checkout 当前的 `npm run maintenance:local-runtime -- --apply`，
 然后限时 45 秒运行同快照的 `opencraft_workspace_trim.mjs --apply`：回收工作台有生态证据的生成目录和 owner 登记的产物，见 storage-rules。
 不冻结或重写 opencraft owner 工具；其保留契约见 `docs/operations/local-runtime-retention.md`。

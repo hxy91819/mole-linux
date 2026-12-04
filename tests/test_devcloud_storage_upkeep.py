@@ -3712,10 +3712,11 @@ def test_opencraft_workspace_trim_removes_only_idle_declared_artifacts(tmp_path)
         pytest.skip('Node unavailable')
     root = tmp_path / '.local'
     stage = root / 'arbitrary-stage'
-    for name in ('old', 'recent', 'live', 'unregistered', 'mounted', 'protected', 'node_modules', 'build', 'dist'):
+    for name in ('old', 'recent', 'live', 'unregistered', 'mounted', 'protected', 'node_modules', 'build', 'dist', 'handoff'):
         (stage / name).mkdir(parents=True)
     (stage / '.opencraft-disposable.json').write_text(json.dumps(
-        dict(version=1, paths=['old', 'recent', 'live', 'mounted', 'protected'])))
+        dict(version=1, paths=['old', 'recent', 'live', 'mounted', 'protected', 'handoff'])))
+    (stage / 'handoff/build-receipt.json').write_text('{}')
     subprocess.run(['git', 'init', '-q', str(stage)], check=True)
     (stage / '.gitignore').write_text('/dist/\n')
     (stage / 'package.json').write_text('{"scripts":{"build":"fixture"}}')
@@ -3744,7 +3745,7 @@ console.log(JSON.stringify([await trim(args), await trim({{...args, apply: true}
     assert {Path(row['path']).name for row in preview if row['status'] == 'would-remove'} == {'old', 'dist', 'node_modules'}
     assert {Path(row['path']).name for row in actual if row['status'] == 'removed'} == {'old', 'dist', 'node_modules'}
     assert {path.name for path in stage.iterdir()} == {
-        'recent', 'live', 'unregistered', 'mounted', 'protected', 'build', '.opencraft-disposable.json',
+        'recent', 'live', 'unregistered', 'mounted', 'protected', 'build', 'handoff', '.opencraft-disposable.json',
         'package.json', 'pnpm-lock.yaml', '.git', '.gitignore'}
 
 

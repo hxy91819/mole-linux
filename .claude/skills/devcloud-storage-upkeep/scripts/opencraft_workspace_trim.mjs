@@ -95,6 +95,19 @@ async function generatedPaths(stage, mounted) {
   return paths;
 }
 
+async function releaseEvidence(root) {
+  const pending = [root];
+  while (pending.length) {
+    const directory = pending.pop();
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (/(?:^|[-_.])(?:receipt|recovery|backup)(?:[-_.]|$)/i.test(entry.name) ||
+          /(?:release|bundle).*(?:\.tar(?:\.(?:gz|zst|xz))?|\.tgz|\.zip)$/i.test(entry.name)) return true;
+      if (entry.isDirectory()) pending.push(join(directory, entry.name));
+    }
+  }
+  return false;
+}
+
 async function tracked(path) {
   const parent = dirname(path);
   try {
@@ -152,6 +165,7 @@ export async function trim({ root = ROOT, apply = false, now = Date.now(), inspe
             else if (state.refs.length || refs.refs.length || docker.roots.some(p => under(path, p) || under(p, path))) reason = 'live reference';
             else if (state.sensitive || state.credential || state.protectedDescendant || state.gitDescendant) reason = 'protected contents';
             else if (!(state.ageDays >= 7)) reason = 'idle less than 7 days';
+            else if (await releaseEvidence(path)) reason = 'release or recovery evidence';
             else if (explicit ? !(await declarations(stage)).includes(path) :
                      await tracked(path) || !await generated(path, stage) ||
                      (await lstat(stage)).mtimeMs !== stageMtime) reason = 'disposable evidence changed';
