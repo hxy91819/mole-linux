@@ -1024,7 +1024,7 @@ def read_json_state(path):
         os.close(fd)
 
 
-def python_anchors(anchors, text, home, reason, environments=None, metadata=None, _depth=0):
+def python_anchors(anchors, text, home, reason, environments=None, metadata=None, _depth=0, *, script_path=None):
     """Read declared Python scripts as syntax, without importing or executing them.
 
     Data loops are not shell path expressions. Track literal path construction,
@@ -1357,7 +1357,8 @@ def python_anchors(anchors, text, home, reason, environments=None, metadata=None
         if isinstance(node, ast.Constant):
             return {node.value} if isinstance(node.value, str) else {''} if node.value is None else {'$python'}
         if isinstance(node, ast.Name):
-            result = env.get(node.id, {'$' + node.id})
+            fallback = {script_path} if node.id == '__file__' and script_path and os.path.isabs(script_path) and node.id not in shadowed else {'$' + node.id}
+            result = env.get(node.id, fallback)
             return result | {'$' + node.id} if node.id in mutable_globals or node.id in tainted_files or container_tainted and node.id in container_names else result
         if isinstance(node, ast.Attribute) and node.attr in ('parent', 'name', 'stem', 'suffix'):
             paths = values(node.value, env, depth + 1)
@@ -1994,8 +1995,9 @@ def bb_anchors(anchors, environments_values=None):
             if selected_paths:
                 metadata['PWD'] = selected_paths
             reader = python_anchors if execution.get('interpreter') == 'python3' else environment_references
+            kwargs = {'script_path': path} if reader is python_anchors else {}
             records = reader(anchors, text, (execution.get('env') or {}).get('HOME', '/root'),
-                             reason, environments_values, metadata)
+                             reason, environments_values, metadata, **kwargs)
             if records and project_identities is None:
                 project_identities = project_url_identities(project['gitRemoteUrl'], project_paths) if project.get('gitRemoteUrl') else []
             for record in records:

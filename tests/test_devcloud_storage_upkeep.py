@@ -3797,8 +3797,8 @@ def test_pnpm_inventory_ignores_docker_mount_churn_and_isolates_other_changes(mo
 
 def test_pnpm_discovery_uses_bounded_store_roots(monkeypatch):
     p = load_upkeep('pnpm_store_prune')
-    monkeypatch.setattr(p.os.path, 'isdir', lambda path: path in ('/data', '/data/system-tmp') or
-                        path.endswith('.pnpm-store'))
+    root = '/data/system-tmp/.pnpm-store'
+    monkeypatch.setattr(p.os.path, 'isdir', lambda path: str(path) == root)
     monkeypatch.setattr(p.Path, 'glob', lambda self, pattern: [])
-    assert p.discovery_paths([]) == [p.Path('/data/.pnpm-store'), p.Path('/data/system-tmp/.pnpm-store'),
-                                     p.Path('/root/.cache/.pnpm-store')]
+    monkeypatch.setattr(p.Path, 'is_dir', lambda self: str(self) == root + '/v11')
+    assert p.discovery_paths([]) == [p.Path(root + '/v11')]

@@ -3838,3 +3838,12 @@ def test_linked_inventory_preview_uses_registration_but_sink_rechecks(case, monk
     shell('git', 'worktree', 'lock', str(target), cwd=c.repo)
     c.m.linked_execute([row], c.root / 'events', 'test')
     assert row['result'] == 'kept' and 'locked' in row['reason'] and target.exists()
+
+
+def test_stored_python_receipt_is_anchored_to_script_not_project(case):
+    code = "from pathlib import Path\nreceipt = Path(__file__).with_name('done')\nreceipt.exists()\nreceipt.touch()\n"
+    script = str(case.root / 'automation' / 'watch.py')
+    anchors = {}
+    assert not case.m.python_anchors(anchors, code, '/root', 'fixture', script_path=script)
+    assert str(Path(script).with_name('done')) in anchors
+    assert case.m.python_anchors({}, code, '/root', 'fixture')

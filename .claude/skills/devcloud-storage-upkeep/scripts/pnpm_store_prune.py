@@ -11,7 +11,6 @@ from pathlib import Path
 import re
 import shutil
 import shlex
-import subprocess
 import stat
 import sys
 import time
@@ -175,6 +174,14 @@ def discovery_paths(failures=None):
         except OSError as exc:
             if failures is not None:
                 failures.append(([str(parent)], 'bounded store discovery failed: ' + str(exc)))
+    versions = []
+    for root in dict.fromkeys(result):
+        try:
+            versions.extend(root / version for version in STORE_MAJORS if (root / version).is_dir())
+        except OSError as exc:
+            if failures is not None:
+                failures.append(([str(root)], 'store inspection failed: ' + str(exc)))
+    result = versions
     for parent in (Path('/root'), Path('/data/code')):
         try:
             result.extend(parent.glob('.npmrc'))
