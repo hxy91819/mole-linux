@@ -3793,3 +3793,12 @@ def test_pnpm_inventory_ignores_docker_mount_churn_and_isolates_other_changes(mo
     failures = []
     assert local.inventory([], exclude={'/data/docker'}, failures=failures) == [Path('/data/store/v11')]
     assert failures == [(['/data/changed'], 'mount inventory changed during scan')]
+
+
+def test_pnpm_discovery_uses_bounded_store_roots(monkeypatch):
+    p = load_upkeep('pnpm_store_prune')
+    monkeypatch.setattr(p.os.path, 'isdir', lambda path: path in ('/data', '/data/system-tmp') or
+                        path.endswith('.pnpm-store'))
+    monkeypatch.setattr(p.Path, 'glob', lambda self, pattern: [])
+    assert p.discovery_paths([]) == [p.Path('/data/.pnpm-store'), p.Path('/data/system-tmp/.pnpm-store'),
+                                     p.Path('/root/.cache/.pnpm-store')]

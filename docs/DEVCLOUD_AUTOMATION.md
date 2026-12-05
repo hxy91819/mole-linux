@@ -80,7 +80,7 @@ python3 -m pytest tests/test_devcloud_storage_upkeep.py -q
 维护脚本任务都属于 project `proj_8d3wrcajxn`，时区 `Asia/Shanghai`。
 它们跑的是 `/data/tools/devcloud-storage-upkeep/releases/<sha16>/` 下的不可变副本，
 不是仓库工作区。`<sha16>` 是 `manifest.json` 规范化内容 sha256 的前 16 位；
-Docker 使用快照 `a6ab6aeb5a2bc23e`，Go/Bazel 缓存修剪使用快照 `714a8d80278f17b8`；pnpm 使用 `c7be0ed4beaf2b7c`。
+Docker 使用快照 `a6ab6aeb5a2bc23e`，Go/Bazel 缓存修剪使用快照 `714a8d80278f17b8`；pnpm 使用 `c8f026216f9a28c1`。
 
 | 任务 | ID | 时间 | 工作目录 | 命令 | 无动作时 |
 |---|---|---|---|---|---|
@@ -150,7 +150,7 @@ SDK 升级时先用隔离 SQLite 副本核对删除边界，再更新运行时�
 日检按 `run_id` 对应定时记录。候选占用、实际删除字节和文件系统可用空间变化分别记录。
 首轮人工预演与执行使用同一目录下的 `initial-preview.json`、`initial-execution.json`。
 
-脚本任务超时：Docker/Go 600 秒，pnpm 900 秒（宿主清单有独立 650 秒预算；局部分片失败或挂载变化只跳过相交 store；已排除的 Docker 子树挂载变化不计）。Git 的 BB launcher 超时120秒（仅启动/检查 worker）；宿主机 worker 先给BB环境回收5分钟，再给 linked 15分钟，再给独立 clone 预演/执行各30分钟，systemd 整体硬限均53分钟。预算按两条路径实测分别设置，不缩小发现范围。`--quiet` 只表示“没有实际
+脚本任务超时：Docker/Go 600 秒，pnpm 900 秒（宿主清单有独立 650 秒预算；局部分片失败或挂载变化只跳过相交 store；已排除的 Docker 子树挂载变化不计。发现只访问固定的常见 store 根和一层项目 store，不再做全盘 find。）。Git 的 BB launcher 超时120秒（仅启动/检查 worker）；宿主机 worker 先给BB环境回收5分钟，再给 linked 15分钟，再给独立 clone 预演/执行各30分钟，systemd 整体硬限均53分钟。预算按两条路径实测分别设置，不缩小发现范围。`--quiet` 只表示“没有实际
 清理且命令没有失败时保持安静”，BB 把它记为 `skipped`；`skipped` 不是失败。
 
 每日检查是 agent 任务，不是脚本任务：

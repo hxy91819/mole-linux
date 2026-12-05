@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import shlex
+import subprocess
 import stat
 import sys
 import time
@@ -160,12 +161,28 @@ def installed_pnpm():
 
 
 def discovery_paths(failures=None):
-    # Dependency/package cache configs are not project configuration.
-    return local.inventory(['(', '-type', 'd', '(', '-name', 'node_modules',
-                            '-o', '-name', '.git', ')', '-prune', '-false', '-o', '(',
-                            '-name', '.npmrc', '-o', '-name', 'npmrc', '-o',
-                            '(', '-type', 'd', '-name', 'v[0-9]*', ')', ')', ')'],
-                           exclude={str(DOCKER_STORAGE)}, failures=failures)
+    # The old whole-filesystem inventory spent its entire 650s budget walking
+    # unrelated worktrees. Store discovery is bounded to known package roots;
+    # pnpm's store path probes and npmrc parsing below remain authoritative.
+    result = [Path(path) for path in (
+        '/data/.pnpm-store', '/data/system-tmp/.pnpm-store',
+        '/root/.cache/.pnpm-store', '/root/.local/share/pnpm/store',
+        '/data/root-storage-20260912/root/.local/share/pnpm/store')
+              if os.path.isdir(path)]
+    for parent in (Path('/data/system-tmp'), Path('/data/code')):
+        try:
+            result.extend(parent.glob('*/.pnpm-store'))
+        except OSError as exc:
+            if failures is not None:
+                failures.append(([str(parent)], 'bounded store discovery failed: ' + str(exc)))
+    for parent in (Path('/root'), Path('/data/code')):
+        try:
+            result.extend(parent.glob('.npmrc'))
+            result.extend(parent.glob('*/.npmrc'))
+        except OSError as exc:
+            if failures is not None:
+                failures.append(([str(parent)], 'bounded config discovery failed: ' + str(exc)))
+    return list(dict.fromkeys(result))
 
 
 def configured_stores(config):
