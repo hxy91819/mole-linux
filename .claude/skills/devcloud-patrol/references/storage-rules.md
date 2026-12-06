@@ -421,8 +421,8 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
 - **独立 agent 工作台** `/data/code/opencraft-workspace/.local` 不在上述 owner 命令的扫描根内。
   06:20 任务随后运行 `opencraft_workspace_trim.mjs`，按目录形态发现生成目录（如有包锁的依赖、
   Cargo 生成的 target、可证明由 Git 忽略的包构建目录及只有 .pyc 的缓存）；直属阶段含 steward 的子阶段。
-  自动路径要求阶段和产物闲置至少 7 天、无活引用、无宿主挂载、无 Git 跟踪文件及凭据/数据库。
-  `.opencraft-disposable.json` 仍可声明整目录可丢弃；工作簿、发布包、验收回执、恢复资料和
+  自动路径要求阶段和产物闲置至少 72 小时、无活引用、无宿主挂载、无 Git 跟踪文件及凭据/数据库。
+  `.opencraft-disposable.json` 仍可声明整目录可丢弃，声明目录的产物闲置门槛仍为 7 天；工作簿、发布包、验收回执、恢复资料和
   凭据不登记、不按名字猜测。
 
 ## 包缓存

@@ -3749,6 +3749,48 @@ console.log(JSON.stringify([await trim(args), await trim({{...args, apply: true}
         'package.json', 'pnpm-lock.yaml', '.git', '.gitignore'}
 
 
+def test_opencraft_workspace_trim_generated_paths_use_72_hour_idle_window(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node unavailable')
+    root = tmp_path / '.local'
+    now = 1_800_000_000
+    for name, stage_hours in [('idle', 72), ('recent-stage', 71)]:
+        stage = root / name
+        (stage / 'node_modules').mkdir(parents=True)
+        (stage / '.pnpm').mkdir()
+        (stage / 'package.json').write_text('{}')
+        (stage / 'pnpm-lock.yaml').write_text('lockfileVersion: 9')
+        (stage / 'declared').mkdir()
+        (stage / '.opencraft-disposable.json').write_text(json.dumps(
+            dict(version=1, paths=['declared'])))
+        mtime = now - stage_hours * 3600
+        os.utime(stage, (mtime, mtime))
+    module = Path(__file__).resolve().parents[1] / (
+        '.claude/skills/devcloud-storage-upkeep/scripts/opencraft_workspace_trim.mjs')
+    snippet = f"""
+import {{ trim }} from {json.dumps(module.as_uri())};
+import {{ basename }} from 'node:path';
+const rows = await trim({{
+    root: {json.dumps(str(root))}, now: {now * 1000}, report: () => {{}},
+    mounted: async () => false,
+    dockerReferences: async () => ({{ roots: [], unknown: false }}),
+    inspect: async path => ({{
+        ageDays: basename(path) === '.pnpm' ? 3 - 1 / 86400 : 3,
+        refs: [],
+    }}),
+}});
+console.log(JSON.stringify(rows));
+"""
+    preview = json.loads(subprocess.check_output(
+        [node, '--input-type=module', '-e', snippet], text=True, timeout=20))
+    rows = {str(Path(row['path']).relative_to(root)): row for row in preview}
+    assert {path for path, row in rows.items() if row['status'] == 'would-remove'} == {'idle/node_modules'}
+    assert rows['idle/.pnpm']['reason'] == 'idle less than 3 days'
+    assert rows['idle/declared']['reason'] == 'idle less than 7 days'
+    assert 'recent-stage/node_modules' not in rows
+
+
 def test_pnpm_failed_discovery_shard_does_not_block_other_store(multi_store_case, monkeypatch):
     p, root, _, logs = multi_store_case
     bad = root.parent / 'broken-store'

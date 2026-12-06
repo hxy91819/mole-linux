@@ -8,6 +8,9 @@ import { pathToFileURL } from 'node:url';
 const ROOT = '/data/code/opencraft-workspace/.local';
 const OWNER = '/data/code/opencraft/scripts/maintenance';
 const MARKER = '.opencraft-disposable.json';
+const DAY_MS = 86400_000;
+const GENERATED_IDLE_DAYS = 3;
+const DECLARED_IDLE_DAYS = 7;
 const under = (path, root) => path === root || path.startsWith(root + '/');
 
 async function directories(root) {
@@ -143,7 +146,7 @@ export async function trim({ root = ROOT, apply = false, now = Date.now(), inspe
       const declared = await declarations(stage);
       const stageStat = await lstat(stage);
       let stageMtime = stageStat.mtimeMs;
-      const automatic = stageStat.mtimeMs <= now - 7 * 86400_000 && !await mounted(stage)
+      const automatic = stageStat.mtimeMs <= now - GENERATED_IDLE_DAYS * DAY_MS && !await mounted(stage)
         ? await generatedPaths(stage, mounted) : [];
       const paths = [...new Set([...declared, ...automatic])];
       for (const path of paths.filter(path => !paths.some(parent => parent !== path && under(path, parent)))) {
@@ -160,11 +163,12 @@ export async function trim({ root = ROOT, apply = false, now = Date.now(), inspe
             const docker = await dockerReferences();
             const state = await inspect(path, now);
             const explicit = declared.includes(path);
+            const idleDays = explicit ? DECLARED_IDLE_DAYS : GENERATED_IDLE_DAYS;
             const refs = !explicit && stageReferences ? await stageReferences(stage) : { refs: [], unknown: false };
             if (state.unknown || refs.unknown || docker.unknown) reason = 'reference check unknown';
             else if (state.refs.length || refs.refs.length || docker.roots.some(p => under(path, p) || under(p, path))) reason = 'live reference';
             else if (state.sensitive || state.credential || state.protectedDescendant || state.gitDescendant) reason = 'protected contents';
-            else if (!(state.ageDays >= 7)) reason = 'idle less than 7 days';
+            else if (!(state.ageDays >= idleDays)) reason = `idle less than ${idleDays} days`;
             else if (await releaseEvidence(path)) reason = 'release or recovery evidence';
             else if (explicit ? !(await declarations(stage)).includes(path) :
                      await tracked(path) || !await generated(path, stage) ||
