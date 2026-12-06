@@ -8,6 +8,7 @@ import sys
 
 REPO = Path('/data/code/opencraft')
 NODE_BIN = '/root/.nvm/versions/node/v26.7.0/bin'
+OWNER_TIMEOUT = 700  # Leave room for workbench trim inside BB's 900 seconds.
 # Owner handoff for PR #670; keep recovery/config, allow granular release pruning.
 PROTECTED_PATHS = (
     '.runtime',
@@ -44,14 +45,14 @@ def main(argv=None):
     extra = env.get('OPENCRAFT_LOCAL_RUNTIME_PROTECTED_ROOTS', '')
     env['OPENCRAFT_LOCAL_RUNTIME_PROTECTED_ROOTS'] = ','.join(map(str, protected)) + (
         f',{extra}' if extra else '')
-    command = ['/usr/bin/timeout', '--signal=TERM', '840',
+    command = ['/usr/bin/timeout', '--signal=TERM', '--kill-after=5s', str(OWNER_TIMEOUT),
                'npm', 'run', 'maintenance:local-runtime']
     if args.apply:
         command += ['--', '--apply']
     try:
         code = subprocess.run(command, cwd=REPO, env=env).returncode
-        if code == 124:
-            print('OpenCraft owner retention exceeded 840 seconds', file=sys.stderr)
+        if code in (124, 137, -9):
+            print(f'OpenCraft owner retention exceeded {OWNER_TIMEOUT} seconds or was killed', file=sys.stderr)
         return code
     except OSError as exc:
         print(f'Cannot run OpenCraft owner retention: {exc}', file=sys.stderr)

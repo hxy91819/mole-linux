@@ -3,6 +3,7 @@ import { lstat, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 
 const ROOT = '/data/code/opencraft-workspace/.local';
@@ -135,6 +136,7 @@ async function mountedBelow(path) {
 
 export async function trim({ root = ROOT, apply = false, now = Date.now(), inspect, dockerReferences,
   mounted = mountedBelow, stageReferences, report = console.log }) {
+  const started = performance.now();
   if (await realpath(root) !== root) throw new Error('nonphysical workbench root');
   const steward = join(root, 'steward');
   const owners = await directories(root);
@@ -196,7 +198,7 @@ export async function trim({ root = ROOT, apply = false, now = Date.now(), inspe
       rows.push({ path: stage, status: 'kept', reason: error.message });
     }
   }
-  report(JSON.stringify({ workspace_trim: apply ? 'apply' : 'dry-run', declared_candidates: rows.length - rows.filter(row => row.source === "generated").length, generated_candidates: rows.filter(row => row.source === "generated").length, rows }));
+  report(JSON.stringify({ workspace_trim: apply ? 'apply' : 'dry-run', elapsed_ms: Math.round(performance.now() - started), declared_candidates: rows.length - rows.filter(row => row.source === "generated").length, generated_candidates: rows.filter(row => row.source === "generated").length, rows }));
   return rows;
 }
 

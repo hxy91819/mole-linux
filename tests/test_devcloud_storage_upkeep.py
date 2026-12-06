@@ -3682,8 +3682,8 @@ def test_opencraft_owner_runner_reports_missing_checkout_and_timeout(tmp_path, m
 
     monkeypatch.setattr(runner.subprocess, 'run', timeout)
     assert runner.main(['--apply']) == 124
-    assert '840 seconds' in capsys.readouterr().err
-    assert commands == [['/usr/bin/timeout', '--signal=TERM', '840', 'npm', 'run',
+    assert '700 seconds' in capsys.readouterr().err
+    assert commands == [['/usr/bin/timeout', '--signal=TERM', '--kill-after=5s', '700', 'npm', 'run',
                          'maintenance:local-runtime', '--', '--apply']]
 
 
@@ -3696,14 +3696,30 @@ def test_opencraft_launcher_references_snapshot_of_current_wrapper():
                            'sha256': hashlib.sha256((scripts / name).read_bytes()).hexdigest()}
                           for name in names]}
     digest = hashlib.sha256((json.dumps(manifest, indent=2) + '\n').encode()).hexdigest()[:16]
-    commands = [shlex.split(line) for line in
-                (scripts / 'opencraft_local_runtime_run.sh').read_text().splitlines()[2:]]
+    launcher = (scripts / 'opencraft_local_runtime_run.sh').read_text().splitlines()
     root = f'/data/tools/devcloud-storage-upkeep/releases/{digest}'
-    assert commands == [
-        ['/usr/bin/python3', '-I', f'{root}/{names[0]}', '--apply'],
-        ['exec', '/usr/bin/timeout', '45', '/root/.nvm/versions/node/v26.7.0/bin/node',
-         f'{root}/{names[1]}', '--apply'],
+    assert shlex.split(launcher[2]) == [
+        '/usr/bin/python3', '-I', f'{root}/{names[0]}', '--apply',
     ]
+    workspace = next(line for line in launcher if line.startswith('if /usr/bin/timeout '))
+    assert shlex.split(workspace.removeprefix('if ').removesuffix('; then')) == [
+        '/usr/bin/timeout', '--kill-after=5s', '180', '/root/.nvm/versions/node/v26.7.0/bin/node',
+        f'{root}/{names[1]}', '--apply',
+    ]
+
+
+def test_opencraft_launcher_identifies_workspace_timeout(tmp_path):
+    launcher = Path(__file__).resolve().parents[1] / (
+        '.claude/skills/devcloud-storage-upkeep/scripts/opencraft_local_runtime_run.sh')
+    script = launcher.read_text().replace('/usr/bin/python3', '/bin/true')
+    timeout = tmp_path / 'timeout'
+    timeout.write_text('#!/bin/sh\nexit 124\n')
+    timeout.chmod(0o755)
+    proc = subprocess.run(['bash', '-c', script.replace('/usr/bin/timeout', str(timeout))],
+                          capture_output=True, text=True, timeout=5)
+    assert proc.returncode == 124
+    assert 'owner_prune_elapsed_seconds=' in proc.stdout
+    assert 'workspace trim exceeded 180 seconds' in proc.stderr
 
 
 def test_opencraft_workspace_trim_removes_only_idle_declared_artifacts(tmp_path):

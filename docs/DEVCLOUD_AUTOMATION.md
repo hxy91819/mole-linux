@@ -480,9 +480,9 @@ clone预演/执行预算均30分钟，worker仍先环境5分钟、linked15分钟
 ### OpenCraft owner prune（2026-11-28）
 
 `auto_-vwoibpctju` 每日 06:20（Asia/Shanghai），工作目录 `/data/code/opencraft`，保存脚本先执行
-`/usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/dc36d0326f745157/opencraft_local_runtime.py --apply`。
-命令使用 `/usr/bin/timeout --signal=TERM 840`，BB 超时 900 秒。包装器调用 checkout 当前的 `npm run maintenance:local-runtime -- --apply`，
-然后限时 45 秒运行同快照的 `opencraft_workspace_trim.mjs --apply`：自动回收工作台有生态证据、阶段和产物均闲置满 72 小时的生成目录；owner 登记的整目录产物仍按闲置满 7 天处理。其余保护见 storage-rules。
+`/usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/e1db47c6ea1a5956/opencraft_local_runtime.py --apply`。
+owner 阶段限时 700 秒，工作台阶段限时 180 秒，各有 5 秒终止宽限，合计最多 890 秒，BB 超时仍为 900 秒。包装器调用 checkout 当前的 `npm run maintenance:local-runtime -- --apply`，
+然后运行同快照的 `opencraft_workspace_trim.mjs --apply`：自动回收工作台有生态证据、阶段和产物均闲置满 72 小时的生成目录；owner 登记的整目录产物仍按闲置满 7 天处理。其余保护见 storage-rules。两阶段分别输出耗时；工作台仍超时则明确报告扫描可能未完成，保留失败状态供 BB 重试。
 不冻结或重写 opencraft owner 工具；其保留契约见 `docs/operations/local-runtime-retention.md`。
 PR #670 合并后与线上 owner handoff 同步：Node 26.7.0，保留 `.runtime`、`.local/execution-separation` 和 personal-relay 下的恢复配置等 19 个精确路径（完整清单见包装器 `PROTECTED_PATHS` 与 storage-rules）。不再整棵保护 personal-relay；owner 按 current/previous 回收更旧 releases，按 `.opencraft-disposable.json` 回收已登记验收产物。凭据、工作簿/Git、审计、恢复状态、进程、容器 bind mount（含 stopped/created）及检查未知继续保留。
 
