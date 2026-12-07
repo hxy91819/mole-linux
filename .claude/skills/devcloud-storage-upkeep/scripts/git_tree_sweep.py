@@ -2574,6 +2574,17 @@ def confirm_dirty(row, current, trees):
     dirty_live_guard(row['path'])
 
 
+def guard_git_operations(common, gitdir):
+    for directory in dict.fromkeys((common, gitdir)):
+        for name in (*ws.IN_PROGRESS, 'index.lock', 'HEAD.lock', 'packed-refs.lock', 'config.lock'):
+            # A linked checkout uses its own index. The primary checkout's
+            # index lock guards a different file and is never removed here.
+            if name == 'index.lock' and directory != gitdir:
+                continue
+            if os.path.lexists(os.path.join(directory, name)):
+                raise ws.Keep(f'git operation in progress: {name}')
+
+
 def local_state(path, kind, inventory, anchors, refs, live_parents=False):
     checkpoint()
     if path != canonical(path) or not stat.S_ISDIR(os.lstat(path).st_mode):
@@ -2612,10 +2623,7 @@ def local_state(path, kind, inventory, anchors, refs, live_parents=False):
     if any(other != path and inside(other, path) for other in [*inventory['trees'], *inventory['bare']]):
         raise ws.Keep('contains nested Git repository')
     common, gitdir, primary = metadata(path, kind)
-    for directory in dict.fromkeys([common, gitdir]):
-        for name in (*ws.IN_PROGRESS, 'index.lock', 'HEAD.lock', 'packed-refs.lock', 'config.lock'):
-            if os.path.lexists(os.path.join(directory, name)):
-                raise ws.Keep(f'git operation in progress: {name}')
+    guard_git_operations(common, gitdir)
     initial = os.lstat(path)
     latest = initial.st_mtime
     def failed(exc):
@@ -3525,10 +3533,7 @@ def linked_state(registration, context, *, inventoried=False):
         latest = dirty_activity(workspace_latest, gitdir, shared_logs)
         if nested_git:
             raise ws.Keep('contains nested Git repository')
-        for directory in (common, gitdir):
-            for name in (*ws.IN_PROGRESS, 'index.lock', 'HEAD.lock', 'packed-refs.lock', 'config.lock'):
-                if os.path.lexists(os.path.join(directory, name)):
-                    raise ws.Keep('git operation in progress: ' + name)
+        guard_git_operations(common, gitdir)
         with physical_parent(path, trusted=True):
             dirty = dirty_state(path, gitdir, latest, changes, stashes)
 

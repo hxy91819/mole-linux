@@ -6,6 +6,7 @@
 | `/data/root-storage-20260912/root/.local/share/pnpm/store` | pnpm store (pnpm_store_prune.py) |
 | `/data/root-storage-20260912/root/.local/share/cursor-agent/versions` | agent-cli-updates 更新器 |
 | `/data/code/opencraft` | opencraft（owner maintenance:local-runtime；mole-linux 每日调度） |
+| `/data/code/opencraft-wt` | opencraft linked worktrees（linked/clone sweep） |
 | `/data/code/opencraft-workspace` | opencraft agent 工作区暂存（闲置后清理 `.local` 可重建旧版本） |
 | `/data/code/mono2/.worktrees` | mono2 agent worktrees（linked/clone sweep） |
 | `/data/code/mono2-worktrees` | mono2 agent worktrees（linked/clone sweep） |

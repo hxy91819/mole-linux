@@ -3325,7 +3325,8 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
                              'saienscreditsystemrails_fixture', 'fast-feedback-rules-followup_fixture',
                              'scan-preview-drag-experiment_fixture'],
     }
-    for path in ('mono2/.worktrees', 'mono2/unrelated', 'opencraft', 'opencraft-workspace', 'mono2-worktrees'):
+    for path in ('mono2/.worktrees', 'mono2/unrelated', 'opencraft', 'opencraft-workspace',
+                 'opencraft-wt', 'mono2-worktrees'):
         (local / path).mkdir(parents=True)
     fixture_iterdir = g.Path.iterdir
     monkeypatch.setattr(g.Path, 'iterdir', lambda p: [p / n for n in listings[str(p)]]
@@ -3354,10 +3355,12 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
     latest = json.loads((tmp_path / 'latest.json').read_text())
     assert latest['fingerprint_coverage'] == {'missing_exact': [], 'unmatched_globs': []}
     rows = {row['root']: row for row in latest['rows']}
+    assert rows['/data/code/opencraft-wt']['bytes'] == 10
+    assert rows['/data/code/opencraft-wt']['owner'] == 'opencraft linked worktrees（linked/clone sweep）'
     assert rows['/data/code/mono2/.worktrees']['bytes'] == 10
     assert rows['/data/code/mono2/.worktrees']['owner'].startswith('mono2 agent worktrees')
     assert rows['/data/code/mono2']['alert_excluded']
-    assert rows['/data/code']['bytes'] == 40 + local.stat().st_blocks * 512
+    assert rows['/data/code']['bytes'] == 50 + local.stat().st_blocks * 512
     assert '/data/code/mono2/unrelated' not in rows
 
 

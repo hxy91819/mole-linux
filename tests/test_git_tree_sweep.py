@@ -3791,6 +3791,25 @@ def test_dirty_archive_keeps_unpublished_objects_of_removed_submodule(case, monk
     assert shell(*cat) == 'commit'
 
 
+@pytest.mark.parametrize('own_index', [False, True])
+def test_dirty_linked_index_lock_is_scoped_to_its_own_index(case, own_index):
+    c = case
+    target = linked(c)
+    (target / 'a').write_text('uncommitted change')
+    gitdir = Path(shell('git', 'rev-parse', '--absolute-git-dir', cwd=target))
+    lock = (gitdir if own_index else c.repo / '.git') / 'index.lock'
+    lock.write_bytes(b'')
+    age(c.repo)
+    row = c.m.linked_plan(linked_row(c, target), linked_empty_context(c))
+    assert row['action'] == 'keep'
+    if own_index:
+        assert row['reason'] == 'git operation in progress: index.lock'
+    else:
+        assert 'idle' in row['reason'] and '30' in row['reason'], row
+    assert lock.exists()
+    assert (target / 'a').read_text() == 'uncommitted change'
+
+
 def test_dirty_archive_keeps_linked_checkout_below_writable_ancestor(case, monkeypatch):
     c = case
     target = linked(c)

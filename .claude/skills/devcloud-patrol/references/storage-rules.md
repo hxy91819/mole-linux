@@ -8,6 +8,9 @@
 
 ## 保护规则的证据
 
+- linked 工作树使用自己的 Git index；主检出 `index.lock` 不阻断其他 linked 工作树。
+  工作树自己的 index 锁、其他既有 Git 操作保护照常；不删除或修改锁文件。
+
 - 临时目录中的 PEM 仅对 Python 安装包自带的 `certifi/cacert.pem` 和
   `pip/_vendor/certifi/cacert.pem` 放行；须在对应包的物理 `RECORD` 中匹配路径、SHA-256 和大小，
   且没有私钥。其他 PEM 和既有凭据保护不变。
@@ -387,6 +390,7 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
 | `/data/root-storage-20260912/root/.local/share/pnpm/store` | pnpm store (pnpm_store_prune.py) |
 | `/data/root-storage-20260912/root/.local/share/cursor-agent/versions` | agent-cli-updates 更新器 |
 | `/data/code/opencraft` | opencraft（owner maintenance:local-runtime；mole-linux 每日调度） |
+| `/data/code/opencraft-wt` | opencraft linked worktrees（linked/clone sweep） |
 | `/data/code/opencraft-workspace` | opencraft agent 工作区暂存（闲置后清理 `.local` 可重建旧版本） |
 | `/data/code/mono2/.worktrees` | mono2 agent worktrees（linked/clone sweep） |
 | `/data/code/mono2-worktrees` | mono2 agent worktrees（linked/clone sweep） |
