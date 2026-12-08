@@ -429,6 +429,17 @@ BB script 的 timeout 最大 900 秒，不能因为更新失败而继续运行�
   `pnpm_store_prune.py` 的 `STORE_MAJORS`（9→v3、10→v10、12→v11）为准。
 - 账本日期混用 UTC 与 `+0800`；跨日比较必须带显式偏移，不能按“同一天”字符串直接比。
 
+### 6.1 共用生产宿主上的大规模删除（2026-12-08，opencraft-team）
+
+在 Join LightVela 宿主（31T ext4 `/data`、约 12.8 亿 inode、7000 多棵 mono2 linked worktree、`dm-0` 长期接近满载）清理时，两次把现网网关打成 503。下面四条都经过实测，在其他机器或脚本里复用本仓的清理方案时直接沿用。参考实现在 opencraft-workspace 仓库 `scripts/vela-storage/`（`upkeep_common.py`、`daily_worktree_sweep.py`、`remove_reviewed.py` 及 unit/timer），部署与现状见该仓 `servers.md` 的 Join LightVela 节。
+
+| 现象 | 原因 | 规则或防护 |
+|---|---|---|
+| 删树期间每 2–3 分钟全机 `/data` 写入锁死 26–37 秒，负载冲到 90–188，网关反复 503 | 给 `git worktree remove`（紧循环 `unlink()`）的 unit 加了 `IORead/WriteIOPSMax`、`IO*BandwidthMax` 和 `MemoryMax=2G`（`memory.events` 撞 max 5.6 万次）。被限流的 `unlink()` 持着 ext4 `jbd2` 事务句柄卡住，`jbd2` 卡在 `jbd2_journal_wait_updates`，同分区所有写入者（SQLite、kine、fdbserver、journald）都卡在 `wait_transaction_locked`：这是优先级反转 | ext4 上的大量删除不加 cgroup `io.max`，也不用过紧的 `MemoryMax`。做法：同盘原子 `rename()` 进 `<文件系统根>/.worktree-trash/`，立即 `git worktree prune`；再由用户态自底向上 `unlink`，每 50–100 个文件在 syscall 之外睡 0.05–0.1 秒；`load1` 或 `procs_blocked` 超阈值就让步 10–30 秒；回收站支持断点续删。只保留 `Nice=19`、`IOSchedulingClass=idle`、`CPUQuota`。实测约 900 个文件/秒，负载和阻塞进程数与基线一致 |
+| 一次预演退出时全机冻结 89 秒，`kswapd` 卡死、全机同步 direct reclaim | 8 并发 `git status` 遍历用 `systemd-run --collect` 跑在无内存上限的临时 unit 里，单个 cgroup 攒到 36.8 GiB（19.9G page cache + 17.0G inode/dentry slab，峰值 47.6G）；退出时销毁成巨型 dying memcg | 亿级 inode、数千 worktree 的宿主不开高并发遍历：串行扫描，用固定 unit，设 `MemoryHigh`/`MemoryMax` 并留足余量（实测 4G/8G 合适），对没有变化的保留结论做缓存，避免每晚重扫。动手前先看规模（`df -i`、worktree 登记数），本机的扫描参数不能照搬 |
+| 清理任务可能和夜间发布抢 `/data` IO，甚至让发布拿不到锁 | 发布用非阻塞 `fcntl.flock` 取锁，拿不到就判 `lock_conflict` 失败；用 `flock -n` 试探性加锁，正好撞上就会弄失败发布 | 共用生产宿主上的清理放在维护窗口后半段，早于回滚硬线收工（Vela：04:00 起、06:30 后不开工、07:00 收工、07:40 回滚线）。发布锁只读 `/proc/locks`，按 `(dev, ino)` 匹配，绝不试探加锁。跨机的发车状态由发车所在机器定时推送，超时没更新就当作还在发布（fail-closed）。识别发布进程只看命令行前几个参数的文件名，否则排查用的 shell 也会被当成发布。开工前等待，运行中每棵树和每批 unlink 都复查，有信号就停止接新活并收工 |
+| 一次 `lsof +D` 在大目录上残留扫了 12 小时；`du`、`find` 同样会残留 | 远程命令超时后，客户端断开了，远端进程还在跑 | 大目录只读探针一律在远端用 `timeout`，结束后用 `ps` 确认没有残留；停进程按 PID，不用 `pkill -f <模式>`（会匹配到执行它的 shell 自己） |
+
 ## 7. 文档地图
 
 ### 水位刹车与增长归因

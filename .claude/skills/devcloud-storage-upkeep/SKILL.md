@@ -85,6 +85,7 @@ python3 -I <本技能根>/scripts/pnpm_store_prune.py             # 发现的各
 - 本机推 GitHub 没有 SSH agent（`Permission denied (publickey)`），要走 `gh` 的 https 凭据，脚本会自动改写 GitHub 的地址。GitHub 偶尔返回 500，失败项下一轮重跑即可。
 - 归档分支名带路径哈希：BB 托管的 worktree 和 `/data/ops/*` 里常有同名目录（`weekly-report`、`mono2`），只用目录名会互相覆盖，推送被 non-fast-forward 拒绝。
 - 停进程用 PID。`pkill -f <模式>` 会匹配到执行它的 shell 自己的命令行，把自己也杀掉。
+- 在其他机器或共用生产宿主上复用这套清理（大量删树、全盘遍历、与发布共存）前，先读[设计文档 6.1](../../../docs/DEVCLOUD_STORAGE_DESIGN.md#61-共用生产宿主上的大规模删除2026-12-08opencraft-team)。要点：ext4 上删文件不加 cgroup `io.max` 或过紧的 `MemoryMax`，改用 rename 进回收站加用户态分批慢删；不开无内存上限的高并发 `systemd-run --collect` 遍历；发布锁只读 `/proc/locks`，不试探加锁；远端大目录探针加 `timeout` 并确认没有残留。
 - 清理器按恢复契约分工。`clean-tmp` 普通项 3 天、结构精确匹配的 Go/pnpm/Node 缓存按最新普通文件 mtime 满 24h，不限数量，但仍然不处理含 `.git`、凭据、数据库等内容的树：所有 Git 工作树改由 `git_tree_sweep.py` 每天按统一规则处理；一直有新运行写入的容器目录（opencraft 本地 smoke）仍由创建任务自己收尾。
 - Go/lint 缓存恢复到 `/root/.cache/go-build` 和 `/root/.cache/golangci-lint`。新机器的 Codex 配置与验证见自动化手册第 6 节。
 - clean-tmp 每批 128 项完整 `/proc` 快照、8 项并发；隔离及最终 sink 只探新增/starttime 变化 PID（owner 明确授权），unknown 拒绝；每项仍校结构、年龄、物理身份、完整指纹，过 Mole dry-run/final guard。普通树 5 秒、缓存树 60 秒；两根预算 300/1400 秒，外层 timeout 1790 秒，实际 cron 见规则源。
