@@ -2913,8 +2913,6 @@ def plan(path, kind, inventory, anchors, refs, error=None, *, live_parents=False
                 dirty_live_guard(path)
             item.update(recovery_state(path, item['objects'], url, idle_hours=item['idle_hours'],
                                        dirty_bundle=dirty_bundle))
-            if 'bundle_objects' in item and not dirty_bundle:
-                dirty_live_guard(path)
             if url:
                 item['archive_url'] = url
         item['action'] = 'archive+remove' if item['archive_objects'] or item.get('dirty_archive') or 'bundle_objects' in item else 'remove'
@@ -3769,8 +3767,6 @@ def linked_plan(registration, context, *, inventoried=False):
         if dirty_bundle or (not proof and not repo.dest and row['idle_hours'] >= DIRTY_IDLE / 3600):
             if row['remote_errors']:
                 raise ws.Keep('remote query incomplete; bundle refs unknown')
-            if not dirty_bundle:
-                dirty_live_guard(row['path'])
             selected = row['objects'] if repo.remotes else {**git_refs(row['path']), **row['objects']}
             row.update(action='archive+remove', archive_objects={},
                        bundle_objects=bundle_objects(selected, repo),

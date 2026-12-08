@@ -200,7 +200,7 @@ BB 会话保留策略只读核对 `bb storage retention`：`archiveAfterDays=30`
 
 ## 2. 不可变快照与发布
 
-仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `ed9a69b2aa91e85b`），包含
+仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `bd4df317dae1ffad`），包含
 `git_tree_sweep_bb_cli.py`、`bb_environment_sweep.py`、`git_tree_sweep.py`、`git_tree_sweep_run.sh`、
 `git_tree_sweep_worker.sh`、`worktree_sweep.py`、`tmp_clone_sweep.py`、
 `daily_git_cleanup_check.py`、`bb_storage_maintenance.py` 九个脚本和 `manifest.json`。上一版七脚本性能快照为 `3c35f7ad513b5140`。
