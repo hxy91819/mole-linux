@@ -35,7 +35,7 @@
    - 单列 `/data/code/mono2/.worktrees`（owner=mono2 agent worktrees，清理方=linked/clone sweep；`/data/code/mono2` 总量只观察）、
      `/data/root-migrated/agent-state/cursor/projects`（owner=BB Cursor provider sessions）和
      `/data/root-migrated/agent-state/bb-deployment-checkpoints`（owner=BB deployment checkpoints）。Cursor SDK 会话由 06:10 的 14 天清理任务处理；BB 检查点保留当前和上一次成功部署，旧检查点由部署维护方核对引用后清理。root-migrated 父根及中间目录只观察，子项按三次持续增长规则。
-   - 只读执行 `bb storage retention`，核对 `archiveAfterDays=21`、`deleteAfterDays=null`、`deleteStorageOnArchive=false`；偏离策略算不符合。
+   - 只读执行 `bb storage retention`，核对 `archiveAfterDays=30`、`deleteAfterDays=null`、`deleteStorageOnArchive=false`；偏离策略算不符合。
    - 再只读运行一次 `docker system df --format '{{json .}}'` 核当前 Build Cache；Size 超过10GB（10,000,000,000 bytes）或查询/解析失败算不符合，即使小时任务显示 skipped/succeeded。不要用07:00的旧指标代替07:07清理后的成效。
    - Docker四类必须有数值 bytes：`docker:images`、`docker:containers`、`docker:volumes`、`docker:build-cache`；来自Docker system df，不再用du /data/docker。分类缺失、失败、超时均不得当0。docker:images 仍展示增长，但以第 1 项的清理后保留告警为准。
    - `status=ok` 且带 `vanished` 的根表示du有本根合法总量、stderr全为条目消失（No such file or directory）；列诊断行数 `vanished` 与最多5条 `vanished_examples`，此情况不算不符合。分项扫描只在扫描父根附这些字段，避免重复计数；混有权限/I/O等错误、无本根合法总量或超时仍记unknown。
@@ -56,6 +56,7 @@
      样本中按路径取同一保留原因的成员交集；仅当这批树的字节严格递增且累计 ≥3 GiB 时告警，
      点名阶段、原因、字节和增长最大的树。`retention_membership_changes` 的新增、移除只作信息项。
      进程 PID 不是跨日类别；缺测、缺桶、人工或不完整报告不计入。
+   - 单列 `bundle_objects` 候选、`bundle_verified` 成功项和后续删除结果；本地归档根为 `/data/bb-archives/devcloud-git-bundles`，核对经过 verify 且有相邻恢复回执。脏 linked 被普通 Git remove 拒绝时，分别报已归档、原树保留。
    - linked 或 clone 在
      最近三个连续日期的完整定时执行均为零删除、且其保留路径所在的最具体计量根同期连续
      严格递增且累计 ≥3 GiB 才告警，点名阶段、根路径、三日计量值和保留原因。

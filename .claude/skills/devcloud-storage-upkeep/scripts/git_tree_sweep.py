@@ -365,7 +365,7 @@ def global_unknown(records):
 
 def managed_roots():
     """Resolve owner storage, including symlinked/migrated caches, not project roots."""
-    roots = {'/nix/store', '/gnu/store', '/var/lib/docker', '/var/lib/containerd'}
+    roots = {'/nix/store', '/gnu/store', '/var/lib/docker', '/var/lib/containerd', BUNDLE_ROOT}
     homes = {p.pw_dir for p in pwd.getpwall() if p.pw_dir.startswith('/')}
     for home in homes:
         for suffix in ('.npm/_cacache', '.cache/pip', '.cache/uv', '.cache/pnpm',
@@ -2318,6 +2318,11 @@ def clone_worktree_status(path):
 
 
 DIRTY_IDLE = 30 * 86400
+BUNDLE_ROOT = '/data/bb-archives/devcloud-git-bundles'
+
+
+class NoPrivateArchive(ws.Keep):
+    pass
 
 
 def dirty_git(path, *args, **env):
@@ -2408,10 +2413,12 @@ def dirty_origin(path):
     # Existing site configuration identifies the private internal Git service.
     # Never infer that a GitHub or arbitrary network origin is private.
     host = ws.site_setting('devcloud.internalGitHost')
+    if 'origin' not in dirty_git(path, 'remote').splitlines():
+        raise NoPrivateArchive('dirty archive has no single verified private origin')
     fetch = dirty_git(path, 'remote', 'get-url', '--all', 'origin').splitlines()
     push = dirty_git(path, 'remote', 'get-url', '--push', '--all', 'origin').splitlines()
     if len(fetch) != 1 or len(push) != 1 or not host or host in {'github.com', 'www.github.com'}:
-        raise ws.Keep('dirty archive has no single verified private origin')
+        raise NoPrivateArchive('dirty archive has no single verified private origin')
     def private_url(url):
         if '://' in url:
             parsed = urlsplit(url)
@@ -2420,7 +2427,7 @@ def dirty_origin(path):
                     and not parsed.query and not parsed.fragment and bool(parsed.path.strip('/')))
         return bool(re.fullmatch(r'(?:[a-zA-Z0-9_.-]+@)?' + re.escape(host) + r':[^:\s]+', url))
     if not all(private_url(url) for url in fetch + push) or remote_identity(fetch[0], path) != remote_identity(push[0], path):
-        raise ws.Keep('dirty archive origin is not the same private fetch/push repository')
+        raise NoPrivateArchive('dirty archive origin is not the same private fetch/push repository')
     live_query(path, push[0])
     return push[0]
 
@@ -2533,11 +2540,8 @@ def push_dirty_refspecs(path, url, refspecs, *, timeout=120, verify=()):
         return result
 
 
-def archive_dirty(row, stamp, log):
-    path, url = row['path'], row['archive_url']
-    dirty_live_guard(path)
-    if dirty_origin(path) != url:
-        raise ws.Keep('dirty archive origin changed')
+def dirty_snapshot(row):
+    path = row['path']
     staged, working = dirty_trees(row)
     stashes = row['dirty_archive']['stashes']
     # Preserve the real staged tree separately and keep every stash reachable
@@ -2545,12 +2549,25 @@ def archive_dirty(row, stamp, log):
     message = 'DevCloud dirty worktree archive'
     author = dict(GIT_AUTHOR_NAME='DevCloud Storage Upkeep', GIT_COMMITTER_NAME='DevCloud Storage Upkeep',
                   GIT_AUTHOR_EMAIL='devcloud-storage@localhost', GIT_COMMITTER_EMAIL='devcloud-storage@localhost')
+    if row.get('bundle_objects') is not None:
+        # Stable IDs let later rounds reuse the same verified dirty bundle.
+        date = dirty_git(path, 'show', '-s', '--format=%cI', row['head']).strip()
+        author.update(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
     index_commit = dirty_git(path, 'commit-tree', '--no-gpg-sign', staged, '-p', row['head'],
                              '-m', message + ' (index)', **author).strip()
     parents = list(dict.fromkeys([row['head'], index_commit, *stashes]))
     sha = dirty_git(path, 'commit-tree', '--no-gpg-sign', working,
                     *[arg for parent in parents for arg in ('-p', parent)],
                     '-m', message + '\nStashes newest first: ' + ' '.join(stashes), **author).strip()
+    return (staged, working), sha, index_commit, stashes
+
+
+def archive_dirty(row, stamp, log):
+    path, url = row['path'], row['archive_url']
+    dirty_live_guard(path)
+    if dirty_origin(path) != url:
+        raise ws.Keep('dirty archive origin changed')
+    trees, sha, index_commit, stashes = dirty_snapshot(row)
     host = re.sub(r'[^a-zA-Z0-9.-]', '-', os.uname().nodename)
     path_hash = hashlib.sha256(path.encode()).hexdigest()
     ref = f'refs/archive/devcloud/{host}/{stamp[:8]}/{path_hash}'
@@ -2565,7 +2582,7 @@ def archive_dirty(row, stamp, log):
     push_dirty_refspecs(path, url, [f'{sha}:{ref}'], verify=[arc])
     row['archives'].append(arc)
     persist(log, dict(row, event='archive_verified'))
-    return staged, working
+    return trees
 
 
 def confirm_dirty(row, current, trees):
@@ -2591,6 +2608,8 @@ def local_state(path, kind, inventory, anchors, refs, live_parents=False):
         raise ws.Keep('symlink or nonphysical directory')
     if os.path.ismount(path):
         raise ws.Keep('filesystem root or mount point')
+    if inside(path, BUNDLE_ROOT) or inside(BUNDLE_ROOT, path):
+        raise ws.Keep('local Git bundle archive storage')
     parent_states = {} if live_parents else inventory.get('parent_git_states', {})
     nested_child, nested_kind = path, kind
     for ancestor in Path(path).parents:
@@ -2702,7 +2721,121 @@ def local_state(path, kind, inventory, anchors, refs, live_parents=False):
             **({'dirty_archive': dirty} if dirty else {})}
 
 
-def recovery_state(path, objects, archive_url=None):
+def git_refs(path):
+    return dict(line.split(None, 1) for line in dirty_git(
+        path, 'for-each-ref', '--format=%(refname) %(objectname)').splitlines())
+
+
+def bundle_objects(objects, repo):
+    live_refs = {(ref, sha) for refs in repo.live.values() for ref, sha in refs.items()}
+    return {ref: sha for ref, sha in sorted(objects.items())
+            if (ref, sha) not in live_refs and not (ref == 'HEAD' and repo.by_sha.get(sha))}
+
+
+def sync_file(path):
+    with open(path, 'rb') as handle:
+        os.fsync(handle.fileno())
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def archive_bundle(row, log):
+    path = row['path']
+    dirty_live_guard(path)
+    refs = dict(row['bundle_objects'])
+    # Always record the exact original checkout, including detached HEAD.
+    refs['HEAD'] = row['head']
+    heads = {ref if ref != 'HEAD' else 'refs/devcloud-bundle/head': sha for ref, sha in refs.items()}
+    if 'refs/devcloud-bundle/head' in refs or 'refs/devcloud-bundle/dirty' in refs:
+        raise ws.Keep('reserved bundle ref collision')
+    trees, dirty = None, {}
+    if row.get('dirty_archive'):
+        trees, sha, index, stashes = dirty_snapshot(row)
+        heads['refs/devcloud-bundle/dirty'] = sha
+        dirty = dict(snapshot=sha, index_commit=index, stashes=stashes,
+                     stash_restore=[shlex.join(['git', 'stash', 'store', sha]) for sha in reversed(stashes)])
+    if dirty_git(path, 'rev-parse', '--is-shallow-repository').strip() != 'false':
+        raise ws.Keep('cannot make an independent bundle from a shallow repository')
+    objects = dirty_git(path, 'rev-parse', '--path-format=absolute', '--git-path', 'objects').rstrip('\n')
+    if not os.path.isabs(objects) or any(c in objects for c in '\r\n'):
+        raise ws.Keep('unsupported Git object directory for bundle')
+    fmt = dirty_git(path, 'rev-parse', '--show-object-format').strip()
+    root = Path(BUNDLE_ROOT)
+    env = dict(source_environment(), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+               GIT_NO_REPLACE_OBJECTS='1')
+    key = hashlib.sha256(json.dumps([path, heads], sort_keys=True).encode()).hexdigest()
+    destination = root / key
+    bundle = destination / 'checkout.bundle'
+    receipt = destination / 'receipt.json'
+    fetch = shlex.join(['git', 'fetch', '--', str(bundle), *[r + ':' + r for r in heads]])
+    checkout = shlex.join(['git', 'checkout', '--detach', dirty.get('snapshot', row['head'])])
+    record = dict(original_path=path, original_head=row['head'], refs=heads, bundle=str(bundle),
+                  restore=f'git init --object-format={fmt} recovered && cd recovered && {fetch} && {checkout}', **dirty)
+    if dirty:
+        record['restore_dirty'] = (record['restore'] + ' && ' +
+                                   shlex.join(['git', 'reset', '--soft', row['head']]) + ' && ' +
+                                   shlex.join(['git', 'read-tree', dirty['index_commit']]))
+    with physical_parent(str(root), trusted=True, missing_leaf=True) as (fd, name):
+        try:
+            os.mkdir(name, 0o700, dir_fd=fd)
+            os.fsync(fd)
+        except FileExistsError:
+            pass
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ws.Keep('bundle archive directory is not private and physical')
+        with tempfile.TemporaryDirectory(prefix='.bundle-', dir=root) as scratch:
+            stage = Path(scratch)
+            source, verify, payload = (stage / name for name in ('source', 'verify', 'payload'))
+            for repo in (source, verify):
+                command(['git', 'init', '--bare', '--template=', '--object-format=' + fmt, str(repo)], env=env)
+            def run(repo, *args):
+                return command(['git', '-C', str(repo), *map(str, args)], env=env).stdout
+            existing = destination.exists() or destination.is_symlink()
+            if existing:
+                if destination.is_symlink() or any(not f.is_file() or f.is_symlink() for f in (bundle, receipt)):
+                    raise ws.Keep('existing bundle archive is incomplete or nonphysical')
+                if json.loads(receipt.read_text()) != record:
+                    raise ws.Keep('existing bundle receipt disagrees with current evidence')
+                target = bundle
+            else:
+                payload.mkdir(mode=0o700)
+                target = payload / bundle.name
+                (source / 'objects/info/alternates').write_text(objects + '\n')
+                for ref, sha in heads.items():
+                    run(source, 'update-ref', ref, sha)
+                run(source, 'bundle', 'create', target, *heads)
+            # No alternates here: verify prerequisites, then read the pack and
+            # compare all advertised tips in an otherwise empty repository.
+            run(verify, 'bundle', 'verify', target)
+            listed = dict(line.split(None, 1)[::-1] for line in
+                          run(verify, 'bundle', 'unbundle', target).splitlines())
+            if listed != heads:
+                raise ws.Keep('bundle refs did not verify')
+            # index-pack in unbundle validates the pack; fsck also checks that
+            # every object reachable from the saved refs is present.
+            run(verify, 'fsck', '--connectivity-only', '--no-dangling', *dict.fromkeys(heads.values()))
+            if not existing:
+                (payload / receipt.name).write_text(json.dumps(record, ensure_ascii=True, indent=2) + '\n')
+                for f in (target, payload / receipt.name):
+                    f.chmod(0o400)
+                    sync_file(f)
+                sync_directory(payload)
+                checkpoint()
+                payload.rename(destination)
+            sync_directory(root)
+    row['bundle_archive'] = record
+    persist(log, dict(row, event='bundle_verified'))
+    return trees
+
+
+def recovery_state(path, objects, archive_url=None, *, idle_hours=0, dirty_bundle=False):
     item = {'objects': objects}
     repo = LiveRepo(path, set(ws.DEFAULT_LOGINS))
     # A remote inside this tree vanishes with it. External local remotes
@@ -2734,7 +2867,8 @@ def recovery_state(path, objects, archive_url=None):
         # Network/authentication failure does not prove refs are absent.
         cache = ' [AgentFlow knowledge-cache]' if inside(path, str(Path.home() / '.agentflow/knowledge-cache')) else ''
         raise ws.Keep(f'{repo.remote_errors[first]}: {failures}{cache}')
-    if not repo.live and not missing_local:
+    bundle_eligible = idle_hours >= DIRTY_IDLE / 3600
+    if not repo.live and not missing_local and not bundle_eligible:
         raise ws.Keep('no independently recoverable remote')
     item['remote_proofs'] = {ref: (repo.by_sha.get(sha) if ref.startswith('refs/tags/') else repo.proof(sha))
                              for ref, sha in item['objects'].items()}
@@ -2742,7 +2876,13 @@ def recovery_state(path, objects, archive_url=None):
     item['archive_objects'] = missing
     item['urls'] = [pair[0] for pair in repo.remotes.values()]
     item['missing_local_remotes'] = missing_local
-    if missing:
+    if dirty_bundle or (bundle_eligible and missing and not repo.dest and not archive_url):
+        if os.path.lexists(os.path.join(path, '.git', 'modules')):
+            raise ws.Keep('local bundle cannot preserve separate Git submodule storage')
+        item['bundle_ref_snapshot'] = git_refs(path)
+        item['bundle_objects'] = bundle_objects({**item['bundle_ref_snapshot'], **objects}, repo)
+        item['archive_objects'] = {}
+    elif missing:
         if not repo.dest and not archive_url:
             if missing_local:
                 lost = ', '.join(f'{name} ({target})' for name, target in sorted(missing_local.items()))
@@ -2764,13 +2904,20 @@ def plan(path, kind, inventory, anchors, refs, error=None, *, live_parents=False
         if error:
             raise ws.Keep(error)
         with execution_step('remote_proof'):
-            url = dirty_origin(path) if item.get('dirty_archive') else None
-            if url:
+            url, dirty_bundle = None, False
+            if item.get('dirty_archive'):
+                try:
+                    url = dirty_origin(path)
+                except NoPrivateArchive:
+                    dirty_bundle = True
                 dirty_live_guard(path)
-            item.update(recovery_state(path, item['objects'], url) if url else recovery_state(path, item['objects']))
+            item.update(recovery_state(path, item['objects'], url, idle_hours=item['idle_hours'],
+                                       dirty_bundle=dirty_bundle))
+            if 'bundle_objects' in item and not dirty_bundle:
+                dirty_live_guard(path)
             if url:
                 item['archive_url'] = url
-        item['action'] = 'archive+remove' if item['archive_objects'] or item.get('dirty_archive') else 'remove'
+        item['action'] = 'archive+remove' if item['archive_objects'] or item.get('dirty_archive') or 'bundle_objects' in item else 'remove'
     except FileNotFoundError as exc:
         # Missing Git metadata inside a surviving tree is still unknown.
         try:
@@ -2789,7 +2936,7 @@ def plan(path, kind, inventory, anchors, refs, error=None, *, live_parents=False
 
 
 @contextlib.contextmanager
-def physical_parent(path, *, trusted=False):
+def physical_parent(path, *, trusted=False, missing_leaf=False):
     """Bind every ancestor by fd with O_NOFOLLOW, then operate on one basename."""
     if path == '/' or not os.path.basename(path):
         raise ws.Keep('not a removable directory entry')
@@ -2800,10 +2947,13 @@ def physical_parent(path, *, trusted=False):
         for index, part in enumerate(parts[1:], start=1):
             if trusted:
                 parent = os.fstat(fd)
-                child_info = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                child_info = None
+                if not missing_leaf or index != len(parts) - 1:
+                    child_info = os.stat(part, dir_fd=fd, follow_symlinks=False)
                 if (parent.st_uid not in trusted_owners or
                         (parent.st_mode & 0o022 and not
-                         (parent.st_mode & stat.S_ISVTX and child_info.st_uid in trusted_owners))):
+                         (parent.st_mode & stat.S_ISVTX and child_info is not None and
+                          child_info.st_uid in trusted_owners))):
                     raise ws.Keep('untrusted writable ancestor for forced Git worktree removal')
             if index == len(parts) - 1:
                 # The last path component is handled by the caller.
@@ -2831,8 +2981,16 @@ def clone_environment_anchors():
 def verify_clone_recovery(item):
     """A fresh server generation for this sink, including prior exact archives."""
     LIVE.clear()
-    current = (recovery_state(item['path'], item['objects'], item['archive_url']) if item.get('dirty_archive')
-               else recovery_state(item['path'], item['objects']))
+    if 'bundle_objects' in item:
+        if not item.get('bundle_archive'):
+            raise ws.Keep('local bundle not verified')
+        current = recovery_state(item['path'], item['objects'], idle_hours=item['idle_hours'],
+                                 dirty_bundle=bool(item.get('dirty_archive')))
+        if (current.get('bundle_objects') != item['bundle_objects'] or
+                current.get('bundle_ref_snapshot') != item['bundle_ref_snapshot']):
+            raise ws.Keep('bundle refs or remote evidence changed after archiving')
+    else:
+        current = recovery_state(item['path'], item['objects'], item.get('archive_url'))
     missing = current['archive_objects']
     if missing:
         expected = [a for a in item['archives'] if missing.get(a['source']) == a['sha']]
@@ -2881,6 +3039,8 @@ def remove(item, inventory, anchors, refs, *, live=False):
             raise ws.Keep('directory identity changed')
         # Opening ancestors and the final stat are IO too. A crossed deadline
         # must stop before entering either destructive owner operation.
+        if 'bundle_objects' in item and git_refs(path) != item['bundle_ref_snapshot']:
+            raise ws.Keep('bundle source refs changed before removal')
         checkpoint()
         if item['type'] == 'linked':
             # Git refuses dirty/locked/submodule worktrees; never add --force.
@@ -2937,10 +3097,14 @@ def execute(rows, inventory, anchors, refs, roots, excluded, stamp, log):
                 raise ws.Keep(fresh['reason'])
             if fresh['objects'] != row['objects'] or fresh['identity'] != row['identity']:
                 raise ws.Keep('local evidence changed')
-            if fresh.get('dirty_archive') != row.get('dirty_archive') or (
-                    fresh.get('dirty_archive') and fresh['archive_url'] != row.get('archive_url')):
+            if (fresh.get('dirty_archive') != row.get('dirty_archive') or
+                    fresh.get('bundle_objects') != row.get('bundle_objects') or
+                    fresh.get('bundle_ref_snapshot') != row.get('bundle_ref_snapshot') or
+                    (fresh.get('dirty_archive') and fresh.get('archive_url') != row.get('archive_url'))):
                 raise ws.Keep('dirty worktree or archive destination changed after preview')
-            if fresh.get('dirty_archive'):
+            if 'bundle_objects' in fresh:
+                row['verified_dirty_trees'] = archive_bundle(row, log)
+            elif fresh.get('dirty_archive'):
                 row['verified_dirty_trees'] = archive_dirty(row, stamp, log)
             archives = []
             for source, sha in fresh['archive_objects'].items():
@@ -3099,10 +3263,12 @@ def reviewed_comparison(rows, preview_path):
         raise ws.Keep('reviewed preview is not a complete dry-run')
     def key(item):
         base = (item['path'], item['type'])
+        if 'bundle_objects' in item:
+            base += ('bundle', item['head'], tuple(sorted(item['bundle_objects'].items())))
         if not item.get('dirty_archive'):
             return base
         state = item['dirty_archive']
-        return (*base, item['archive_url'], tuple(item['identity']), item['head'],
+        return (*base, item.get('archive_url'), tuple(item['identity']), item['head'],
                 state['status_sha256'], tuple(state['stashes']))
     allowed = {key(item) for item in preview['items'] if item['action'] in ('remove', 'archive+remove')}
     added = [{'path': item['path'], 'type': item['type']} for item in rows
@@ -3115,7 +3281,7 @@ def scope_dirty_batch(rows, dirty_only):
         if row['action'] == 'keep':
             continue
         if row.get('dirty_archive'):
-            if row['bytes'] is None:
+            if row.get('bytes') is None:
                 row.update(action='keep', reason='dirty archive size unavailable')
         elif dirty_only:
             row.update(action='keep', reason='outside reviewed dirty archive batch')
@@ -3453,6 +3619,8 @@ def linked_inventory(sources):
 
 def linked_state(registration, context, *, inventoried=False):
     path, main = registration['path'], registration['main']
+    if inside(path, BUNDLE_ROOT) or inside(BUNDLE_ROOT, path):
+        raise ws.Keep('local Git bundle archive storage')
     if inventoried:
         live = registration
     else:
@@ -3548,15 +3716,21 @@ def linked_state(registration, context, *, inventoried=False):
 
 def linked_plan(registration, context, *, inventoried=False):
     row = dict(registration, action='keep', archives=[])
-    row.pop('dirty_archive', None)
+    for key in ('dirty_archive', 'bundle_objects', 'archive_url'):
+        row.pop(key, None)
     try:
         row.update(linked_state(registration, context, inventoried=inventoried))
+        dirty_bundle = False
         if row.get('dirty_archive'):
-            url = dirty_origin(row['path'])
             dirty_live_guard(row['path'])
-            row.update(action='archive+remove', archive_url=url,
-                       remote_proofs={}, archive_objects={}, urls=[], rejected_local_remotes={}, remote_errors={})
-            return row
+            try:
+                url = dirty_origin(row['path'])
+            except NoPrivateArchive:
+                dirty_bundle = True
+            else:
+                row.update(action='archive+remove', archive_url=url,
+                           remote_proofs={}, archive_objects={}, urls=[], rejected_local_remotes={}, remote_errors={})
+                return row
         repo = LiveRepo(row['main'], set(ws.DEFAULT_LOGINS))
         rejected = {}
         for name, (url, _) in list(repo.remotes.items()):
@@ -3592,6 +3766,17 @@ def linked_plan(registration, context, *, inventoried=False):
                 row['remote_errors'][name] = ws.failure_text(exc)
         row['remote_proofs'] = {key: proof for key in row['objects']}
         row['archive_objects'] = {} if proof else dict(row['objects'])
+        if dirty_bundle or (not proof and not repo.dest and row['idle_hours'] >= DIRTY_IDLE / 3600):
+            if row['remote_errors']:
+                raise ws.Keep('remote query incomplete; bundle refs unknown')
+            if not dirty_bundle:
+                dirty_live_guard(row['path'])
+            selected = row['objects'] if repo.remotes else {**git_refs(row['path']), **row['objects']}
+            row.update(action='archive+remove', archive_objects={},
+                       bundle_objects=bundle_objects(selected, repo),
+                       bundle_removal='ordinary git worktree remove; Git will refuse dirty trees'
+                       if dirty_bundle else 'ordinary git worktree remove')
+            return row
         if not proof:
             if not repo.dest:
                 raise ws.Keep('unpushed branch and no personal or internal remote')
@@ -3620,10 +3805,14 @@ def linked_execute(rows, log, stamp):
                     raise ws.Keep(key + ' changed after preview')
             for key in ('remote_proofs', 'archive_objects', 'urls', 'rejected_local_remotes', 'remote_errors'):
                 row[key] = fresh[key]
-            if fresh.get('dirty_archive') != row.get('dirty_archive') or (
-                    fresh.get('dirty_archive') and fresh['archive_url'] != row.get('archive_url')):
+            if (fresh.get('dirty_archive') != row.get('dirty_archive') or
+                    fresh.get('bundle_objects') != row.get('bundle_objects') or
+                    fresh.get('bundle_ref_snapshot') != row.get('bundle_ref_snapshot') or
+                    (fresh.get('dirty_archive') and fresh.get('archive_url') != row.get('archive_url'))):
                 raise ws.Keep('dirty worktree or archive destination changed after preview')
-            trees = archive_dirty(row, stamp, log) if row.get('dirty_archive') else None
+            bundle = 'bundle_objects' in fresh
+            trees = archive_bundle(row, log) if bundle else (
+                archive_dirty(row, stamp, log) if row.get('dirty_archive') else None)
             for source, sha in fresh['archive_objects'].items():
                 ref = f'refs/heads/archive/git-tree/{ws.archive_slug(row["path"])}-{stamp}/' + re.sub(r'[^A-Za-z0-9-]', '-', source)
                 url = fresh['archive_url']
@@ -3635,7 +3824,13 @@ def linked_execute(rows, log, stamp):
                 row['archives'].append(archive)
                 persist(log, dict(row, event='archive_verified'))
             # BB/cwd/registration/age/cleanliness are live after network IO.
-            current = linked_state(row, linked_context())
+            if bundle:
+                LIVE.clear()
+                current = linked_plan(row, linked_context())
+                if current['action'] == 'keep' or current.get('bundle_objects') != row['bundle_objects']:
+                    raise ws.Keep('bundle refs or worktree evidence changed after archiving')
+            else:
+                current = linked_state(row, linked_context())
             for key in ('identity', 'head', 'gitdir', 'main', 'objects'):
                 if current[key] != row[key]:
                     raise ws.Keep(key + ' changed before Git remove')
@@ -3649,7 +3844,7 @@ def linked_execute(rows, log, stamp):
                 if [actual.st_dev, actual.st_ino] != row['identity']:
                     raise ws.Keep('directory identity changed')
                 checkpoint()
-                source_git(row['main'], 'worktree', 'remove', *(['--force'] if trees else []),
+                source_git(row['main'], 'worktree', 'remove', *(['--force'] if trees and not bundle else []),
                            '--', current['registered_path'])
             row['result'] = 'removed'
         except Exception as exc:
@@ -3691,7 +3886,6 @@ def linked_main(argv=None):
             registered_paths = {row['path'] for row in rows}
             rows.extend(dict(failure, type='linked', action='keep', archives=[], reason='Git registration unavailable: ' + failure['reason'])
                         for failure in failures if failure['path'] not in registered_paths and os.path.isfile(os.path.join(failure['path'], '.git')))
-            scope_dirty_batch(rows, args.dirty_only)
             def measure(rows_to_measure, seconds):
                 deadline = min(DEADLINE, time.monotonic() + seconds)
                 def size(row):
@@ -3706,7 +3900,9 @@ def linked_main(argv=None):
                 with cf.ThreadPoolExecutor(4) as pool:
                     list(pool.map(size, rows_to_measure))
             # Best-effort sizing cannot consume the time needed for cleanup.
-            measure([row for row in rows if row['action'] != 'keep'], 30)
+            measure([row for row in rows if row['action'] != 'keep'
+                     and (not args.dirty_only or row.get('dirty_archive'))], 30)
+            scope_dirty_batch(rows, args.dirty_only)
             persist(log, {'event':'planned','seconds':time.monotonic()-started,'summary':summarize(rows)})
             if args.reviewed_preview:
                 prior = json.loads(Path(args.reviewed_preview).read_text())

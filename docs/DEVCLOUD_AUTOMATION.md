@@ -190,9 +190,17 @@ BB owner 盘点任务 `auto_ziaxnfa6kx4` 每天 05:45（Asia/Shanghai），调�
 报告 `archives` 取 `restore`，或在空闲恢复副本里运行 `restore_dirty`，恢复原 HEAD、暂存内容
 与未跟踪文件；如需恢复 stash，按报告 `stash_restore` 顺序执行。
 
+BB 会话保留策略只读核对 `bb storage retention`：`archiveAfterDays=30`，
+`deleteAfterDays=null`，`deleteStorageOnArchive=false`。
+
+无合规远端且闲置满 30 天时，Git 预演用 `bundle_objects` 列出本地归档候选。
+执行将经独立核验的 bundle 与恢复回执保存到 `/data/bb-archives/devcloud-git-bundles`，
+写入 `bundle_verified` 后才尝试移除。linked 仍由普通 Git remove 裁决，脏树拒绝时
+保留原树及 bundle。该归档根不自动回收；备份容量应与工作区释放量分开看。
+
 ## 2. 不可变快照与发布
 
-仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `f9a834255bad7383`），包含
+仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `ed9a69b2aa91e85b`），包含
 `git_tree_sweep_bb_cli.py`、`bb_environment_sweep.py`、`git_tree_sweep.py`、`git_tree_sweep_run.sh`、
 `git_tree_sweep_worker.sh`、`worktree_sweep.py`、`tmp_clone_sweep.py`、
 `daily_git_cleanup_check.py`、`bb_storage_maintenance.py` 九个脚本和 `manifest.json`。上一版七脚本性能快照为 `3c35f7ad513b5140`。

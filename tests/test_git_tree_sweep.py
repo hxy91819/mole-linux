@@ -3866,3 +3866,91 @@ def test_stored_python_receipt_is_anchored_to_script_not_project(case):
     assert not case.m.python_anchors(anchors, code, '/root', 'fixture', script_path=script)
     assert str(Path(script).with_name('done')) in anchors
     assert case.m.python_anchors({}, code, '/root', 'fixture')
+
+
+@pytest.mark.parametrize('kind, dirty, verify_fails, young', [
+    ('clone', False, False, False),
+    ('clone', True, False, False),
+    ('linked', False, False, False),
+    ('linked', True, False, False),
+    ('clone', False, True, False),
+    ('linked', False, False, True),
+])
+def test_local_bundle_fallback_is_recoverable_before_removal(case, monkeypatch, capsys, kind, dirty, verify_fails, young):
+    c = case
+    target = linked(c) if kind == 'linked' else c.repo
+    shell('git', 'remote', 'remove', 'origin', cwd=c.repo)
+    head = shell('git', 'rev-parse', 'HEAD', cwd=target)
+    shell('git', 'update-ref', 'refs/notes/local-evidence', head, cwd=c.repo)
+    if dirty:
+        (target / 'untracked.txt').write_text('uncommitted fixture')
+    monkeypatch.setattr(sys.modules[__name__], 'OLD', time.time() - (11 if young else 31) * 86400)
+    age(c.repo)
+    root = c.root / 'bundle-archive'
+    monkeypatch.setattr(c.m, 'BUNDLE_ROOT', str(root))
+    monkeypatch.setattr(c.m, 'dirty_live_guard', lambda _: None)
+    monkeypatch.setattr(c.m, 'clone_environment_anchors', lambda: {})
+    monkeypatch.setattr(c.m, 'process_anchors', lambda _: {})
+    monkeypatch.setattr(c.m, 'process_mounts', lambda: [])
+    context = linked_empty_context(c)
+    monkeypatch.setattr(c.m, 'linked_context', lambda: context)
+    raw = c.m.command
+    def command(args, **kwargs):
+        if verify_fails and 'bundle' in args and 'verify' in args:
+            raise c.m.ws.Keep('fixture verification failure')
+        return raw(args, **kwargs)
+    monkeypatch.setattr(c.m, 'command', command)
+    inventory = inv(c)
+    if kind == 'linked':
+        assert c.m.linked_main(['--state-dir', str(c.root / 'state'), '--json']) == 0
+        report = json.loads(capsys.readouterr().out)
+        row = next(item for item in report['items'] if item['path'] == str(target))
+    else:
+        row = c.m.plan(str(target), kind, inventory, {}, {})
+    if young:
+        assert row['action'] == 'keep' and 'no personal or internal remote' in row['reason']
+        assert not root.exists()
+        return
+    assert row['action'] == 'archive+remove' and 'refs/notes/local-evidence' in row['bundle_objects'], row
+    assert not root.exists()  # preview writes nothing
+    log = c.root / 'bundle-events.jsonl'
+    if kind == 'linked':
+        c.m.linked_execute([row], log, 'fixture')
+    else:
+        row['bytes'] = 4096
+        c.m.execute([row], inventory, {}, {}, [str(c.root)], set(), 'fixture', log)
+    if verify_fails:
+        assert row['result'] == 'kept' and target.exists()
+        assert 'fixture verification failure' in row['reason']
+        assert not list(root.rglob('*.bundle'))
+        return
+    assert list(root.rglob("receipt.json")), row.get("reason")
+    record = json.loads(next(root.rglob('receipt.json')).read_text())
+    assert record['original_path'] == str(target) and record['original_head'] == head
+    assert record['refs']['refs/notes/local-evidence'] == head
+    recovery = c.root / 'restore'
+    recovery.mkdir()
+    shell('sh', '-c', record['restore_dirty' if dirty else 'restore'], cwd=recovery)
+    recovered = recovery / 'recovered'
+    assert shell('git', 'rev-parse', 'HEAD', cwd=recovered) == head
+    if dirty:
+        assert (recovered / 'untracked.txt').read_text() == 'uncommitted fixture'
+    if kind == 'linked' and dirty:
+        assert row['result'] == 'kept' and target.exists()
+        assert not any('--force' in call for call in c.calls if 'worktree' in call and 'remove' in call)
+    else:
+        assert row['result'] == 'removed' and not target.exists(), row
+
+
+def test_bundle_plan_omits_refs_proven_on_remote(case, monkeypatch):
+    c = case
+    shell('git', 'remote', 'set-url', 'origin', str(c.bare), cwd=c.repo)
+    shell('git', 'switch', '-qc', 'local-only', cwd=c.repo)
+    shell('git', 'commit', '--allow-empty', '-qm', 'local-only commit', cwd=c.repo)
+    monkeypatch.setattr(sys.modules[__name__], 'OLD', time.time() - 31 * 86400)
+    monkeypatch.setattr(c.m, 'dirty_live_guard', lambda _: None)
+    age(c.repo)
+    row = plan(c)
+    assert row['action'] == 'archive+remove', row
+    assert 'refs/heads/local-only' in row['bundle_objects']
+    assert 'refs/heads/main' not in row['bundle_objects']

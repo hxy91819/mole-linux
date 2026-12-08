@@ -33,6 +33,18 @@ BB 原生库存优先用于盘点；只有能把删除范围绑定到已核实�
 当前孤儿删除仅提供汇总预览，开发实例批量删除会停止进程，残留 worktree 重试会重新选择退休环境，
 都先纳入每日盘点。BB 的 external worktree 删除缺活 cwd、闲置和实时恢复证明，继续使用现有 linked 判据。
 
+## Git 本地 bundle 归档
+
+- 无合规远端归档目标、工作副本闲置满 30 天且其余 Git 清理保护均通过时，使用
+  `/data/bb-archives/devcloud-git-bundles` 下的本地 bundle。该目录不自动清理。
+  有合规远端时仍优先走已有推送流程；网络、认证或推送失败不当作确认没有合规远端。
+- 保存未获远端恢复证明的 refs；没有远端时保存全部 refs。始终保存原 HEAD，bundle
+  自包含恢复所需历史。脏副本沿用临时 index 快照、stash 和原保护判据。
+- 在独立空仓用 `git bundle verify` 核验，再验证包内容和 refs；持久化相邻的
+  `receipt.json`（原路径、原 HEAD、refs、恢复命令）后才复核并移除。独立 clone
+  沿用现有删前复核和删除路径；本地 bundle 路线下 linked 只用普通 `git worktree remove`，
+  Git 拒绝脏工作树时保留已验证 bundle 和原树，不改动工作区或原 index。
+
 ## 本机可再生残留的长期授权
 
 - **owner 2026-11-03**：「所有不是近期在用、可恢复的东西都能清理。」按本机现有年龄及引用判据，
@@ -231,7 +243,7 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
   ACP JSONL 与 BB 历史保留；已过期的原生会话和 checkpoint 无法再恢复。默认预演，执行使用 `--execute`；
   首批额外绑定预演清单，定时任务按同一规则重新发现。
 - **数据类不自动删**：会话（codex、bb-data）、凭据、在用数据库、命名卷、备份与迁移副本只列给 owner 决定。
-- **2026-11-25 owner 批准的 BB 保留策略**：部署检查点保留当前成功部署和上一次成功部署，以版本或部署记录确认身份；旧检查点须确认无进程、配置或软链引用才可清理。目录 `~/.bb/deployment-checkpoints` 的物理路径为 `/data/root-migrated/agent-state/bb-deployment-checkpoints`，核对时也要查部署流程记录的实际检查点位置。BB 线程闲置 21 天自动归档，`deleteAfterDays=null`、`deleteStorageOnArchive=false`，用 `bb storage retention` 核对线上策略和运行结果。
+- **2026-11-25 owner 批准的 BB 保留策略**：部署检查点保留当前成功部署和上一次成功部署，以版本或部署记录确认身份；旧检查点须确认无进程、配置或软链引用才可清理。目录 `~/.bb/deployment-checkpoints` 的物理路径为 `/data/root-migrated/agent-state/bb-deployment-checkpoints`，核对时也要查部署流程记录的实际检查点位置。BB 线程闲置 30 天自动归档（`archiveAfterDays=30`），`deleteAfterDays=null`、`deleteStorageOnArchive=false`，用 `bb storage retention` 核对线上策略和运行结果。
 
 执行入口：`$devcloud-storage-upkeep` 的 `scripts/git_tree_sweep.py`、`scripts/docker_leftovers.py`、
 `scripts/go_cache_trim.py`、`scripts/pnpm_store_prune.py`，默认预演；全盘 Git 按本轮子集条件核验后开启执行。全盘回归 `tests/test_git_tree_sweep.py`；旧 helper 回归：`tests/test_devcloud_storage_upkeep.py`（已合并删除、仅本地提交归档、WIP 快照、
