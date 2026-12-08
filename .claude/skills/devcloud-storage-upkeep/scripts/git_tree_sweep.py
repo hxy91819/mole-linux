@@ -2721,6 +2721,19 @@ def local_state(path, kind, inventory, anchors, refs, live_parents=False):
             **({'dirty_archive': dirty} if dirty else {})}
 
 
+def bundle_scope_guard(path):
+    # The owner authorized working copies, not checkout-shaped recovery data
+    # or package/plugin stores managed by other tools.
+    parts = Path(path).parts
+    if any(re.search(r'(?:^|[-_.])backups?(?:$|[-_.])', part, re.I) or
+           part == 'snapshots' or re.fullmatch(r'\.Trash(?:-\d+)?', part) for part in parts):
+        raise ws.Keep('local bundle excludes backup, snapshot or Trash storage')
+    pairs = zip(parts, parts[1:])
+    if any((a, b) in {('.tmp', 'plugins'), ('plugins', 'marketplaces')} or
+           (re.fullmatch(r'git-v\d+', a) and b == 'checkouts') for a, b in pairs):
+        raise ws.Keep('local bundle excludes owner-managed plugin or package checkout')
+
+
 def git_refs(path):
     return dict(line.split(None, 1) for line in dirty_git(
         path, 'for-each-ref', '--format=%(refname) %(objectname)').splitlines())
@@ -2747,6 +2760,7 @@ def sync_directory(path):
 
 def archive_bundle(row, log):
     path = row['path']
+    bundle_scope_guard(path)
     dirty_live_guard(path)
     refs = dict(row['bundle_objects'])
     # Always record the exact original checkout, including detached HEAD.
@@ -2877,6 +2891,7 @@ def recovery_state(path, objects, archive_url=None, *, idle_hours=0, dirty_bundl
     item['urls'] = [pair[0] for pair in repo.remotes.values()]
     item['missing_local_remotes'] = missing_local
     if dirty_bundle or (bundle_eligible and missing and not repo.dest and not archive_url):
+        bundle_scope_guard(path)
         if os.path.lexists(os.path.join(path, '.git', 'modules')):
             raise ws.Keep('local bundle cannot preserve separate Git submodule storage')
         item['bundle_ref_snapshot'] = git_refs(path)
@@ -3767,6 +3782,7 @@ def linked_plan(registration, context, *, inventoried=False):
         if dirty_bundle or (not proof and not repo.dest and row['idle_hours'] >= DIRTY_IDLE / 3600):
             if row['remote_errors']:
                 raise ws.Keep('remote query incomplete; bundle refs unknown')
+            bundle_scope_guard(row['path'])
             selected = row['objects'] if repo.remotes else {**git_refs(row['path']), **row['objects']}
             row.update(action='archive+remove', archive_objects={},
                        bundle_objects=bundle_objects(selected, repo),

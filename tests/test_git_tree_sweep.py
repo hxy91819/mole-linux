@@ -3954,3 +3954,17 @@ def test_bundle_plan_omits_refs_proven_on_remote(case, monkeypatch):
     assert row['action'] == 'archive+remove', row
     assert 'refs/heads/local-only' in row['bundle_objects']
     assert 'refs/heads/main' not in row['bundle_objects']
+
+
+@pytest.mark.parametrize('relative', ['uninstall-backup-20260908/nested', 'runtime/.tmp/plugins',
+                                      'session/snapshots/old', 'home/.Trash-0/files/copy'])
+def test_bundle_fallback_keeps_recovery_and_owner_storage(case, monkeypatch, relative):
+    c = case
+    target = c.root / relative
+    shell('git', 'clone', '-q', str(c.bare), str(target))
+    shell('git', 'remote', 'remove', 'origin', cwd=target)
+    monkeypatch.setattr(sys.modules[__name__], 'OLD', time.time() - 31 * 86400)
+    age(target)
+    row = plan(c, target)
+    assert row['action'] == 'keep' and row['reason'].startswith('local bundle excludes'), row
+    assert target.exists()
