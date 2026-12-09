@@ -11,6 +11,7 @@ import time
 GIB = 1024 ** 3
 COOLDOWN = 7200
 NOTIFY_DROP = 20 * GIB
+RECOVERY = 160 * GIB
 UNKNOWN = 'unknown (查询失败，跳过)'
 PROJECT = 'proj_8d3wrcajxn'
 STATE = Path(os.environ.get('MOLE_WATERMARK_STATE', '/var/lib/devcloud-storage-upkeep/watermark.json'))
@@ -97,7 +98,7 @@ def main(argv=None):
         severity = level(avail)
         old = state.get(disk)
         if severity is None:
-            if old:
+            if old and avail >= RECOVERY:
                 del state[disk]
                 changed = True
             continue

@@ -2398,17 +2398,21 @@ def test_watermark_drop_is_since_last_notice_and_recovery_resets(watermark_case,
     trigger = mock.Mock(return_value='triggered')
     monkeypatch.setattr(w, 'trigger', trigger)
     for gib, notices, baseline in [(140, 1, 140), (121, 1, 140), (120, 2, 120), (119, 2, 120),
-                                  (150, 2, None), (149, 3, 149)]:
+                                  (150, 2, 120), (159, 2, 120), (149, 2, 120),
+                                  (160, 2, None), (155, 2, None), (149, 3, 149)]:
         now[0] += w.COOLDOWN
         free[0] = gib
         previous = len(calls)
+        before_dispatch = trigger.call_count
         assert w.main([]) == 0
         out, err = capsys.readouterr()
         assert bool(out) == (notices > previous) and not err
         assert len(calls) == notices
         state = json.loads(w.STATE.read_text()).get('/data', {})
         assert state.get('last_notified_available_bytes') == (baseline * w.GIB if baseline else None)
-    assert trigger.call_count == 5 * len(w.TASKS['/data'])
+        if gib >= 150:
+            assert trigger.call_count == before_dispatch
+    assert trigger.call_count == 6 * len(w.TASKS['/data'])
 
 
 def test_watermark_existing_state_does_not_repeat_first_notice(watermark_case, monkeypatch, capsys):
