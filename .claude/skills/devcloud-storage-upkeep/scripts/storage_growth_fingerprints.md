@@ -2,6 +2,7 @@
 | 路径指纹 | 归属 |
 |---|---|
 | `/data/itfs` | itfs |
+| `/data/bb-archives` | devcloud 存储维护的本地 git bundle 归档 |
 | `/data/.pnpm-store` | pnpm store (pnpm_store_prune.py) |
 | `/data/root-storage-20260912/root/.local/share/pnpm/store` | pnpm store (pnpm_store_prune.py) |
 | `/data/root-storage-20260912/root/.local/share/cursor-agent/versions` | agent-cli-updates 更新器 |

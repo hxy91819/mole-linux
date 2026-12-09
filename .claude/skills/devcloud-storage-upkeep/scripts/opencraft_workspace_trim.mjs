@@ -12,6 +12,11 @@ const MARKER = '.opencraft-disposable.json';
 const DAY_MS = 86400_000;
 const GENERATED_IDLE_DAYS = 3;
 const DECLARED_IDLE_DAYS = 7;
+const SCAN_BUDGET_MS = 150_000;
+
+class ScanBudget extends Error {
+  constructor(step, path) { super('workspace scan budget reached'); this.step = step; this.path = path; }
+}
 const under = (path, root) => path === root || path.startsWith(root + '/');
 
 async function directories(root) {
@@ -84,7 +89,7 @@ export async function generated(path, stage) {
   }
 }
 
-async function generatedPaths(stage, mounted) {
+async function generatedPaths(stage, mounted, observe) {
   const pending = [stage], paths = [];
   while (pending.length) {
     const parent = pending.pop();
@@ -92,7 +97,7 @@ async function generatedPaths(stage, mounted) {
       const name = basename(path);
       if (retained.test(name)) continue;
       if (outputs.has(name)) {
-        if (await generated(path, stage)) paths.push(path);
+        if (await observe('ecosystem', path, () => generated(path, stage))) paths.push(path);
       } else if (!await mounted(path)) pending.push(path);
     }
   }
@@ -125,80 +130,133 @@ async function tracked(path) {
   }
 }
 
-async function mountedBelow(path) {
+async function mountInventory() {
   const mounts = await readFile('/proc/self/mountinfo', 'utf8');
-  return mounts.trimEnd().split('\n').some(line => {
-    const target = line.split(' ')[4].replace(/\\([0-7]{3})/g, (_, digits) =>
-      String.fromCharCode(parseInt(digits, 8)));
-    return under(target, path);
-  });
+  return mounts.trimEnd().split('\n').map(line =>
+    line.split(' ')[4].replace(/\\([0-7]{3})/g, (_, digits) =>
+      String.fromCharCode(parseInt(digits, 8))));
+}
+
+async function mountedBelow(path, root = ROOT) {
+  return (await mountInventory()).some(target => under(target, path) ||
+    (under(target, root) && under(path, target)));
 }
 
 export async function trim({ root = ROOT, apply = false, now = Date.now(), inspect, dockerReferences,
-  mounted = mountedBelow, stageReferences, report = console.log }) {
+  mounted, stageReferences, report = console.log, budgetMs = SCAN_BUDGET_MS }) {
   const started = performance.now();
-  if (await realpath(root) !== root) throw new Error('nonphysical workbench root');
-  const steward = join(root, 'steward');
-  const owners = await directories(root);
-  const stages = owners.filter(path => path !== steward && path !== join(root, 'maintenance'));
-  if (owners.includes(steward)) stages.push(...await directories(steward));
+  const deadline = started + budgetMs;
+  const timings = {};
+  const liveMount = mounted || (path => mountedBelow(path, root));
   const rows = [];
-  for (const stage of stages) {
+  let partial, stages = [], stageIndex = 0, pendingCandidates = 0;
+  async function observe(step, path, operation, bounded = true) {
+    const left = deadline - performance.now();
+    if (left <= 0) throw new ScanBudget(step, path);
+    const start = performance.now();
+    let timer;
     try {
-      const declared = await declarations(stage);
-      const stageStat = await lstat(stage);
-      let stageMtime = stageStat.mtimeMs;
-      const automatic = stageStat.mtimeMs <= now - GENERATED_IDLE_DAYS * DAY_MS && !await mounted(stage)
-        ? await generatedPaths(stage, mounted) : [];
-      const paths = [...new Set([...declared, ...automatic])];
-      for (const path of paths.filter(path => !paths.some(parent => parent !== path && under(path, parent)))) {
-        let status = 'kept';
-        let reason;
-        try {
-          const initial = await lstat(path);
-          if (!initial.isDirectory() || await realpath(path) !== path ||
-              path.split('/').some(part => /^(private|credentials|team-credentials)$/.test(part))) {
-            reason = 'protected or nonphysical directory';
-          } else if (await mounted(path)) {
-            reason = 'host mount';
-          } else {
-            const docker = await dockerReferences();
-            const state = await inspect(path, now);
-            const explicit = declared.includes(path);
-            const idleDays = explicit ? DECLARED_IDLE_DAYS : GENERATED_IDLE_DAYS;
-            const refs = !explicit && stageReferences ? await stageReferences(stage) : { refs: [], unknown: false };
-            if (state.unknown || refs.unknown || docker.unknown) reason = 'reference check unknown';
-            else if (state.refs.length || refs.refs.length || docker.roots.some(p => under(path, p) || under(p, path))) reason = 'live reference';
-            else if (state.sensitive || state.credential || state.protectedDescendant || state.gitDescendant) reason = 'protected contents';
-            else if (!(state.ageDays >= idleDays)) reason = `idle less than ${idleDays} days`;
-            else if (await releaseEvidence(path)) reason = 'release or recovery evidence';
-            else if (explicit ? !(await declarations(stage)).includes(path) :
-                     await tracked(path) || !await generated(path, stage) ||
-                     (await lstat(stage)).mtimeMs !== stageMtime) reason = 'disposable evidence changed';
-            else if (await realpath(path) !== path ||
-                     await mounted(path)) reason = 'candidate changed';
-            else {
-              const fresh = await lstat(path);
-              if (initial.dev !== fresh.dev || initial.ino !== fresh.ino ||
-                  initial.mtimeMs !== fresh.mtimeMs || initial.ctimeMs !== fresh.ctimeMs) reason = 'candidate changed';
-              else if (apply) {
-                // SAFE: physical artifact with owner or ecosystem evidence with fresh identity and usage checks.
-                await rm(path, { recursive: true });
-                if (dirname(path) === stage) stageMtime = (await lstat(stage)).mtimeMs;
-                status = 'removed';
-              } else status = 'would-remove';
-            }
-          }
-        } catch (error) {
-          reason = error.code === 'ENOENT' ? 'vanished' : error.message;
-        }
-        rows.push({ path, status, source: declared.includes(path) ? 'declared' : 'generated', ...(reason ? { reason } : {}) });
-      }
-    } catch (error) {
-      rows.push({ path: stage, status: 'kept', reason: error.message });
+      if (!bounded) return await operation();
+      return await Promise.race([operation(), new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new ScanBudget(step, path)), left);
+      })]);
+    } finally {
+      clearTimeout(timer);
+      const row = timings[step] ??= { calls: 0, elapsed_ms: 0, max_ms: 0 };
+      const elapsed = Math.round(performance.now() - start);
+      row.calls++;
+      row.elapsed_ms += elapsed;
+      if (elapsed >= row.max_ms) Object.assign(row, { max_ms: elapsed, slowest_path: path });
     }
   }
-  report(JSON.stringify({ workspace_trim: apply ? 'apply' : 'dry-run', elapsed_ms: Math.round(performance.now() - started), declared_candidates: rows.length - rows.filter(row => row.source === "generated").length, generated_candidates: rows.filter(row => row.source === "generated").length, rows }));
+  try {
+    const targets = mounted ? null : await observe('mount_snapshot', root, mountInventory);
+    const mountedCached = mounted || (async path => targets.some(target => under(target, path)));
+    if (await observe('enumeration', root, () => realpath(root)) !== root) throw new Error('nonphysical workbench root');
+    const steward = join(root, 'steward');
+    const owners = await observe('enumeration', root, () => directories(root));
+    stages = owners.filter(path => path !== steward && path !== join(root, 'maintenance'));
+    if (owners.includes(steward)) stages.push(...await observe('enumeration', steward, () => directories(steward)));
+    for (; stageIndex < stages.length; stageIndex++) {
+      const stage = stages[stageIndex];
+      pendingCandidates = 0;
+      try {
+        const declared = await observe('enumeration', stage, () => declarations(stage));
+        const stageStat = await observe('enumeration', stage, () => lstat(stage));
+        let stageMtime = stageStat.mtimeMs;
+        const automatic = stageStat.mtimeMs <= now - GENERATED_IDLE_DAYS * DAY_MS && !await observe('enumeration', stage, () => mountedCached(stage))
+          ? await observe('discovery_including_ecosystem', stage, () => generatedPaths(stage, mountedCached, observe)) : [];
+        const paths = [...new Set([...declared, ...automatic])];
+        const candidates = paths.filter(path => !paths.some(parent => parent !== path && under(path, parent)));
+        pendingCandidates = candidates.length;
+        for (const path of candidates) {
+          let status = 'kept';
+          let reason;
+          try {
+            const initial = await observe('identity', path, () => lstat(path));
+            if (!initial.isDirectory() || await observe('identity', path, () => realpath(path)) !== path ||
+                path.split('/').some(part => /^(private|credentials|team-credentials)$/.test(part))) {
+              reason = 'protected or nonphysical directory';
+            } else if (await observe('identity', path, () => mountedCached(path))) {
+              reason = 'host mount';
+            } else {
+              const state = await observe('owner_tree_and_proc', path, () => inspect(path, now));
+              const explicit = declared.includes(path);
+              const idleDays = explicit ? DECLARED_IDLE_DAYS : GENERATED_IDLE_DAYS;
+              if (state.unknown) reason = 'reference check unknown';
+              else if (state.refs.length) reason = 'live reference';
+              else if (state.sensitive || state.credential || state.protectedDescendant || state.gitDescendant) reason = 'protected contents';
+              else if (!(state.ageDays >= idleDays)) reason = `idle less than ${idleDays} days`;
+              else if (await observe('release_evidence', path, () => releaseEvidence(path))) reason = 'release or recovery evidence';
+              else if (await observe('ecosystem', path, async () =>
+                explicit ? !(await declarations(stage)).includes(path) :
+                  await tracked(path) || !await generated(path, stage) ||
+                  (await lstat(stage)).mtimeMs !== stageMtime)) reason = 'disposable evidence changed';
+              else {
+                const refs = !explicit && stageReferences
+                  ? await observe('stage_proc', stage, () => stageReferences(stage)) : { refs: [], unknown: false };
+                const docker = refs.unknown || refs.refs.length ? null
+                  : await observe('docker', path, dockerReferences);
+                if (refs.unknown || docker?.unknown) reason = 'reference check unknown';
+                else if (refs.refs.length || docker.roots.some(p => under(path, p) || under(p, path))) reason = 'live reference';
+                else if (await observe('mount_recheck', path, () => liveMount(path)) ||
+                         await observe('identity', path, () => realpath(path)) !== path) reason = 'candidate changed';
+                else {
+                  const fresh = await observe('identity', path, () => lstat(path));
+                  if (initial.dev !== fresh.dev || initial.ino !== fresh.ino ||
+                      initial.mtimeMs !== fresh.mtimeMs || initial.ctimeMs !== fresh.ctimeMs) reason = 'candidate changed';
+                  else if (apply) {
+                    // SAFE: physical artifact with owner or ecosystem evidence with fresh identity and usage checks.
+                    await observe('remove', path, () => rm(path, { recursive: true }), false);
+                    if (dirname(path) === stage) stageMtime = (await lstat(stage)).mtimeMs;
+                    status = 'removed';
+                  } else status = 'would-remove';
+                }
+              }
+            }
+          } catch (error) {
+            if (error instanceof ScanBudget) throw error;
+            reason = error.code === 'ENOENT' ? 'vanished' : error.message;
+          }
+          pendingCandidates--;
+          rows.push({ path, status, source: declared.includes(path) ? 'declared' : 'generated', ...(reason ? { reason } : {}) });
+        }
+      } catch (error) {
+        if (error instanceof ScanBudget) throw error;
+        rows.push({ path: stage, status: 'kept', reason: error.message });
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof ScanBudget)) throw error;
+    partial = { reason: error.message, step: error.step, path: error.path,
+      stages_not_started: Math.max(0, stages.length - stageIndex - 1),
+      known_candidates_remaining: pendingCandidates };
+  }
+  report(JSON.stringify({ workspace_trim: apply ? 'apply' : 'dry-run', complete: !partial,
+    elapsed_ms: Math.round(performance.now() - started), timings, ...(partial ? { partial } : {}),
+    declared_candidates: rows.filter(row => row.source === 'declared').length,
+    generated_candidates: rows.filter(row => row.source === 'generated').length, rows }));
+
   return rows;
 }
 
@@ -207,6 +265,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   else {
     const { inspect, processReferences } = await import(OWNER + '/prune-local-runtime.mjs');
     const { dockerReferences } = await import(OWNER + '/artifact-retention.mjs');
-    await trim({ inspect, stageReferences: processReferences, dockerReferences, apply: process.argv.includes('--apply') });
+    await trim({ inspect, stageReferences: processReferences, dockerReferences, apply: process.argv.includes('--apply'),
+      report: line => {
+        // On a partial scan, an owner read may still be pending. Flush the
+        // report and exit without giving that read a path to a removal.
+        if (JSON.parse(line).complete) console.log(line);
+        else process.stdout.write(line + '\n', () => process.exit(0));
+      } });
   }
 }

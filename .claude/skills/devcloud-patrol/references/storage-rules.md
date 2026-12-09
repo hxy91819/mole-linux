@@ -400,6 +400,7 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
 | 路径指纹 | 归属 |
 |---|---|
 | `/data/itfs` | itfs |
+| `/data/bb-archives` | devcloud 存储维护的本地 git bundle 归档 |
 | `/data/.pnpm-store` | pnpm store (pnpm_store_prune.py) |
 | `/data/root-storage-20260912/root/.local/share/pnpm/store` | pnpm store (pnpm_store_prune.py) |
 | `/data/root-storage-20260912/root/.local/share/cursor-agent/versions` | agent-cli-updates 更新器 |
@@ -435,7 +436,7 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
 - 扫描根显式固定为 checkout 的 `.local` 与 `.runtime`，进程根固定为宿主 `/proc`，不能继承测试 proc/root 覆盖。凭据、`team-credentials`/`credentials`/`private`、工作簿/Git 历史、审计记录、活进程 cwd/root/exe/maps/fd、Docker bind mount（含 stopped/created 容器）和显式保护根保留；无法完整检查进程、Docker、声明或指针时保留。删除前由 owner 重新检查声明、指针、引用与保护条件，无引用历史目录不按年龄等待。
 - PR #670 已修复显式下载/暂存的生产端。`record-core-official`/`record-core-669-official` 使用临时 artifact workspace，结束或失败即收尾；验收凭据与小型 receipt 保留。维护工具单独检查 `.local/<owner>/compose/releases`，保留 `current` 和 `previous`，旧部署无 previous 时保留最新其他 release；缺失/无效/断链指针保留全部。过期 release 仍受凭据、其他链接、进程、容器和显式根保护。工作簿只回收 direct stage 中 `.opencraft-disposable.json` 明确登记且已完成验收的可重建产物，不删除工作簿本身、Git 历史、receipt 或恢复状态。
 - 11-18 恢复契约沿用，11-28 owner 将旧 `.local/personal-relay` 整棵保护收窄为 19 个精确路径（以包装器 `PROTECTED_PATHS` 为执行清单）：`.runtime`、`.local/execution-separation`；`.local/personal-relay/` 下的 `__pycache__`、`deployment`、`releases`、`reports`、`private`、`current`、`artifacts`、`backups`；其 `compose/` 下的 `known_hosts`、`mason-env-new.json`、`site.env`、`compose.sh`、`migration-receipt.json`、`mason-smoke-expected.json`、`sync-codex-auth.py`、`compose.mason.yaml`、`migrate-mason-state.py`。外部额外保护根只追加。不得重新保护整个 personal-relay、compose 或 compose/releases，否则会阻止 owner 的细粒度回收。
-- 每天 06:20 执行 owner apply，900 秒 BB 任务超时、owner 命令限时 700 秒、工作台限时 180 秒，各有 5 秒终止宽限。结果由 BB 保存 stdout/stderr/exit，owner 删除记录在 `.local/maintenance/local-runtime-retention.jsonl`。首次预演和执行已在 owner #670 维护记录中完成；后续按上述规则自动执行，不修改 opencraft 源码或绕过 owner 工具递归删除。
+- 每天 06:20 执行 owner apply，900 秒 BB 任务超时、owner 命令限时 700 秒、工作台扫描预算 150 秒，达限保留已完成的结果并报告未扫描余项；180 秒外层限时及 5 秒终止宽限继续兜底。枚举复用只读挂载表，删除前重新核对挂载与 Docker 引用。结果由 BB 保存 stdout/stderr/exit，owner 删除记录在 `.local/maintenance/local-runtime-retention.jsonl`。首次预演和执行已在 owner #670 维护记录中完成；后续按上述规则自动执行，不修改 opencraft 源码或绕过 owner 工具递归删除。
 - **独立 agent 工作台** `/data/code/opencraft-workspace/.local` 不在上述 owner 命令的扫描根内。
   06:20 任务随后运行 `opencraft_workspace_trim.mjs`，按目录形态发现生成目录（如有包锁的依赖、
   Cargo 生成的 target、可证明由 Git 忽略的包构建目录及只有 .pyc 的缓存）；直属阶段含 steward 的子阶段。

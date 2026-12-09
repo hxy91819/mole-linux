@@ -3386,7 +3386,7 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
     # A fixture host with all optional producers present. Paths are independent
     # of the fingerprint table, so a typo or an unmeasured layout fails here.
     listings = {
-        '/data': ['code', 'bb-data', 'codex', 'itfs', '.pnpm-store', 'system-tmp',
+        '/data': ['code', 'bb-data', 'bb-archives', 'codex', 'itfs', '.pnpm-store', 'system-tmp',
                   'root-migrated', 'root-storage-20260912'],
         '/root/.bb': ['logs'],
         '/data/system-tmp': ['oc-local-smoke-fixture', 'saiens_bundle-fixture',
@@ -3423,6 +3423,7 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
     latest = json.loads((tmp_path / 'latest.json').read_text())
     assert latest['fingerprint_coverage'] == {'missing_exact': [], 'unmatched_globs': []}
     rows = {row['root']: row for row in latest['rows']}
+    assert rows['/data/bb-archives']['owner'] == 'devcloud 存储维护的本地 git bundle 归档'
     assert rows['/data/code/opencraft-wt']['bytes'] == 10
     assert rows['/data/code/opencraft-wt']['owner'] == 'opencraft linked worktrees（linked/clone sweep）'
     assert rows['/data/code/mono2/.worktrees']['bytes'] == 10
@@ -3876,6 +3877,36 @@ console.log(JSON.stringify(rows));
     assert rows['idle/.pnpm']['reason'] == 'idle less than 3 days'
     assert rows['idle/declared']['reason'] == 'idle less than 7 days'
     assert 'recent-stage/node_modules' not in rows
+
+
+def test_opencraft_workspace_trim_reports_partial_scan_without_removing_unchecked(tmp_path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node unavailable')
+    root = tmp_path / '.local'
+    stage = root / 'stage'
+    for name in ('first', 'slow', 'remaining'):
+        (stage / name).mkdir(parents=True)
+    (stage / '.opencraft-disposable.json').write_text(json.dumps(
+        dict(version=1, paths=['first', 'slow', 'remaining'])))
+    module = Path(__file__).resolve().parents[1] / (
+        '.claude/skills/devcloud-storage-upkeep/scripts/opencraft_workspace_trim.mjs')
+    snippet = f"""
+import {{ trim }} from {json.dumps(module.as_uri())};
+await trim({{
+    root: {json.dumps(str(root))}, apply: true, budgetMs: 500,
+    mounted: async () => false,
+    dockerReferences: async () => ({{ roots: [], unknown: false }}),
+    inspect: async path => path.endsWith('/slow') ? new Promise(() => {{}}) : ({{ ageDays: 8, refs: [] }}),
+}});
+"""
+    report = json.loads(subprocess.check_output([node, '--input-type=module', '-e', snippet], text=True, timeout=5))
+    assert report['complete'] is False
+    assert report['partial']['step'] == 'owner_tree_and_proc'
+    assert report['partial']['path'] == str(stage / 'slow')
+    assert report['partial']['known_candidates_remaining'] == 2
+    assert [r['status'] for r in report['rows']] == ['removed']
+    assert {p.name for p in stage.iterdir()} == {'slow', 'remaining', '.opencraft-disposable.json'}
 
 
 def test_pnpm_failed_discovery_shard_does_not_block_other_store(multi_store_case, monkeypatch):
