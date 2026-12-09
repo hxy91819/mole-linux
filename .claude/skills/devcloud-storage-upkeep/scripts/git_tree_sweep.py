@@ -2319,6 +2319,9 @@ def clone_worktree_status(path):
 
 DIRTY_IDLE = 30 * 86400
 BUNDLE_ROOT = '/data/bb-archives/devcloud-git-bundles'
+BUNDLE_TOTAL_BUDGET = 240
+BUNDLE_CANDIDATE_BUDGET = 25
+BUNDLE_RESERVE = 5
 
 
 class NoPrivateArchive(ws.Keep):
@@ -2809,8 +2812,16 @@ def archive_bundle(row, log):
             source, verify, payload = (stage / name for name in ('source', 'verify', 'payload'))
             for repo in (source, verify):
                 command(['git', 'init', '--bare', '--template=', '--object-format=' + fmt, str(repo)], env=env)
-            def run(repo, *args):
-                return command(['git', '-C', str(repo), *map(str, args)], env=env).stdout
+            def run(repo, *args, input_text=None):
+                argv = ['git', '-C', str(repo), *map(str, args)]
+                if input_text is not None:
+                    # The existing runner has no stdin parameter; refs are
+                    # typed by Git and isolated inside the temporary repo.
+                    commands = stage / 'refs'
+                    commands.write_text(input_text)
+                    argv = ['sh', '-c', 'exec "$@" < "$BUNDLE_REF_INPUT"', 'bundle-refs', *argv]
+                    return command(argv, env=dict(env, BUNDLE_REF_INPUT=str(commands))).stdout
+                return command(argv, env=env).stdout
             existing = destination.exists() or destination.is_symlink()
             if existing:
                 if destination.is_symlink() or any(not f.is_file() or f.is_symlink() for f in (bundle, receipt)):
@@ -2822,28 +2833,32 @@ def archive_bundle(row, log):
                 payload.mkdir(mode=0o700)
                 target = payload / bundle.name
                 (source / 'objects/info/alternates').write_text(objects + '\n')
-                for ref, sha in heads.items():
-                    run(source, 'update-ref', ref, sha)
-                run(source, 'bundle', 'create', target, *heads)
+                with execution_step('bundle_prepare_refs'):
+                    run(source, 'update-ref', '--stdin', input_text=''.join(
+                        f'update {ref} {sha}\n' for ref, sha in heads.items()))
+                with execution_step('bundle_create'):
+                    run(source, 'bundle', 'create', target, *heads)
             # No alternates here: verify prerequisites, then read the pack and
             # compare all advertised tips in an otherwise empty repository.
-            run(verify, 'bundle', 'verify', target)
-            listed = dict(line.split(None, 1)[::-1] for line in
-                          run(verify, 'bundle', 'unbundle', target).splitlines())
-            if listed != heads:
-                raise ws.Keep('bundle refs did not verify')
-            # index-pack in unbundle validates the pack; fsck also checks that
-            # every object reachable from the saved refs is present.
-            run(verify, 'fsck', '--connectivity-only', '--no-dangling', *dict.fromkeys(heads.values()))
-            if not existing:
-                (payload / receipt.name).write_text(json.dumps(record, ensure_ascii=True, indent=2) + '\n')
-                for f in (target, payload / receipt.name):
-                    f.chmod(0o400)
-                    sync_file(f)
-                sync_directory(payload)
-                checkpoint()
-                payload.rename(destination)
-            sync_directory(root)
+            with execution_step('bundle_verify'):
+                run(verify, 'bundle', 'verify', target)
+                listed = dict(line.split(None, 1)[::-1] for line in
+                              run(verify, 'bundle', 'unbundle', target).splitlines())
+                if listed != heads:
+                    raise ws.Keep('bundle refs did not verify')
+                # index-pack in unbundle validates the pack; fsck also checks that
+                # every object reachable from the saved refs is present.
+                run(verify, 'fsck', '--connectivity-only', '--no-dangling', *dict.fromkeys(heads.values()))
+            with execution_step('bundle_receipt'):
+                if not existing:
+                    (payload / receipt.name).write_text(json.dumps(record, ensure_ascii=True, indent=2) + '\n')
+                    for f in (target, payload / receipt.name):
+                        f.chmod(0o400)
+                        sync_file(f)
+                    sync_directory(payload)
+                    checkpoint()
+                    payload.rename(destination)
+                sync_directory(root)
     row['bundle_archive'] = record
     persist(log, dict(row, event='bundle_verified'))
     return trees
@@ -3087,14 +3102,46 @@ def verify_archives(path, archives, *, require_all=True):
     return verified
 
 
+class BundleDeferred(ws.Keep):
+    pass
+
+
+def run_clone_bundle(row, log, budget_end):
+    global DEADLINE
+    prior = DEADLINE
+    cutoff = min(budget_end, time.monotonic() + BUNDLE_CANDIDATE_BUDGET)
+    if cutoff <= time.monotonic():
+        raise BundleDeferred('bundle budget exhausted; retry next round')
+    DEADLINE = min(prior, cutoff)
+    try:
+        with execution_step('bundle_total'):
+            return archive_bundle(row, log)
+    except (subprocess.TimeoutExpired, ws.ScanIncomplete) as exc:
+        if DEADLINE == cutoff and (isinstance(exc, subprocess.TimeoutExpired) or time.monotonic() >= cutoff):
+            raise BundleDeferred('bundle candidate budget reached; retry next round') from exc
+        raise
+    finally:
+        DEADLINE = prior
+
+
 def execute(rows, inventory, anchors, refs, roots, excluded, stamp, log):
     global DEADLINE
     round_deadline = DEADLINE
-    for row in rows:
+    execution_end = round_deadline - BUNDLE_RESERVE
+    bundle_end = None
+    # Ordinary cleanup should not wait behind the bundle backlog.
+    for row in sorted(rows, key=lambda row: 'bundle_objects' in row):
         if row['action'] == 'keep':
             continue
         started = time.monotonic()
-        DEADLINE = min(round_deadline, started + CLONE_RECHECK_SECONDS)
+        if 'bundle_objects' in row and bundle_end is None:
+            bundle_end = min(execution_end, started + BUNDLE_TOTAL_BUDGET)
+        if started >= execution_end or ('bundle_objects' in row and started >= bundle_end):
+            row.update(result='kept', deferred='execution' if started >= execution_end else 'bundle',
+                       reason='clone execution budget deferred; retry next round'
+                       if started >= execution_end else 'bundle budget exhausted; retry next round')
+            continue
+        DEADLINE = min(execution_end, started + CLONE_RECHECK_SECONDS)
         EXECUTION.row = row
         row['execution_started_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
         row['global_inventory_at'] = inventory.get('snapshot_at')
@@ -3116,7 +3163,7 @@ def execute(rows, inventory, anchors, refs, roots, excluded, stamp, log):
                     (fresh.get('dirty_archive') and fresh.get('archive_url') != row.get('archive_url'))):
                 raise ws.Keep('dirty worktree or archive destination changed after preview')
             if 'bundle_objects' in fresh:
-                row['verified_dirty_trees'] = archive_bundle(row, log)
+                row['verified_dirty_trees'] = run_clone_bundle(row, log, bundle_end)
             elif fresh.get('dirty_archive'):
                 row['verified_dirty_trees'] = archive_dirty(row, stamp, log)
             archives = []
@@ -3152,12 +3199,14 @@ def execute(rows, inventory, anchors, refs, roots, excluded, stamp, log):
                         raise ws.Keep('archive SHA verification failed')
             persist(log, dict(row, event='remove_intent'))
             remove(row, inventory, anchors, refs, live=True)
+        except BundleDeferred as exc:
+            row.update(result='kept', deferred='bundle', reason=str(exc))
         except Exception as exc:
             if isinstance(exc, DirtyClone):
                 row['worktree_status'] = exc.evidence
             detail = ws.failure_text(exc)
             if time.monotonic() >= DEADLINE:
-                limit = 'candidate' if DEADLINE < round_deadline else 'round'
+                limit = 'candidate' if DEADLINE < execution_end else 'round'
                 row['recheck_timeout'] = limit
                 prefix = (f'clone recheck exceeded {CLONE_RECHECK_SECONDS}s' if limit == 'candidate'
                           else 'clone round budget exhausted')
@@ -3182,6 +3231,10 @@ def summarize(rows):
         else:
             result['bytes'][key] = result['bytes'].get(key, 0) + row['bytes']
     result['retention'] = retention_ranking(rows)
+    deferred = [{key: row.get(key) for key in ('path', 'bytes', 'deferred', 'reason')}
+                for row in rows if row.get('deferred')]
+    if deferred:
+        result['deferred'] = deferred
     timeouts = [{'path': row['path'], 'bytes': row.get('bytes'), 'limit': row['recheck_timeout'],
                  'reason': row['reason']} for row in rows if row.get('recheck_timeout')]
     if timeouts:
@@ -4068,11 +4121,15 @@ def main(argv=None):
             except Exception as exc:
                 error = 'reviewed preview unknown: ' + ws.failure_text(exc)
         phase_started = time.monotonic()
+        if phase_started >= DEADLINE:
+            error = error or 'time budget reached; partial plan retained'
         if args.execute and not error:
             execute(rows, inventory, anchors, refs, roots, excluded, stamp, log)
         timings['execution_seconds'] = round(time.monotonic() - phase_started, 3)
-        if time.monotonic() >= DEADLINE:
-            error = error or 'time budget reached; partial plan retained'
+        timings['execution_steps_seconds'] = {
+            key: round(sum(row.get('execution_timings', {}).get(key, 0) for row in rows), 3)
+            for key in sorted({key for row in rows for key in row.get('execution_timings', {})})
+        }
         report = {'schema_version': 2, 'policy': 'clones', 'timestamp': stamp, 'mode': 'execute' if args.execute else 'dry-run', 'bb_cli': os.environ.get('BB_CLI'),
                   'invocation_id': os.environ.get('INVOCATION_ID'), 'roots': roots, 'complete': not bool(error or inventory['errors']), 'error': error,
                   'global_inventory': global_inventory,

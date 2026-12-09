@@ -3627,7 +3627,7 @@ def test_clone_recheck_timeout_is_kept_and_reported_separately(case, monkeypatch
     monkeypatch.setattr(c.m, 'DEADLINE', round_seconds)
     monkeypatch.setattr(c.m, 'plan', lambda *a, **kw: dict(row))
     def expire(*args, **kwargs):
-        assert c.m.DEADLINE == min(120, round_seconds)
+        assert c.m.DEADLINE == min(120, round_seconds - c.m.BUNDLE_RESERVE)
         clock['now'] = c.m.DEADLINE
         c.m.checkpoint()
     monkeypatch.setattr(c.m, 'remove', expire)
@@ -3968,3 +3968,32 @@ def test_bundle_fallback_keeps_recovery_and_owner_storage(case, monkeypatch, rel
     row = plan(c, target)
     assert row['action'] == 'keep' and row['reason'].startswith('local bundle excludes'), row
     assert target.exists()
+
+def test_clone_bundle_budget_defers_without_blocking_other_candidates(case, monkeypatch):
+    c = case
+    clock = {'now': 0}
+    monkeypatch.setattr(c.m.time, 'monotonic', lambda: clock['now'])
+    monkeypatch.setattr(c.m, 'DEADLINE', 60)
+    monkeypatch.setattr(c.m, 'BUNDLE_TOTAL_BUDGET', 30)
+    base = dict(type='clone', action='remove', bytes=4096, objects={}, identity=[1, 2], archive_objects={})
+    rows = [dict(base, path=name, **({'bundle_objects': {}} if name != 'ordinary' else {}))
+            for name in ('slow', 'small', 'later', 'ordinary')]
+    by_path = {row['path']: row for row in rows}
+    monkeypatch.setattr(c.m, 'plan', lambda path, *a, **kw: dict(by_path[path]))
+    attempted, removed = [], []
+    def bundle(row, log):
+        attempted.append(row['path'])
+        if row['path'] == 'slow':
+            clock['now'] = c.m.DEADLINE
+            c.m.checkpoint()
+        clock['now'] += 5
+    def remove(row, *args, **kwargs):
+        removed.append(row['path'])
+        row['result'] = 'removed'
+    monkeypatch.setattr(c.m, 'archive_bundle', bundle)
+    monkeypatch.setattr(c.m, 'remove', remove)
+    c.m.execute(rows, {}, {}, {}, [], set(), 'test', c.root / 'events')
+    assert attempted == ['slow', 'small']
+    assert removed == ['ordinary', 'small']
+    assert {row['path'] for row in c.m.summarize(rows)['deferred']} == {'slow', 'later'}
+    assert c.m.DEADLINE == 60 and clock['now'] < c.m.DEADLINE

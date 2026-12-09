@@ -56,7 +56,7 @@
      样本中按路径取同一保留原因的成员交集；仅当这批树的字节严格递增且累计 ≥3 GiB 时告警，
      点名阶段、原因、字节和增长最大的树。`retention_membership_changes` 的新增、移除只作信息项。
      进程 PID 不是跨日类别；缺测、缺桶、人工或不完整报告不计入。
-   - 单列 `bundle_objects` 候选、`bundle_verified` 成功项和后续删除结果；本地归档根为 `/data/bb-archives/devcloud-git-bundles`，核对经过 verify 且有相邻恢复回执。脏 linked 被普通 Git remove 拒绝时，分别报已归档、原树保留。
+   - 单列 `bundle_objects` 候选、`bundle_verified` 成功项和后续删除结果；本地归档根为 `/data/bb-archives/devcloud-git-bundles`，核对经过 verify 且有相邻恢复回执。脏 linked 被普通 Git remove 拒绝时，分别报已归档、原树保留。Clone 单列 `summary.deferred`（路径、字节、顺延原因）和 `timings.execution_steps_seconds`（bundle 准备、打包、验证、回执及删除）；计划完整但执行顺延与扫描不完整分开报告。
    - linked 或 clone 在
      最近三个连续日期的完整定时执行均为零删除、且其保留路径所在的最具体计量根同期连续
      严格递增且累计 ≥3 GiB 才告警，点名阶段、根路径、三日计量值和保留原因。

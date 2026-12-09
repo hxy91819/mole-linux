@@ -198,9 +198,15 @@ BB 会话保留策略只读核对 `bb storage retention`：`archiveAfterDays=30`
 写入 `bundle_verified` 后才尝试移除。linked 仍由普通 Git remove 裁决，脏树拒绝时
 保留原树及 bundle。该归档根不自动回收；备份容量应与工作区释放量分开看。
 
+Clone 执行先处理普通候选，再处理本地 bundle；bundle 子阶段最多 240 秒，单个归档最多 25 秒，
+整轮预留 5 秒写报告。归档和删前证明均未完成时绝不删除。超预算候选单列
+`summary.deferred`，下一轮重新发现和判定；计划未完成仍报 incomplete。
+`timings.execution_steps_seconds` 单列 bundle 准备 refs、打包、验证、回执和删除耗时，
+其中 bundle 总耗时包含这些子项。
+
 ## 2. 不可变快照与发布
 
-仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `e0fdcc9fd3715b99`），包含
+仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `3c8fff47c42b58c6`），包含
 `git_tree_sweep_bb_cli.py`、`bb_environment_sweep.py`、`git_tree_sweep.py`、`git_tree_sweep_run.sh`、
 `git_tree_sweep_worker.sh`、`worktree_sweep.py`、`tmp_clone_sweep.py`、
 `daily_git_cleanup_check.py`、`bb_storage_maintenance.py` 九个脚本和 `manifest.json`。上一版七脚本性能快照为 `3c35f7ad513b5140`。
