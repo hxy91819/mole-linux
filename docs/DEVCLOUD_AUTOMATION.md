@@ -9,7 +9,7 @@
 
 ## 1. 现行任务
 
-水位刹车使用快照 `3c8797f7b9762cd6`，增长计量使用快照 `755687d343dcbc8f`：
+水位刹车使用快照 `8a51203c463bcb32`，增长计量使用快照 `755687d343dcbc8f`：
 
 | 任务 | ID | cron（Asia/Shanghai） | 命令 | 超时 |
 |---|---|---|---|---|
@@ -19,10 +19,12 @@
 
 均用 bash 启动脚本 exec 上述命令；OpenCraft 工作目录为 `/data/code/opencraft`，其余为 `/var/tmp`。水位只调用既有任务：/data 对应
 Docker、全盘 Git 清理、pnpm 与 clean-tmp `/data/system-tmp`，/ 对应 Go/Bazel 缓存修剪与 clean-tmp `/var/tmp`；旧 tmp clone ID 已停用、保存为空操作，从现行水位派发移除。
-首次越线、级别升高或两小时冷却结束才触发并打印一行简报；正常/冷却完全静默（skipped）。
-运行查询 unknown 跳过并在简报注明。`--dry-run` 只打印计划，不查 BB、不写状态、不启动清理。
-状态在系统盘 `/var/lib/devcloud-storage-upkeep/watermark.json`，清理派发后、通知之前保存，
-通知失败不丢冷却（该次仍非零退出）。
+首次越线、warning 升到 danger 或两小时冷却结束仍照常派发。只通知该盘首次预警、
+danger 的每次派发、派发或运行查询失败、或较该盘上次通知的可用空间再少至少 20 GiB。
+其余 warning 照常派发但无输出、退出 0（BB 记 skipped silent tick）；运行中、锁忙本身不触发通知。
+状态在 `/var/lib/devcloud-storage-upkeep/watermark.json`：派发后先保存冷却，通知成功后记录该盘
+`last_notified_available_bytes`。旧状态没有采样时，以下一次静默派发的值作为临时比较基线。
+通知失败仍非零退出；恢复到 150 GiB 或以上清除该盘状态。`--dry-run` 只打印计划，不查 BB、不写状态。
 
 增长优先安排 `/data/code` 和 `/data/system-tmp` 的已登记子项，再排其他顶层根与未登记子项。
 所有外部计量命令用 `ionice -c3`；全轮共享 8 路并发，单项最多 780 秒，全轮最多 840 秒，BB 任务超时 900 秒。

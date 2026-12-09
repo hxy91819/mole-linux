@@ -10,6 +10,8 @@ import time
 
 GIB = 1024 ** 3
 COOLDOWN = 7200
+NOTIFY_DROP = 20 * GIB
+UNKNOWN = 'unknown (查询失败，跳过)'
 PROJECT = 'proj_8d3wrcajxn'
 STATE = Path(os.environ.get('MOLE_WATERMARK_STATE', '/var/lib/devcloud-storage-upkeep/watermark.json'))
 TASKS = {
@@ -65,7 +67,7 @@ def trigger(aid):
         return status
     active = running(aid)
     if active is None:
-        return 'unknown (查询失败，跳过)'
+        return UNKNOWN
     if active:
         return 'running'
     bb('automation', 'run', aid, '--project', PROJECT, '--json')
@@ -88,7 +90,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
     now = time.time()
-    reports, changed, failed = [], False, False
+    reports, notified, changed, failed = [], {}, False, False
     plans = []
     for disk in ('/', '/data'):
         avail = available(disk)
@@ -105,7 +107,9 @@ def main(argv=None):
         plans.append((disk, avail, severity))
     clean_result = None
     for disk, avail, severity in plans:
+        old = state.get(disk)
         outcomes = []
+        dispatch_failed = False
         for label, aid in TASKS[disk]:
             if args.dry_run:
                 result = 'would trigger'
@@ -122,9 +126,19 @@ def main(argv=None):
                     if aid.startswith('/') and len(plans) == 2:
                         clean_result = result
                     failed = True
+            dispatch_failed |= result == UNKNOWN or result.startswith('failed (')
             outcomes.append(f'{label}={result}')
-        reports.append(f'{disk} {severity} {avail}B ({avail / GIB:.2f} GiB): ' + ', '.join(outcomes))
-        state[disk] = {'level': severity, 'ts': now}
+        updated = {**(old or {}), 'level': severity, 'ts': now}
+        baseline = updated.get('last_notified_available_bytes', updated.get('warning_baseline_bytes'))
+        if args.dry_run or old is None or severity == 'danger' or dispatch_failed or (
+                baseline is not None and baseline - avail >= NOTIFY_DROP):
+            reports.append(f'{disk} {severity} {avail}B ({avail / GIB:.2f} GiB): ' + ', '.join(outcomes))
+            notified[disk] = avail
+        elif baseline is None:
+            # Older state kept no notification sample. Start tracking loss
+            # without treating an existing warning as a new crossing.
+            updated['warning_baseline_bytes'] = avail
+        state[disk] = updated
         changed = True
     # Persist completed dispatches even when the independent notification fails.
     if changed and not args.dry_run:
@@ -134,6 +148,10 @@ def main(argv=None):
         print(message, flush=True)
         if not args.dry_run:
             bb('thread', 'tell', 'thr_tikzbd34dg', message)
+            for disk, avail in notified.items():
+                state[disk]['last_notified_available_bytes'] = avail
+                state[disk].pop('warning_baseline_bytes', None)
+            save(state)
     return 1 if failed else 0
 
 

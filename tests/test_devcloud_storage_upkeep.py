@@ -2385,8 +2385,72 @@ def test_watermark_cooldown_silent_and_expiry_retriggers(watermark_case, monkeyp
     assert len(calls) == 1 and len(fired) == 5
     now[0] = 100000 + 7200
     assert w.main([]) == 0
+    assert capsys.readouterr().out == ''
+    assert len(calls) == 1 and len(fired) == 10
+    assert json.loads(w.STATE.read_text())['/data']['ts'] == now[0]
+
+
+def test_watermark_drop_is_since_last_notice_and_recovery_resets(watermark_case, monkeypatch, capsys):
+    w, calls = watermark_case
+    now, free = [100000], [140]
+    monkeypatch.setattr(w.time, 'time', lambda: now[0])
+    monkeypatch.setattr(w, 'available', lambda p: (free[0] if p == '/data' else 200) * w.GIB)
+    trigger = mock.Mock(return_value='triggered')
+    monkeypatch.setattr(w, 'trigger', trigger)
+    for gib, notices, baseline in [(140, 1, 140), (121, 1, 140), (120, 2, 120), (119, 2, 120),
+                                  (150, 2, None), (149, 3, 149)]:
+        now[0] += w.COOLDOWN
+        free[0] = gib
+        previous = len(calls)
+        assert w.main([]) == 0
+        out, err = capsys.readouterr()
+        assert bool(out) == (notices > previous) and not err
+        assert len(calls) == notices
+        state = json.loads(w.STATE.read_text()).get('/data', {})
+        assert state.get('last_notified_available_bytes') == (baseline * w.GIB if baseline else None)
+    assert trigger.call_count == 5 * len(w.TASKS['/data'])
+
+
+def test_watermark_existing_state_does_not_repeat_first_notice(watermark_case, monkeypatch, capsys):
+    w, calls = watermark_case
+    w.save({'/data': {'level': 'warning', 'ts': 1}})
+    monkeypatch.setattr(w, 'available', lambda p: (140 if p == '/data' else 200) * w.GIB)
+    monkeypatch.setattr(w, 'trigger', lambda _: 'triggered')
+    assert w.main([]) == 0
+    assert capsys.readouterr().out == '' and not calls
+    state = json.loads(w.STATE.read_text())['/data']
+    assert state['warning_baseline_bytes'] == 140 * w.GIB
+    assert 'last_notified_available_bytes' not in state
+
+
+@pytest.mark.parametrize('failure, code', [(OSError('launcher failed'), 1), ('unknown', 0)])
+def test_watermark_repeated_warning_notifies_on_dispatch_failure(watermark_case, monkeypatch, capsys, failure, code):
+    w, calls = watermark_case
+    w.save({'/data': {'level': 'warning', 'ts': 1, 'last_notified_available_bytes': 101 * w.GIB}})
+    monkeypatch.setattr(w, 'available', lambda p: (100 if p == '/data' else 200) * w.GIB)
+    def dispatch(aid):
+        if aid == w.TASKS['/data'][0][1]:
+            if isinstance(failure, Exception):
+                raise failure
+            return w.UNKNOWN
+        return 'triggered'
+    monkeypatch.setattr(w, 'trigger', dispatch)
+    assert w.main([]) == code
     assert 'warning' in capsys.readouterr().out
-    assert len(calls) == 2 and len(fired) == 10
+    assert len(calls) == 1
+
+
+def test_watermark_danger_notifies_each_cooldown(watermark_case, monkeypatch, capsys):
+    w, calls = watermark_case
+    now = [100000]
+    monkeypatch.setattr(w.time, 'time', lambda: now[0])
+    monkeypatch.setattr(w, 'available', lambda p: (40 if p == '/data' else 200) * w.GIB)
+    monkeypatch.setattr(w, 'trigger', lambda _: 'triggered')
+    for _ in range(2):
+        assert w.main([]) == 0
+        assert 'danger' in capsys.readouterr().out
+        now[0] += w.COOLDOWN
+    assert len(calls) == 2
 
 
 def test_watermark_escalation_notifies_but_downgrade_stays_silent(watermark_case, monkeypatch, capsys):
