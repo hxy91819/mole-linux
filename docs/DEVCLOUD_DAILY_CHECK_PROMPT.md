@@ -31,6 +31,7 @@
    - Cursor CLI 旧版本由 Personal 的 `auto_bgngb9bbyqk`（04:22）更新后清理；核对该任务的最新 schedule 记录及 `~/.local/state/agent-cli-updates/cursor.json`。版本校验失败或清理错误算不符合；有活进程引用的版本保留。
    - 单列 `/data/root-storage-20260912/root/.local/share/cursor-agent/versions` 和 `/data/root-storage-20260912/root/.local/share/pnpm/store` 的 bytes、日增、owner 与清理任务；迁移父根和中间节点只观察。两个已登记子项也适用下述三次持续增长规则。
    - 单列 `/data/code/opencraft`：owner=opencraft，清理方=owner `maintenance:local-runtime`，由 `auto_-vwoibpctju` 每天 06:20 调度；展示 bytes、可用日增和保留原因。按 #670 契约，Compose 保留 current/previous、回收符合条件的更旧 releases；工作簿只回收 `.opencraft-disposable.json` 明确登记的验收产物。工作簿元数据、凭据、恢复状态及容器引用继续保留。若仍增长，报告 owner 的候选/保留原因；不改 opencraft 或绕过 owner 工具递归删除。
+   - 单列 `/data/opencraft-cd`（owner=opencraft Vela 复刻演练环境；会话与演练状态仅计量）。
    - 单列 `/data/bb-archives`（owner=devcloud 存储维护的本地 git bundle 归档；父根同时包含历史归档）。
    - 单列 `/data/code/opencraft-wt`（owner=opencraft linked worktrees，清理方=linked/clone sweep）；如果 linked 因 `index.lock` 保留，核对锁是否属于该工作树自己的 Git index。
    - 单列 `/data/code/mono2/.worktrees`（owner=mono2 agent worktrees，清理方=linked/clone sweep；`/data/code/mono2` 总量只观察）、

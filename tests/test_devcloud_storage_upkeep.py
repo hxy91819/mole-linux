@@ -3387,7 +3387,7 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
     # of the fingerprint table, so a typo or an unmeasured layout fails here.
     listings = {
         '/data': ['code', 'bb-data', 'bb-archives', 'codex', 'itfs', '.pnpm-store', 'system-tmp',
-                  'root-migrated', 'root-storage-20260912'],
+                  'root-migrated', 'root-storage-20260912', 'opencraft-cd'],
         '/root/.bb': ['logs'],
         '/data/system-tmp': ['oc-local-smoke-fixture', 'saiens_bundle-fixture',
                              'saienscreditsystemrails_fixture', 'fast-feedback-rules-followup_fixture',
@@ -3423,6 +3423,7 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
     latest = json.loads((tmp_path / 'latest.json').read_text())
     assert latest['fingerprint_coverage'] == {'missing_exact': [], 'unmatched_globs': []}
     rows = {row['root']: row for row in latest['rows']}
+    assert rows['/data/opencraft-cd']['owner'] == 'opencraft Vela 复刻演练环境'
     assert rows['/data/bb-archives']['owner'] == 'devcloud 存储维护的本地 git bundle 归档'
     assert rows['/data/code/opencraft-wt']['bytes'] == 10
     assert rows['/data/code/opencraft-wt']['owner'] == 'opencraft linked worktrees（linked/clone sweep）'
