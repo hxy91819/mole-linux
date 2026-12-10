@@ -4019,7 +4019,8 @@ def test_bundle_reuses_verified_reachable_copy_and_restores(case, monkeypatch, m
         c.m.archive_bundle(dict(path=str(donor), head=shell('git', 'rev-parse', 'HEAD', cwd=donor),
                                 bundle_objects={}), log)
     if mode == 'missing':
-        shell('git', 'commit', '--allow-empty', '-qm', 'unshared', cwd=target)
+        shell('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+              'commit', '--allow-empty', '-qm', 'unshared', cwd=target)
         heads['refs/heads/restored'] = shell('git', 'rev-parse', 'HEAD', cwd=target)
     row = dict(path=str(target), head=parent, bundle_objects=heads,
                bundle_repository_candidates=[str(donor)] if mode == 'repository' else [])
