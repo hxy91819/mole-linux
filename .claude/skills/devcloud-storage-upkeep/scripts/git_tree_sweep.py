@@ -2646,6 +2646,8 @@ def local_state(path, kind, inventory, anchors, refs, live_parents=False):
         raise ws.Keep('contains nested Git repository')
     common, gitdir, primary = metadata(path, kind)
     guard_git_operations(common, gitdir)
+    if kind == 'clone' and dirty_git(path, 'for-each-ref', '--count=1', '--format=%(refname)', BUNDLE_PIN).strip():
+        raise ws.Keep('repository holds verified local bundle copies')
     initial = os.lstat(path)
     latest = initial.st_mtime
     def failed(exc):
@@ -2761,6 +2763,133 @@ def sync_directory(path):
         os.close(fd)
 
 
+BUNDLE_PIN = 'refs/devcloud-retained/bundle/'
+
+
+def bundle_catalog(root=None):
+    """Only original, locally verified archive receipts can be donors."""
+    root = Path(BUNDLE_ROOT if root is None else root)
+    for receipt in sorted(root.glob('*/receipt.json')):
+        bundle = receipt.with_name('checkout.bundle')
+        try:
+            if (receipt.parent.is_symlink() or receipt.is_symlink() or bundle.is_symlink()
+                    or not receipt.is_file() or not bundle.is_file()
+                    or receipt.stat().st_mode & 0o222 or bundle.stat().st_mode & 0o222):
+                continue
+            record = json.loads(receipt.read_text())
+            if record['bundle'] == str(bundle) and record['refs']:
+                yield bundle, record['refs']
+        except (OSError, ValueError, KeyError):
+            continue
+
+
+def covers_bundle_refs(repo, required, tips, run):
+    """Require object reachability, including tag objects, not just SHA presence."""
+    if required <= set(tips):
+        return True
+    reachable = set(run(repo, 'rev-list', '--objects', '--no-object-names', *dict.fromkeys(tips)).splitlines())
+    return required <= reachable
+
+
+def verified_bundle_repo(bundle, expected, repo, run):
+    run(repo, 'bundle', 'verify', bundle)
+    observed = dict(line.split(None, 1)[::-1] for line in run(repo, 'bundle', 'unbundle', bundle).splitlines())
+    if observed != expected:
+        raise ws.Keep('bundle refs did not verify')
+    run(repo, 'fsck', '--connectivity-only', '--no-dangling', *dict.fromkeys(expected.values()))
+
+
+def copy_identity(path):
+    info = os.stat(path, follow_symlinks=False)
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def check_existing_bundle_copy(row):
+    copy = (row.get('bundle_archive') or {}).get('existing_copy')
+    if not copy:
+        return
+    path = copy['path']
+    if canonical(path) != path or copy_identity(path)[:2] != copy['identity'][:2]:
+        raise ws.Keep('bundle copy location changed after verification')
+    if copy['kind'] == 'bundle':
+        if copy_identity(path) != copy['identity']:
+            raise ws.Keep('bundle copy changed after verification')
+    elif not git_refs(path).items() >= {(ref, sha) for sha, ref in copy['refs'].items()}:
+        raise ws.Keep('retained repository archive refs changed')
+
+
+def bundle_copy(row, heads, key, verify, run):
+    required = set(heads.values())
+    path = row['path']
+    # Rank exact coverage first, but also try donors with different ref names
+    # or newer tips. Each possible donor is unpacked in an empty repository.
+    catalog = sorted(bundle_catalog(), key=lambda entry: -len(required & set(entry[1].values())))
+    for bundle, expected in catalog:
+        try:
+            checkpoint()
+            # Cheap reachability proof from local history avoids unpacking
+            # unrelated archives. If history is missing, an exact tip still
+            # qualifies; other unprovable candidates use normal archiving.
+            if not covers_bundle_refs(path, required, expected.values(), run):
+                continue
+            identity = copy_identity(bundle)
+            with tempfile.TemporaryDirectory(dir=verify.parent) as scratch:
+                fmt = run(verify, 'rev-parse', '--show-object-format').strip()
+                run(scratch, 'init', '--bare', '--template=', '--object-format=' + fmt)
+                verified_bundle_repo(bundle, expected, scratch, run)
+            if copy_identity(bundle) != identity:
+                continue
+            return {'kind': 'bundle', 'path': str(bundle), 'refs': expected, 'identity': identity}
+        except (OSError, ValueError, subprocess.CalledProcessError, ws.Keep):
+            continue
+    # A retained Git repository must own the object store. Pin the required
+    # objects before use so later branch changes/GC cannot lose the archive.
+    for donor in dict.fromkeys(row.get('bundle_repository_candidates', [])):
+        try:
+            if not os.path.isabs(donor) or canonical(donor) != donor or inside(donor, path):
+                continue
+            objects = run(donor, 'rev-parse', '--path-format=absolute', '--git-path', 'objects').strip()
+            common = run(donor, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()
+            if (inside(canonical(objects), path) or inside(canonical(common), path)
+                    or canonical(objects) != objects
+                    or run(donor, 'rev-parse', '--is-shallow-repository').strip() != 'false'
+                    or any(os.path.lexists(os.path.join(objects, 'info', name))
+                           for name in ('alternates', 'http-alternates'))
+                    or list(Path(objects, 'pack').glob('*.promisor'))):
+                continue
+            present = run(donor, 'cat-file', '--batch-check=%(objectname)',
+                          input_text=''.join(sha + '\n' for sha in sorted(required))).splitlines()
+            if set(present) != required:
+                continue
+            tips = run(donor, 'for-each-ref', '--format=%(objectname)').splitlines()
+            if not tips or not covers_bundle_refs(donor, required, tips, run):
+                continue
+            if '?' in run(donor, 'rev-list', '--objects', '--missing=print', '--no-object-names',
+                          *sorted(required)):
+                continue
+            pins = {sha: f'{BUNDLE_PIN}{key}/{i}' for i, sha in enumerate(sorted(required))}
+            # Copy evidence survives both branch changes and future sweeps.
+            with physical_parent(common, trusted=True):
+                run(donor, 'update-ref', '--stdin', input_text=''.join(
+                    f'update {ref} {sha}\n' for sha, ref in pins.items()))
+            if git_refs(donor).items() >= {(ref, sha) for sha, ref in pins.items()}:
+                return {'kind': 'repository', 'path': donor, 'refs': pins, 'identity': copy_identity(donor)}
+        except (OSError, ValueError, subprocess.CalledProcessError, ws.Keep):
+            continue
+    return None
+
+
+def copy_restore(copy, heads, fmt, checkout):
+    path = copy['path']
+    if copy['kind'] == 'bundle':
+        fetch = shlex.join(['git', 'fetch', '--', path,
+                            *[ref + ':refs/devcloud-copy/' + str(i) for i, ref in enumerate(copy['refs'])]])
+    else:
+        fetch = shlex.join(['git', 'fetch', '--', path, *copy['refs'].values()])
+    updates = [shlex.join(['git', 'update-ref', ref, sha]) for ref, sha in heads.items()]
+    return ' && '.join([f'git init --object-format={fmt} recovered', 'cd recovered', fetch, *updates, checkout])
+
+
 def archive_bundle(row, log):
     path = row['path']
     bundle_scope_guard(path)
@@ -2785,7 +2914,7 @@ def archive_bundle(row, log):
     fmt = dirty_git(path, 'rev-parse', '--show-object-format').strip()
     root = Path(BUNDLE_ROOT)
     env = dict(source_environment(), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
-               GIT_NO_REPLACE_OBJECTS='1')
+               GIT_NO_REPLACE_OBJECTS='1', GIT_NO_LAZY_FETCH='1')
     key = hashlib.sha256(json.dumps([path, heads], sort_keys=True).encode()).hexdigest()
     destination = root / key
     bundle = destination / 'checkout.bundle'
@@ -2830,6 +2959,31 @@ def archive_bundle(row, log):
                     raise ws.Keep('existing bundle receipt disagrees with current evidence')
                 target = bundle
             else:
+                copy = bundle_copy(row, heads, key, verify, run)
+                if copy:
+                    record.pop('bundle')
+                    record['existing_copy'] = copy
+                    record['restore'] = copy_restore(copy, heads, fmt, checkout)
+                    if dirty:
+                        record['restore_dirty'] = (record['restore'] + ' && ' +
+                                                   shlex.join(['git', 'reset', '--soft', row['head']]) + ' && ' +
+                                                   shlex.join(['git', 'read-tree', dirty['index_commit']]))
+                    receipt = root / (key + '.reuse.json')
+                    with execution_step('bundle_receipt'):
+                        temp = stage / 'reuse.json'
+                        temp.write_text(json.dumps(record, ensure_ascii=True, indent=2) + '\n')
+                        temp.chmod(0o400)
+                        sync_file(temp)
+                        checkpoint()
+                        temp.replace(receipt)
+                        sync_directory(root)
+                    row['bundle_archive'] = record
+                    persist(log, dict(row, event='bundle_verified'))
+                    return trees
+                # Failed donor verification must not contaminate the empty
+                # repository used to verify a newly produced bundle.
+                verify = stage / 'new-verify'
+                command(['git', 'init', '--bare', '--template=', '--object-format=' + fmt, str(verify)], env=env)
                 payload.mkdir(mode=0o700)
                 target = payload / bundle.name
                 (source / 'objects/info/alternates').write_text(objects + '\n')
@@ -2841,14 +2995,7 @@ def archive_bundle(row, log):
             # No alternates here: verify prerequisites, then read the pack and
             # compare all advertised tips in an otherwise empty repository.
             with execution_step('bundle_verify'):
-                run(verify, 'bundle', 'verify', target)
-                listed = dict(line.split(None, 1)[::-1] for line in
-                              run(verify, 'bundle', 'unbundle', target).splitlines())
-                if listed != heads:
-                    raise ws.Keep('bundle refs did not verify')
-                # index-pack in unbundle validates the pack; fsck also checks that
-                # every object reachable from the saved refs is present.
-                run(verify, 'fsck', '--connectivity-only', '--no-dangling', *dict.fromkeys(heads.values()))
+                verified_bundle_repo(target, heads, verify, run)
             with execution_step('bundle_receipt'):
                 if not existing:
                     (payload / receipt.name).write_text(json.dumps(record, ensure_ascii=True, indent=2) + '\n')
@@ -3067,8 +3214,11 @@ def remove(item, inventory, anchors, refs, *, live=False):
             raise ws.Keep('directory identity changed')
         # Opening ancestors and the final stat are IO too. A crossed deadline
         # must stop before entering either destructive owner operation.
+        if item['type'] == 'clone' and dirty_git(path, 'for-each-ref', '--count=1', '--format=%(refname)', BUNDLE_PIN).strip():
+            raise ws.Keep('repository holds verified local bundle copies')
         if 'bundle_objects' in item and git_refs(path) != item['bundle_ref_snapshot']:
             raise ws.Keep('bundle source refs changed before removal')
+        check_existing_bundle_copy(item)
         checkpoint()
         if item['type'] == 'linked':
             # Git refuses dirty/locked/submodule worktrees; never add --force.
@@ -3163,6 +3313,10 @@ def execute(rows, inventory, anchors, refs, roots, excluded, stamp, log):
                     (fresh.get('dirty_archive') and fresh.get('archive_url') != row.get('archive_url'))):
                 raise ws.Keep('dirty worktree or archive destination changed after preview')
             if 'bundle_objects' in fresh:
+                row['bundle_repository_candidates'] = [
+                    other['path'] for other in rows if other['action'] == 'keep' and
+                    other.get('reason', '').startswith(('BB project source', 'main repository has linked worktrees'))
+                ] + sorted(inventory.get('bare', ()))
                 row['verified_dirty_trees'] = run_clone_bundle(row, log, bundle_end)
             elif fresh.get('dirty_archive'):
                 row['verified_dirty_trees'] = archive_dirty(row, stamp, log)
@@ -3836,7 +3990,10 @@ def linked_plan(registration, context, *, inventoried=False):
             if row['remote_errors']:
                 raise ws.Keep('remote query incomplete; bundle refs unknown')
             bundle_scope_guard(row['path'])
-            selected = row['objects'] if repo.remotes else {**git_refs(row['path']), **row['objects']}
+            selected = dict(row['objects'])
+            if not repo.remotes:
+                selected.update((ref, sha) for ref, sha in git_refs(row['path']).items()
+                                if not ref.startswith(BUNDLE_PIN))
             row.update(action='archive+remove', archive_objects={},
                        bundle_objects=bundle_objects(selected, repo),
                        bundle_removal='ordinary git worktree remove; Git will refuse dirty trees'
@@ -3876,6 +4033,8 @@ def linked_execute(rows, log, stamp):
                     (fresh.get('dirty_archive') and fresh.get('archive_url') != row.get('archive_url'))):
                 raise ws.Keep('dirty worktree or archive destination changed after preview')
             bundle = 'bundle_objects' in fresh
+            if bundle:
+                row['bundle_repository_candidates'] = [row['main']]
             trees = archive_bundle(row, log) if bundle else (
                 archive_dirty(row, stamp, log) if row.get('dirty_archive') else None)
             for source, sha in fresh['archive_objects'].items():
@@ -3908,6 +4067,7 @@ def linked_execute(rows, log, stamp):
                 actual = os.stat(basename, dir_fd=fd, follow_symlinks=False)
                 if [actual.st_dev, actual.st_ino] != row['identity']:
                     raise ws.Keep('directory identity changed')
+                check_existing_bundle_copy(row)
                 checkpoint()
                 source_git(row['main'], 'worktree', 'remove', *(['--force'] if trees and not bundle else []),
                            '--', current['registered_path'])

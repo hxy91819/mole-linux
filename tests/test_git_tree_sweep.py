@@ -3886,6 +3886,9 @@ def test_local_bundle_fallback_is_recoverable_before_removal(case, monkeypatch, 
         (target / 'untracked.txt').write_text('uncommitted fixture')
     monkeypatch.setattr(sys.modules[__name__], 'OLD', time.time() - (11 if young else 31) * 86400)
     age(c.repo)
+    # Exercise writing and checking a new bundle, even when the fixture
+    # origin or the linked main could provide a duplicate.
+    monkeypatch.setattr(c.m, 'bundle_copy', lambda *a: None)
     root = c.root / 'bundle-archive'
     monkeypatch.setattr(c.m, 'BUNDLE_ROOT', str(root))
     monkeypatch.setattr(c.m, 'dirty_live_guard', lambda _: None)
@@ -3997,3 +4000,39 @@ def test_clone_bundle_budget_defers_without_blocking_other_candidates(case, monk
     assert removed == ['ordinary', 'small']
     assert {row['path'] for row in c.m.summarize(rows)['deferred']} == {'slow', 'later'}
     assert c.m.DEADLINE == 60 and clock['now'] < c.m.DEADLINE
+
+
+@pytest.mark.parametrize('mode', ['repository', 'bundle', 'missing'])
+def test_bundle_reuses_verified_reachable_copy_and_restores(case, monkeypatch, mode):
+    c = case
+    parent = shell('git', 'rev-parse', 'HEAD', cwd=c.repo)
+    shell('git', 'commit', '--allow-empty', '-qm', 'descendant', cwd=c.repo)
+    donor = c.repo
+    root = c.root / 'archives'
+    log = c.root / 'events'
+    monkeypatch.setattr(c.m, 'BUNDLE_ROOT', str(root))
+    monkeypatch.setattr(c.m, 'dirty_live_guard', lambda _: None)
+    heads = {'HEAD': parent, 'refs/heads/restored': parent}
+    target = c.root / 'target'
+    shell('git', 'clone', '-q', '--no-local', str(donor), str(target))
+    if mode in ('bundle', 'missing'):
+        c.m.archive_bundle(dict(path=str(donor), head=shell('git', 'rev-parse', 'HEAD', cwd=donor),
+                                bundle_objects={}), log)
+    if mode == 'missing':
+        shell('git', 'commit', '--allow-empty', '-qm', 'unshared', cwd=target)
+        heads['refs/heads/restored'] = shell('git', 'rev-parse', 'HEAD', cwd=target)
+    row = dict(path=str(target), head=parent, bundle_objects=heads,
+               bundle_repository_candidates=[str(donor)] if mode == 'repository' else [])
+    c.m.archive_bundle(row, log)
+    rec = row['bundle_archive']
+    if mode == 'missing':
+        assert 'existing_copy' not in rec and len(list(root.rglob('*.bundle'))) == 2
+    else:
+        assert rec['existing_copy']['kind'] == mode
+        assert len(list(root.rglob('*.bundle'))) == (mode == 'bundle')
+        assert len(list(root.glob('*.reuse.json'))) == 1
+        c.m.check_existing_bundle_copy(row)
+    recovery = c.root / 'recovery'
+    recovery.mkdir()
+    shell('sh', '-c', rec['restore'], cwd=recovery)
+    assert shell('git', 'rev-parse', 'refs/heads/restored', cwd=recovery / 'recovered') == heads['refs/heads/restored']
