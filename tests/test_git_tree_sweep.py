@@ -42,6 +42,7 @@ def case(tmp_path, monkeypatch):
         return process_ids if path == '/proc' else real_listdir(path)
 
     monkeypatch.setattr(m.os, 'listdir', listdir)
+    monkeypatch.setattr(m, 'verify_thread_count', lambda _: None)
     repo = tmp_path / 'deep' / '.hidden' / 'a' / 'b' / 'repo'
     bare = tmp_path / 'remote.git'
     shell('git', 'init', '-q', '--bare', '-b', 'main', str(bare))
@@ -346,8 +347,8 @@ def test_bb_project_and_live_environment_anchors(case, monkeypatch):
     env = c.root / 'env'
     dead = c.root / 'dead'
     responses = {'project': projects, 'environment': [{'id': 'e', 'status': 'ready', 'path': str(env)},
-                                                     {'id': 'dead', 'status': 'destroyed', 'path': str(dead)}], 'automation': []}
-    monkeypatch.setattr(c.m, 'command', lambda cmd, **kw: SimpleNamespace(stdout=json.dumps(responses[cmd[1]])))
+                                                     {'id': 'dead', 'status': 'destroyed', 'path': str(dead)}], 'automation': [], 'thread': []}
+    monkeypatch.setattr(c.m, 'command', lambda cmd, **kw: SimpleNamespace(stdout=json.dumps(responses.get(cmd[1], []))))
     monkeypatch.setattr(c.m.ws, 'bb_anchors', lambda *a: None)
     anchors = {}
     c.m.bb_anchors(anchors)
@@ -361,7 +362,7 @@ def test_bb_automation_stored_command_is_a_consumer(case, monkeypatch):
     script = c.root / 'automation.sh'
     script.write_text('exec ' + str(c.repo / 'bin/tool'))
     def response(cmd, **kw):
-        data = {'project': [{'id': 'p', 'sources': []}], 'environment': [],
+        data = {'project': [{'id': 'p', 'sources': []}], 'environment': [], 'thread': [],
                 'automation': [{'id': 'a', 'execution': {'storedScriptPath': str(script)}}]}[cmd[1]]
         return SimpleNamespace(stdout=json.dumps(data))
     monkeypatch.setattr(c.m, 'command', response)
@@ -1014,7 +1015,7 @@ def test_bb_unknown_keeps_project_env_metadata_and_disabled_tasks(case, monkeypa
     responses = {'project': [{'id': 'p', 'sources': [{'path': str(c.repo)}]}],
                  'environment': [{'id': 'e', 'projectId': 'p', 'status': 'ready', 'path': env}],
                  'automation': [{'id': 'a', 'enabled': enabled, 'execution': {'storedScriptPath': str(script), 'workingDirectory': {'type': 'project'}}}]}
-    monkeypatch.setattr(c.m, 'command', lambda cmd, **kw: SimpleNamespace(stdout=json.dumps([] if cmd[1] == 'automation' and 'proj_personal' in cmd else responses[cmd[1]])))
+    monkeypatch.setattr(c.m, 'command', lambda cmd, **kw: SimpleNamespace(stdout=json.dumps([] if cmd[1] == 'automation' and 'proj_personal' in cmd else responses.get(cmd[1], []))))
     monkeypatch.setattr(c.m.ws, 'bb_anchors', lambda *a: None)
     anchors = {}
     records = c.m.bb_anchors(anchors, {})
@@ -1235,7 +1236,7 @@ def test_bb_explicit_env_modifiers_protect_paths_outside_project(case, monkeypat
     script.write_text('source "' + expression + '/init.sh"')
     responses = {'project': [{'id': 'p', 'sources': [{'path': str(c.repo)}]}], 'environment': [],
                  'automation': [{'id': 'a', 'execution': {'storedScriptPath': str(script), 'env': {'TOOL_HOME': str(outside)}}}]}
-    monkeypatch.setattr(c.m, 'command', lambda cmd, **kw: SimpleNamespace(stdout=json.dumps([] if cmd[1] == 'automation' and 'proj_personal' in cmd else responses[cmd[1]])))
+    monkeypatch.setattr(c.m, 'command', lambda cmd, **kw: SimpleNamespace(stdout=json.dumps([] if cmd[1] == 'automation' and 'proj_personal' in cmd else responses.get(cmd[1], []))))
     monkeypatch.setattr(c.m.ws, 'bb_anchors', lambda *a: None)
     anchors = {}
     assert not c.m.bb_anchors(anchors)
@@ -1332,7 +1333,7 @@ def test_bb_project_metadata_rewrite_protects_same_remote_clone_end_to_end(case,
     raw = c.m.command
     def command(cmd, **kw):
         if cmd[0] != 'bb': return raw(cmd, **kw)
-        data = {'project': [{'id': 'p', 'gitRemoteUrl': 'short:group/repo.git', 'sources': []}], 'environment': [],
+        data = {'project': [{'id': 'p', 'gitRemoteUrl': 'short:group/repo.git', 'sources': []}], 'environment': [], 'thread': [],
                 'automation': [] if 'proj_personal' in cmd else [{'id': 'a', 'execution': {'storedScriptPath': str(script)}}]}
         return SimpleNamespace(stdout=json.dumps(data[cmd[1]]))
     monkeypatch.setattr(c.m, 'command', command)
@@ -1369,7 +1370,7 @@ def test_bb_explicit_home_is_used_for_tool_reference(case, monkeypatch):
     script = c.root / 'automation.sh';script.write_text('source "$HOME/tool/init.sh"')
     responses = {'project': [{'id': 'p', 'sources': [{'path': str(c.repo)}]}], 'environment': [],
                  'automation': [{'id': 'a', 'execution': {'storedScriptPath': str(script), 'env': {'HOME': str(outside)}}}]}
-    monkeypatch.setattr(c.m, 'command', lambda cmd, **kw: SimpleNamespace(stdout=json.dumps([] if cmd[1] == 'automation' and 'proj_personal' in cmd else responses[cmd[1]])))
+    monkeypatch.setattr(c.m, 'command', lambda cmd, **kw: SimpleNamespace(stdout=json.dumps([] if cmd[1] == 'automation' and 'proj_personal' in cmd else responses.get(cmd[1], []))))
     monkeypatch.setattr(c.m.ws, 'bb_anchors', lambda *a: None)
     anchors = {}; assert not c.m.bb_anchors(anchors)
     assert c.m.ws.anchored(anchors, str(outside / 'tool'))
@@ -1726,7 +1727,7 @@ def test_failure_of_one_project_task_inventory_is_not_ignored(case, monkeypatch)
     c=case
     def command(cmd,**kw):
         if cmd[1]=='project':data=[{'id':'p','sources':[]}]
-        elif cmd[1]=='environment':data=[]
+        elif cmd[1] in ('environment','thread'):data=[]
         elif cmd[cmd.index('--project')+1]=='proj_personal':raise RuntimeError('personal unreadable')
         else:data=[]
         return SimpleNamespace(stdout=json.dumps(data))
@@ -1798,7 +1799,7 @@ def test_bb_uses_the_declared_language_and_reports_automation_ownership(case,mon
           'execution':{'interpreter':interpreter,'storedScriptPath':str(script)}}
     def command(cmd,**kw):
         if cmd[1]=='project':data=[{'id':'p','sources':[{'path':str(c.repo)}]}]
-        elif cmd[1]=='environment':data=[]
+        elif cmd[1] in ('environment','thread'):data=[]
         else:data=[task] if cmd[cmd.index('--project')+1]=='p' else []
         return SimpleNamespace(stdout=json.dumps(data))
     monkeypatch.setattr(c.m,'command',command);monkeypatch.setattr(c.m.ws,'bb_anchors',lambda *a:None)
@@ -1934,7 +1935,7 @@ def test_bb_python_cwd_uses_automation_storage_policy(case,monkeypatch):
     task={'id':'a','execution':{'interpreter':'python3','workingDirectory':{'type':'automation-storage'},'storedScriptPath':str(script)}}
     def command(cmd,**kw):
         if cmd[1]=='project':data=[{'id':'p','sources':[{'path':str(c.repo)}]}]
-        elif cmd[1]=='environment':data=[]
+        elif cmd[1] in ('environment','thread'):data=[]
         else:data=[task] if cmd[cmd.index('--project')+1]=='p' else []
         return SimpleNamespace(stdout=json.dumps(data))
     monkeypatch.setattr(c.m,'command',command);monkeypatch.setattr(c.m.ws,'bb_anchors',lambda *a:None)
@@ -2528,7 +2529,7 @@ def test_linked_archives_original_sha_then_git_removes_without_force(case,monkey
     shell('git','commit','-qam','local',cwd=target);age(c.root)
     ctx=linked_empty_context(c);row=c.m.linked_plan(linked_row(c,target),ctx);sha=row['head']
     assert row['action']=='archive+remove',row
-    monkeypatch.setattr(c.m,'linked_context',lambda:ctx)
+    monkeypatch.setattr(c.m,'linked_context',lambda **kw:ctx)
     c.m.linked_execute([row],c.root/'linked-events','linked-test')
     assert row['result']=='removed' and not target.exists() and c.repo.exists(),row
     assert row['archives'] and all(a['sha']==sha and shell('git','rev-parse',a['ref'],cwd=c.bare)==sha for a in row['archives'])
@@ -2554,7 +2555,7 @@ def test_linked_execution_rechecks_realtime_evidence_and_keeps_on_git_refusal(ca
         if change=='archive_wrong_sha' and 'ls-remote' in args and any('/archive/git-tree/' in x for x in args):
             return SimpleNamespace(stdout='0'*40+'\tref\n',returncode=0)
         return raw(args,**kwargs)
-    monkeypatch.setattr(c.m,'_run',altered);monkeypatch.setattr(c.m,'linked_context',lambda:ctx)
+    monkeypatch.setattr(c.m,'_run',altered);monkeypatch.setattr(c.m,'linked_context',lambda **kw:ctx)
     c.m.linked_execute([row],c.root/'events','test')
     assert row['result']=='kept' and target.exists(),row
 
@@ -2565,7 +2566,7 @@ def test_linked_git_remove_refusal_is_reported_without_raw_delete_fallback(case,
     def refused(args,**kwargs):
         if 'worktree' in args and 'remove' in args:raise RuntimeError('Git refuses populated submodule')
         return raw(args,**kwargs)
-    monkeypatch.setattr(c.m,'_run',refused);monkeypatch.setattr(c.m,'linked_context',lambda:ctx)
+    monkeypatch.setattr(c.m,'_run',refused);monkeypatch.setattr(c.m,'linked_context',lambda **kw:ctx)
     c.m.linked_execute([row],c.root/'events','test')
     assert row['result']=='kept' and 'submodule' in row['reason'] and target.exists()
 
@@ -2586,7 +2587,7 @@ def test_linked_prune_only_clears_missing_registration_and_preview_does_not_prun
     c=case;target=linked(c);ctx=linked_empty_context(c);sha=shell('git','rev-parse','work',cwd=c.repo)
     shell('git','config','gc.worktreePruneExpire','now',cwd=c.repo)
     shutil.rmtree(target)
-    monkeypatch.setattr(c.m,'linked_context',lambda:ctx)
+    monkeypatch.setattr(c.m,'linked_context',lambda **kw:ctx)
     state=c.root/'state'
     assert c.m.linked_main(['--state-dir',str(state),'--json'])==0
     preview=json.loads(capsys.readouterr().out)
@@ -2643,13 +2644,13 @@ def test_clone_main_does_not_feed_linked_trees_to_generic_plan(case,monkeypatch,
     assert all(row['type']!='linked' for row in report['items'])
 
 
-@pytest.mark.parametrize('failed_phase',[0,1,2])
-def test_worker_attempts_both_phases_and_reports_failures(case,failed_phase):
+@pytest.mark.parametrize('failed_phase,code',[(0,7),(1,7),(2,7),(0,3),(1,3)])
+def test_worker_stops_on_incomplete_bb_inventory_otherwise_reports_failures(case,failed_phase,code):
     c=case;probe=c.root/'python';log=c.root/'calls'
-    probe.write_text('#!'+os.sys.executable+'\nimport sys,pathlib\np=pathlib.Path('+repr(str(log))+')\nn=len(p.read_text().splitlines()) if p.exists() else 0\nwith p.open("a") as f:f.write("called\\n")\nsys.exit(7 if n=='+str(failed_phase)+' else 0)\n')
+    probe.write_text('#!'+os.sys.executable+'\nimport sys,pathlib\np=pathlib.Path('+repr(str(log))+')\nn=len(p.read_text().splitlines()) if p.exists() else 0\nwith p.open("a") as f:f.write("called\\n")\nsys.exit('+str(code)+' if n=='+str(failed_phase)+' else 0)\n')
     probe.chmod(0o755)
     result=subprocess.run(['bash',str(SCRIPT.with_name('git_tree_sweep_worker.sh')),str(probe)],env=dict(os.environ,BB_CLI=str(bound_test_cli(c))),capture_output=True,text=True)
-    assert result.returncode==7 and len(log.read_text().splitlines())==3
+    assert result.returncode==code and len(log.read_text().splitlines())==(failed_phase + 1 if code==3 else 3)
 
 
 @pytest.mark.parametrize('status,phase,protected', [('active',None,True),('paused',None,True),('destroyed',None,False),('active','destroyed',False)])
@@ -2659,7 +2660,7 @@ def test_linked_context_reads_real_bb_environment_lifecycle_and_only_cwd(case,tm
     (p/'environ').write_text('HOME=/isolated/home\0PATH=/other/tool/bin')
     project=[{'sources':[{'path':str(c.repo)}]}]
     env=[{'id':'e','path':str(c.repo),'status':status,'lifecycle':{'phase':phase}}]
-    def command(args,**kw):return SimpleNamespace(stdout=json.dumps(project if args[1]=='project' else env))
+    def command(args,**kw):return SimpleNamespace(stdout=json.dumps({'project':project,'environment':env,'thread':[]}[args[1]]))
     monkeypatch.setattr(c.m,'command',command)
     context=c.m.linked_context(str(proc))
     assert (str(c.repo) in context['environments']) is protected
@@ -2671,7 +2672,7 @@ def test_linked_context_unknown_observations_fail_closed(case,tmp_path,monkeypat
     c=case;proc=tmp_path/'proc';p=proc/'123';p.mkdir(parents=True)
     (p/'stat').write_text('123 (worker) '+' '.join(['1']*25));(p/'cwd').symlink_to(c.repo)
     env=[{'id':'e','status':'active'}] if fault=='missing_environment_path' else []
-    monkeypatch.setattr(c.m,'command',lambda args,**kw:SimpleNamespace(stdout=json.dumps([{'sources':[]}] if args[1]=='project' else env)))
+    monkeypatch.setattr(c.m,'command',lambda args,**kw:SimpleNamespace(stdout=json.dumps([{'sources':[]}] if args[1]=='project' else env if args[1]=='environment' else [])))
     raw=c.m.os.readlink
     def link(path,*args,**kw):
         if str(path)==str(p/'cwd'):
@@ -2792,7 +2793,7 @@ def test_linked_fetch_failure_can_plan_original_sha_archive_but_never_delete_wit
     monkeypatch.setattr(c.m,'_run',unavailable)
     row=c.m.linked_plan(linked_row(c,target),ctx)
     assert row['action']=='archive+remove',row
-    monkeypatch.setattr(c.m,'linked_context',lambda:ctx)
+    monkeypatch.setattr(c.m,'linked_context',lambda **kw:ctx)
     c.m.linked_execute([row],c.root/'events','verify-failure')
     assert row['result']=='kept' and target.exists() and not row['archives'],row
 
@@ -2814,7 +2815,7 @@ def test_linked_report_retains_new_remote_proof_when_another_row_already_archive
     shell('git','worktree','add','-q','-b','second',str(second),sha,cwd=c.repo);age(c.root)
     ctx=linked_empty_context(c);rows=[c.m.linked_plan(linked_row(c,path),ctx) for path in (first,second)]
     assert all(row['action']=='archive+remove' for row in rows)
-    monkeypatch.setattr(c.m,'linked_context',lambda:ctx)
+    monkeypatch.setattr(c.m,'linked_context',lambda **kw:ctx)
     c.m.linked_execute(rows,c.root/'events','shared-sha')
     assert all(row['result']=='removed' for row in rows),rows
     assert rows[0]['archives'] and not rows[1]['archives'] and all(rows[1]['remote_proofs'].values())
@@ -2948,7 +2949,7 @@ def bb_environment_fake_cli(c,monkeypatch,env,threads=None,fresh_threads=None,re
         else:raise AssertionError(args)
         return SimpleNamespace(stdout=json.dumps(value),stderr='',returncode=0)
     monkeypatch.setattr(c.m,'command',run)
-    monkeypatch.setattr(c.m,'linked_context',lambda:dict(linked_empty_context(c),sources=[]))
+    monkeypatch.setattr(c.m,'linked_context',lambda **kw:dict(linked_empty_context(c),sources=[]))
     return calls
 
 
@@ -2975,7 +2976,7 @@ def test_environment_cleanup_rebinds_and_reports_owner_refusal(case,monkeypatch,
     if fault=='new_file':(c.repo/'just-created').touch()
     response=SimpleNamespace(stdout='{"ok":false,"error":{"code":"invalid_request","message":"BB refuses cleanup"}}',stderr='',returncode=1) if fault=='cleanup_refused' else SimpleNamespace(stdout='{}',stderr='',returncode=0) if fault=='bad_response' else None
     calls=bb_environment_fake_cli(c,monkeypatch,env,fresh_threads=fresh,response=response)
-    monkeypatch.setattr(c.m,'linked_context',lambda:ctx)
+    monkeypatch.setattr(c.m,'linked_context',lambda **kw:ctx)
     assert c.m.bb_environment_main(['--execute','--json','--state-dir',str(c.root/'state')])==(1 if fault=='bad_response' else 0)
     row=json.loads(capsys.readouterr().out)['items'][0];mutations=[x for x in calls if x[1:3]==['environment','cleanup']]
     if fault in ('cleanup_refused','async_pending','bad_response'):
@@ -2989,7 +2990,7 @@ def test_environment_cleanup_rebinds_and_reports_owner_refusal(case,monkeypatch,
 
 def test_environment_sweep_incomplete_inventory_does_not_mutate(case,monkeypatch,capsys):
     c=case;calls=bb_environment_fake_cli(c,monkeypatch,bb_old_environment(c,True),threads={})
-    assert c.m.bb_environment_main(['--execute','--json','--state-dir',str(c.root/'state')])==1
+    assert c.m.bb_environment_main(['--execute','--json','--state-dir',str(c.root/'state')])==3
     report=json.loads(capsys.readouterr().out);assert not report['complete']
     assert not any(x[1:3]==['environment','cleanup'] for x in calls)
 
@@ -3061,7 +3062,7 @@ def bound_test_cli(c,packaged_node=False):
         runtime=package/'bin/node';runtime.parent.mkdir(parents=True)
         implementation+='cli=Path(a.pop(0)).resolve()\n'
     else:runtime=cli
-    implementation+='if os.environ.get("CLI_TEST_LOG"):\n with open(os.environ["CLI_TEST_LOG"],"a") as f:f.write(json.dumps({"cli":str(cli),"args":a})+"\\n")\nif "--help" in a:print("--include-archived --include-hidden --json --all")\nelif a[:2]==["machine","list"]:print(json.dumps([{"id":"local","machineProviderId":None,"status":"connected","type":"persistent"}]))\nelif a[:2]==["environment","list"]:print(json.dumps([{"id":"old","status":"destroyed","createdAt":1,"updatedAt":1}]))\nelse:print("[]")\n'
+    implementation+='if os.environ.get("CLI_TEST_LOG"):\n with open(os.environ["CLI_TEST_LOG"],"a") as f:f.write(json.dumps({"cli":str(cli),"args":a})+"\\n")\nif "--help" in a:print("--include-archived --include-hidden --json --all")\nelif a[:2]==["machine","list"]:print(json.dumps([{"id":"local","machineProviderId":None,"status":"connected","type":"persistent"}]))\nelif a[:2]==["environment","list"]:print(json.dumps([{"id":"old","status":"destroyed","createdAt":1,"updatedAt":1}]))\nelif a[:2]==["thread","count"]:print(json.dumps({"total":0}))\nelse:print("[]")\n'
     runtime.write_text(implementation);runtime.chmod(0o755);cli.chmod(0o755);return cli
 
 
@@ -3827,9 +3828,9 @@ def test_dirty_guard_never_releases_live_owner_evidence(case, monkeypatch, bound
     c = case
     path = str(c.repo)
     projects = [{'sources': [{'path': path}]}] if boundary == 'project-source' else []
-    environments = [{'status': 'ready', 'path': path}] if boundary == 'undestroyed-environment' else []
+    environments = [{'id': 'e', 'status': 'ready', 'path': path}] if boundary == 'undestroyed-environment' else []
     monkeypatch.setattr(c.m, 'command', lambda args: SimpleNamespace(
-        stdout=json.dumps(projects if args[1] == 'project' else environments)))
+        stdout=json.dumps({'project': projects, 'environment': environments, 'thread': []}[args[1]])))
     def processes(anchors):
         if boundary == 'process':
             c.m.anchor(anchors, path, 'process 123 cwd')
@@ -4084,3 +4085,75 @@ def test_bundle_excludes_owner_cache_but_not_temporary_test_repo(case, monkeypat
         with pytest.raises(c.m.ws.Keep, match='tool-managed cache'):
             c.m.bundle_scope_guard(str(c.root / relative))
     c.m.bundle_scope_guard('/data/system-tmp/gittest')
+
+
+def test_bb_inventory_short_but_well_formed_blocks_environment_and_linked_execution(case, monkeypatch, capsys):
+    c = case
+    target = linked(c)
+    omitted = dict(bb_archived_thread('env-missing'), archivedAt=None)
+    env = bb_old_environment(c)
+    calls = []
+    # The owner catalogue reports only an old row; the independent thread
+    # list proves that the environment page did not cover an active thread.
+    raw = c.m.command
+    monkeypatch.setattr(c.m, 'verify_thread_count', lambda _: None)
+    def respond(args, **kw):
+        if args[0] != 'bb':
+            return raw(args, **kw)
+        calls.append(args)
+        data = {'project': [{'sources': [{'path': str(c.repo)}]}],
+                'machine': [{'id': 'host-local', 'machineProviderId': None,
+                             'status': 'connected', 'type': 'persistent'}],
+                'environment': [env], 'thread': [omitted]}[args[1]]
+        return SimpleNamespace(stdout=json.dumps(data))
+    monkeypatch.setattr(c.m, 'command', respond)
+    flags = ['--execute', '--json', '--state-dir', str(c.root / 'state')]
+    assert c.m.bb_environment_main(flags) == 3
+    report = json.loads(capsys.readouterr().out)
+    assert not report['complete'] and '1 unarchived environment IDs missing: env-missing' in report['error']
+    assert c.m.linked_main(flags) == 3
+    report = json.loads(capsys.readouterr().out)
+    assert not report['complete'] and 'env-missing' in report['error']
+    assert not any('cleanup' in call for call in calls)
+    assert target.is_dir()
+
+
+def test_bb_census_paginates_and_rejects_repeated_pages(case, monkeypatch):
+    c = case
+    monkeypatch.setattr(c.m, 'BB_PAGE', 2)
+    environments = [{'id': k, 'status': 'ready'} for k in ('old-1', 'old-2', 'env-new')]
+    repeat = False
+    def respond(args):
+        offset = int(args[args.index('--offset') + 1])
+        if args[1] == 'thread':
+            result = [] if offset else [dict(bb_archived_thread('env-new'), archivedAt=None)]
+        else:
+            if repeat:
+                offset = 0
+            result = environments[offset:offset + 2]
+        return SimpleNamespace(stdout=json.dumps(result))
+    monkeypatch.setattr(c.m, 'command', respond)
+    assert c.m.bb_census()[0] == environments
+    repeat = True
+    with pytest.raises(c.m.BBInventoryIncomplete, match='repeated record'):
+        c.m.bb_census()
+
+
+def test_linked_bb_path_uses_thread_id_even_after_environment_rebind(case, monkeypatch):
+    c = case
+    root = c.root / 'bb-worktrees'
+    monkeypatch.setattr(c.m, 'bb_worktree_roots', lambda: {str(root)})
+    target = root / 'thr_original-12' / 'checkout'
+    shell('git', 'worktree', 'add', '-qb', 'work', str(target), cwd=c.repo)
+    age(c.root)
+    reg = linked_row(c, target)
+    thread = dict(bb_archived_thread('replacement'), id='thr_original', archivedAt=None)
+    ctx = dict(linked_empty_context(c), bb_threads={thread['id']: thread}, bb_paths={str(target)})
+    row = c.m.linked_plan(reg, ctx)
+    assert row['action'] == 'keep' and 'unarchived thread: thr_original' in row['reason']
+    thread['archivedAt'] = OLD * 1000
+    assert c.m.linked_plan(reg, ctx)['action'] == 'remove'
+    live_thread = dict(thread, archivedAt=None)
+    monkeypatch.setattr(c.m, 'bb_list', lambda *a, **kw: [live_thread])
+    with pytest.raises(c.m.ws.Keep, match='unarchived thread'):
+        c.m.bb_worktree_guard(str(target), ctx, live=True)

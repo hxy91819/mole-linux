@@ -1925,10 +1925,10 @@ def project_url_identities(value, sources):
 
 def bb_anchors(anchors, environments_values=None):
     projects = json.loads(command(['bb', 'project', 'list', '--json']).stdout)
-    environments = json.loads(command(['bb', 'environment', 'list', '--json']).stdout)
-    if not isinstance(projects, list) or not isinstance(environments, list):
-        raise ws.ScanIncomplete('BB inventory incomplete')
-    environment_rows = bb_environment_inventory(environments)
+    environments, threads = bb_census()
+    if not isinstance(projects, list):
+        raise ws.ScanIncomplete('BB project inventory incomplete')
+    environment_rows = bb_environment_inventory(environments, threads)
     protected_ids = {row['id'] for row in environment_rows if row['protects']}
     for project in projects:
         if not isinstance(project.get('sources'), list):
@@ -2438,9 +2438,9 @@ def dirty_origin(path):
 
 def dirty_live_guard(path):
     projects = json.loads(command(['bb', 'project', 'list', '--json']).stdout)
-    environments = json.loads(command(['bb', 'environment', 'list', '--json']).stdout)
-    if not isinstance(projects, list) or not isinstance(environments, list):
-        raise ws.Keep('dirty archive BB inventory unknown')
+    environments, _ = bb_census()
+    if not isinstance(projects, list):
+        raise ws.Keep('dirty archive BB project inventory unknown')
     for project in projects:
         for item in project['sources']:
             if item.get('path') and inside(canonical(item['path']), path):
@@ -2612,6 +2612,8 @@ def local_state(path, kind, inventory, anchors, refs, live_parents=False):
         raise ws.Keep('symlink or nonphysical directory')
     if os.path.ismount(path):
         raise ws.Keep('filesystem root or mount point')
+    if any(inside(path, root) or inside(root, path) for root in bb_worktree_roots()):
+        raise ws.Keep('BB owner-managed worktree storage; use registered linked policy')
     if inside(path, BUNDLE_ROOT) or inside(BUNDLE_ROOT, path):
         raise ws.Keep('local Git bundle archive storage')
     parent_states = {} if live_parents else inventory.get('parent_git_states', {})
@@ -3554,6 +3556,101 @@ def scope_dirty_batch(rows, dirty_only):
             row.update(action='keep', reason='outside reviewed dirty archive batch')
 
 
+class BBInventoryIncomplete(ws.ScanIncomplete):
+    """Missing owner evidence must prevent removal for the whole worker."""
+
+
+BB_PAGE = 2000
+
+
+def bb_list(kind, *filters, required=()):
+    """BB 0.51 defaults to 200 oldest environments or 200 threads."""
+    records = {}
+    try:
+        while True:
+            page = json.loads(command(['bb', kind, 'list', *filters, '--limit', str(BB_PAGE),
+                                       '--offset', str(len(records)), '--json']).stdout)
+            if not isinstance(page, list) or len(page) > BB_PAGE:
+                raise ValueError('invalid page')
+            for row in page:
+                if (not isinstance(row, dict) or not isinstance(row.get('id'), str) or not row['id']
+                        or row['id'] in records or any(key not in row for key in required)):
+                    raise ValueError('invalid, incomplete or repeated record')
+                records[row['id']] = row
+            if len(page) < BB_PAGE:
+                return list(records.values())
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, ws.ScanIncomplete) as exc:
+        raise BBInventoryIncomplete(f'BB {kind} inventory incomplete at offset {len(records)}: {exc}') from exc
+
+
+def verify_thread_count(threads):
+    # `thread count` independently counts visible nonarchived threads.
+    try:
+        count = json.loads(command(['bb', 'thread', 'count', '--json']).stdout)['total']
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        raise BBInventoryIncomplete(f'BB thread count unavailable: {exc}') from exc
+    visible = sum(t['archivedAt'] is None and t.get('visibility') != 'hidden' for t in threads)
+    if type(count) is not int or visible < count:
+        raise BBInventoryIncomplete(f'BB thread inventory incomplete: listed {visible} visible unarchived; count={count}')
+
+
+def bb_census(environments=None):
+    # Compare the independent thread inventory with environment IDs; a short
+    # but well-formed environment page must not turn missing IDs into orphans.
+    threads = bb_list('thread', '--include-archived', '--include-hidden',
+                      required=('environmentId', 'archivedAt'))
+    verify_thread_count(threads)
+    environments = bb_list('environment', required=('status',)) if environments is None else environments
+    env_ids = {env['id'] for env in environments}
+    missing = sorted({t['environmentId'] for t in threads
+                      if t['archivedAt'] is None and t['environmentId']} - env_ids)
+    if missing:
+        raise BBInventoryIncomplete(f'BB environment inventory incomplete: {len(environments)} listed, '
+                                    f'{len(missing)} unarchived environment IDs missing: {", ".join(missing[:5])}')
+    return environments, threads
+
+
+def bb_worktree_roots():
+    suffix = 'plugins/environment-git-worktree/host-data/worktrees'
+    home = Path.home() / '.bb'
+    data = Path(os.environ.get('BB_DATA_DIR') or home)
+    return {canonical(str(base / suffix)) for base in (home, data)}
+
+
+def bb_worktree_owner(path):
+    for root in bb_worktree_roots():
+        if inside(path, root):
+            instance = Path(path).relative_to(root).parts
+            match = re.fullmatch(r'(thr_[a-z0-9_-]+)-[0-9]+', instance[0]) if instance else None
+            return root, match[1] if match else None
+    return None, None
+
+
+def bb_worktree_guard(path, context=None, *, live=False):
+    root, owner = bb_worktree_owner(path)
+    if not root:
+        return
+    if not owner:
+        raise ws.Keep('BB worktree thread identity unknown')
+    if live or context is None:
+        # This point query is independent of the environment census and works
+        # even when the thread now refers to a replacement BB environment.
+        owners = bb_list('thread', '--thread', owner, '--include-archived', '--include-hidden',
+                         required=('environmentId', 'archivedAt'))
+        thread = owners[0] if len(owners) == 1 and owners[0]['id'] == owner else None
+    else:
+        thread = context.get('bb_threads', {}).get(owner)
+    if thread is None:
+        raise ws.Keep('BB worktree thread archival state unknown: ' + owner)
+    archived = thread['archivedAt']
+    if archived is None:
+        raise ws.Keep('BB worktree belongs to unarchived thread: ' + owner)
+    if type(archived) not in (int, float) or not 0 < archived <= time.time() * 1000:
+        raise ws.Keep('BB worktree thread archive timestamp unknown: ' + owner)
+    if context is not None and not any(inside(path, env) for env in context.get('bb_paths', ())):
+        raise ws.Keep('BB worktree environment absent from inventory: ' + owner)
+
+
 def bb_environment_classify(env, threads, now=None):
     """Archived is a lifecycle fact, never inferred from an idle runtime."""
     now = time.time() if now is None else now
@@ -3597,16 +3694,13 @@ def bb_environment_classify(env, threads, now=None):
 
 
 def bb_environment_inventory(environments=None, threads=None):
-    if environments is None:
-        environments = json.loads(command(['bb', 'environment', 'list', '--json']).stdout)
-    if not isinstance(environments, list) or any(not isinstance(e, dict) or not e.get('id') for e in environments):
-        raise ws.ScanIncomplete('BB environment inventory incomplete')
-    # Older/incomplete records already remain protected, without inventing age.
     if threads is None:
-        threads = (json.loads(command(['bb', 'thread', 'list', '--include-archived', '--include-hidden', '--json']).stdout)
-                   if any(e.get('createdAt') and e.get('updatedAt') for e in environments) else [])
-    if not isinstance(threads, list) or any(not isinstance(t, dict) or not t.get('id') or 'environmentId' not in t for t in threads):
-        raise ws.ScanIncomplete('BB thread inventory incomplete')
+        environments, threads = bb_census(environments)
+    if not isinstance(environments, list) or any(not isinstance(e, dict) or not e.get('id') for e in environments):
+        raise BBInventoryIncomplete('BB environment inventory incomplete')
+    if not isinstance(threads, list) or any(not isinstance(t, dict) or not t.get('id')
+                                           or not {'environmentId', 'archivedAt'} <= t.keys() for t in threads):
+        raise BBInventoryIncomplete('BB thread inventory incomplete')
     grouped = {}
     for thread in threads:
         grouped.setdefault(thread['environmentId'], []).append(thread)
@@ -3666,7 +3760,7 @@ def bb_environment_main(argv=None):
     stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
     os.makedirs(args.state_dir, mode=0o700, exist_ok=True)
     output = Path(args.state_dir, f'bb-environment-sweep-{stamp}.json'); log = output.with_suffix('.jsonl')
-    rows, error, failures, host = [], None, [], None
+    rows, error, failures, host, inventory_failed, census_info = [], None, [], None, False, None
     with open(Path(args.state_dir, 'git-tree-sweep.lock'), 'a') as lock:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -3674,8 +3768,11 @@ def bb_environment_main(argv=None):
         persist(log, {'event':'start','timestamp':stamp,'mode':'execute' if args.execute else 'dry-run','bb_cli':os.environ.get('BB_CLI')})
         try:
             host = bb_local_host()
-            environments = json.loads(command(['bb','environment','list','--json']).stdout)
-            rows = [dict(row, action='keep') for row in bb_environment_inventory(environments)]
+            environments, threads = bb_census()
+            rows = [dict(row, action='keep') for row in bb_environment_inventory(environments, threads)]
+            census_info = {'environments': len(environments), 'threads': len(threads),
+                           'unarchived_threads': sum(t['archivedAt'] is None for t in threads)}
+            context = None
             for row in rows:
                 checkpoint()
                 row['action'] = 'keep'
@@ -3688,14 +3785,20 @@ def bb_environment_main(argv=None):
                 try:
                     if not row['path'] or not row['path'].startswith('/'):
                         raise ws.Keep('provider path unknown')
-                    bb_provider_workspace_idle(row, linked_context())
+                    if context is None:
+                        context = linked_context(census=(environments, threads))
+                    bb_worktree_guard(canonical(row['path']), context)
+                    bb_provider_workspace_idle(row, context)
                     if not args.execute: continue
                     env = json.loads(command(['bb','environment','show',row['id'],'--json']).stdout)
-                    threads = json.loads(command(['bb','thread','list','--environment',row['id'],'--include-archived','--include-hidden','--json']).stdout)
-                    fresh = bb_environment_inventory([env], threads)[0]
+                    scoped_threads = bb_list('thread', '--environment', row['id'], '--include-archived', '--include-hidden',
+                                             required=('environmentId', 'archivedAt'))
+                    fresh = bb_environment_inventory([env], scoped_threads)[0]
                     if not fresh['abandoned'] or fresh['protects'] or any(fresh[key] != row[key] for key in ('path','host_id','provider','managed')):
                         raise ws.Keep('BB environment evidence changed')
-                    bb_provider_workspace_idle(fresh, linked_context())
+                    fresh_context = linked_context()
+                    bb_provider_workspace_idle(fresh, fresh_context)
+                    bb_worktree_guard(canonical(fresh['path']), fresh_context, live=True)
                     persist(log, dict(row,event='cleanup_intent'))
                     out = command(['bb','environment','cleanup',row['id'],'--json'],check=False)
                     reply = json.loads(out.stdout)
@@ -3711,36 +3814,40 @@ def bb_environment_main(argv=None):
                         if observed.get('id') != row['id'] or observed.get('status') not in ('provisioning','ready','error','destroyed'):
                             raise ws.ScanIncomplete('BB cleanup observation unknown')
                         row.update(result='destroyed' if observed.get('status')=='destroyed' or (observed.get('lifecycle') or {}).get('phase')=='destroyed' else 'cleanup requested; pending', observed=observed)
+                except BBInventoryIncomplete:
+                    raise
                 except ws.Keep as exc:
                     row.update(result='kept', cleanup_error=ws.failure_text(exc))
                 except Exception as exc:
                     row.update(result='failed', cleanup_error=ws.failure_text(exc))
                     failures.append(row['id'] + ': ' + row['cleanup_error'])
                 persist(log,row)
-        except Exception as exc: error = ws.failure_text(exc)
+        except Exception as exc:
+            inventory_failed = isinstance(exc, BBInventoryIncomplete)
+            error = ws.failure_text(exc)
         error = error or ('; '.join(failures) if failures else None)
         if time.monotonic() >= DEADLINE: error = error or 'time budget reached'
         retention_items = []
         retention = environment_retention(rows, host, report_items=retention_items) if host is not None else retention_ranking([])
         report = dict(schema_version=1, policy='bb-environments', bb_cli=os.environ.get('BB_CLI'), mode='execute' if args.execute else 'dry-run',
-                      timestamp=stamp,invocation_id=os.environ.get('INVOCATION_ID'),complete=not bool(error),error=error,failures=failures,items=rows,
+                      timestamp=stamp,invocation_id=os.environ.get('INVOCATION_ID'),complete=not bool(error),error=error,bb_inventory=census_info,failures=failures,items=rows,
                       summary={'retention': retention}, retention_items=retention_items,
                       timings={'total_seconds':round(time.monotonic()-started,3)},output=str(output))
         with open(output,'w',opener=lambda p,flags:os.open(p,flags,0o600)) as handle: json.dump(report,handle,ensure_ascii=True,indent=2)
         for row in rows: persist(log,row)
         persist(log, {'event': 'finish', 'complete': report['complete'], 'summary': report['summary']})
         print(json.dumps(report if args.json else {key:report[key] for key in ('policy','mode','complete','error','timings','summary','output')}))
-        return 1 if error else 0
+        return 3 if inventory_failed else 1 if error else 0
 
 
-def linked_context(proc='/proc'):
+def linked_context(proc='/proc', *, census=None):
     """Only BB environments and live process cwd belong to the linked policy."""
     projects = json.loads(command(['bb', 'project', 'list', '--json']).stdout)
-    environments = json.loads(command(['bb', 'environment', 'list', '--json']).stdout)
-    if not isinstance(projects, list) or not isinstance(environments, list):
-        raise ws.ScanIncomplete('BB linked inventory incomplete')
-    protected_ids = {row['id'] for row in bb_environment_inventory(environments) if row['protects']}
-    sources, reserved, cwds, cwd_identities = set(), {}, {}, {}
+    environments, threads = bb_census() if census is None else census
+    if not isinstance(projects, list):
+        raise ws.ScanIncomplete('BB linked project inventory incomplete')
+    protected_ids = {row['id'] for row in bb_environment_inventory(environments, threads) if row['protects']}
+    sources, reserved, cwds, cwd_identities, bb_paths = set(), {}, {}, {}, set()
     for project in projects:
         if not isinstance(project.get('sources'), list):
             raise ws.ScanIncomplete('BB project sources unknown')
@@ -3749,6 +3856,7 @@ def linked_context(proc='/proc'):
         path = env.get('path') or ((env.get('environmentProviderSelection') or {}).get('inputs') or {}).get('path')
         if path:
             sources.add(path)
+            bb_paths.add(canonical(path))
         if env['id'] not in protected_ids:
             continue
         if not path and env.get('status') == 'error' and not env.get('environmentProviderInstanceKey'):
@@ -3791,7 +3899,10 @@ def linked_context(proc='/proc'):
             continue
         except (OSError, ValueError, IndexError) as exc:
             raise ws.ScanIncomplete(f'linked cwd scan incomplete: {pid}') from exc
-    return {'sources': sorted(sources), 'environments': reserved, 'cwds': cwds, 'cwd_identities': cwd_identities}
+    return {'sources': sorted(sources), 'environments': reserved, 'cwds': cwds, 'cwd_identities': cwd_identities,
+            'bb_threads': {row['id']: row for row in threads}, 'bb_paths': bb_paths,
+            'bb_inventory': {'environments': len(environments), 'threads': len(threads),
+                             'unarchived_threads': sum(t['archivedAt'] is None for t in threads)}}
 
 
 def linked_known_sources(state_dir, context):
@@ -3886,6 +3997,7 @@ def linked_inventory(sources):
 
 def linked_state(registration, context, *, inventoried=False):
     path, main = registration['path'], registration['main']
+    bb_worktree_guard(path, context)
     if inside(path, BUNDLE_ROOT) or inside(BUNDLE_ROOT, path):
         raise ws.Keep('local Git bundle archive storage')
     if inventoried:
@@ -4115,10 +4227,13 @@ def linked_execute(rows, log, stamp):
                 if [actual.st_dev, actual.st_ino] != row['identity']:
                     raise ws.Keep('directory identity changed')
                 check_existing_bundle_copy(row)
+                bb_worktree_guard(row['path'], context, live=True)
                 checkpoint()
                 source_git(row['main'], 'worktree', 'remove', *(['--force'] if trees and not bundle else []),
                            '--', current['registered_path'])
             row['result'] = 'removed'
+        except BBInventoryIncomplete:
+            raise
         except Exception as exc:
             row.update(result='kept', reason=ws.failure_text(exc))
         persist(log, row)
@@ -4148,7 +4263,8 @@ def linked_main(argv=None):
         except BlockingIOError:
             print('Git sweep busy; skipped'); return 0
         persist(log, {'event':'start','timestamp':stamp,'mode':'execute' if args.execute else 'dry-run','policy':'linked','bb_cli':os.environ.get('BB_CLI')})
-        rows, mains, failures, error, indexed, comparison, prunes = [], {}, [], None, None, None, []
+        rows, mains, failures, error, indexed, comparison, prunes, context = [], {}, [], None, None, None, [], {}
+        inventory_failed = False
         try:
             context = linked_context(); sources, indexed = linked_known_sources(args.state_dir, context)
             mains, failures = linked_inventory(sources)
@@ -4195,17 +4311,19 @@ def linked_main(argv=None):
                         prunes.append(entry); persist(log,dict(entry,event='prune'))
             measure([row for row in rows if row['action'] == 'keep'],
                     max(0, min(120, DEADLINE - time.monotonic() - 2)))
-        except Exception as exc: error = ws.failure_text(exc)
+        except Exception as exc:
+            inventory_failed = isinstance(exc, BBInventoryIncomplete)
+            error = ws.failure_text(exc)
         if time.monotonic() >= DEADLINE: error = error or 'time budget reached'
         report = {'schema_version':3,'policy':'linked','mode':'execute' if args.execute else 'dry-run','timestamp':stamp,'bb_cli':os.environ.get('BB_CLI'),
                   'invocation_id':os.environ.get('INVOCATION_ID'),'complete':not bool(error),'error':error,'indexed_discovery':indexed,'mains':sorted(mains),
-                  'unresolved_mains':failures,'items':rows,'prunes':prunes,'reviewed_comparison':comparison,
+                  'unresolved_mains':failures,'bb_inventory':context.get('bb_inventory'),'items':rows,'prunes':prunes,'reviewed_comparison':comparison,
                   'timings':{'total_seconds':round(time.monotonic()-started,3)},'summary':summarize(rows),'output':str(output)}
         with open(output,'w',opener=lambda p,flags:os.open(p,flags,0o600)) as handle: json.dump(report,handle,ensure_ascii=True,indent=2)
         for row in rows: persist(log,row)
         persist(log, {'event': 'finish', 'complete': report['complete'], 'summary': report['summary']})
         print(json.dumps(report if args.json else {key:report[key] for key in ('policy','mode','complete','error','timings','summary','output')}))
-        return 1 if error else 0
+        return 3 if inventory_failed else 1 if error else 0
 
 
 def main(argv=None):

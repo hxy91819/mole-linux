@@ -1,5 +1,10 @@
 # DevCloud 存储清理规则
 
+BB Git worktree 环境以 BB 为 owner。环境与线程清单必须显式翻页，并用独立线程总数及未归档线程引用的环境 ID
+核验完整性。清单异常必须报告并停止本轮删除；不能把缺失记录当成无线程。位于 BB worktree 环境根的路径按
+provider 实例目录解析线程 ID；只要原线程仍未归档，即使它已切到其他环境，原路径也保留。无法确认线程归档
+或环境归属时保留，交 BB owner 核对；独立 clone 清理不处理该 provider 存储。
+
 本机存储调查沉淀的持久规则，按目标分组，是磁盘侧分类与清理的唯一规则源。
 设计原因、布局、决策和踩坑记录见
 [DEVCLOUD_STORAGE_DESIGN](../../../../docs/DEVCLOUD_STORAGE_DESIGN.md)；

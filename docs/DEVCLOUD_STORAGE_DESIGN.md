@@ -604,6 +604,13 @@ Cursor Agent 每次更新留下一整份约 538 MiB 的下载载荷；pnpm 会�
 pnpm 按真实根去重，走各格式匹配的 owner prune，
 预演只报占用和可执行性，不能预测释放量；实际以分项 `du` 差值和文件系统可用量变化分别记录。
 
+### BB 环境清单分页（2026-12-12）
+
+BB 0.51 的环境列表默认只返回最旧的 200 条，线程列表也有默认页长。旧清理把列表首
+页当完整清单，漏掉未归档线程的环境保护。环境与线程读取都显式分页，以独立线程计数和未归档线程的
+环境 ID 核验，缺项即报告并停止删除。BB provider 路径还按实例目录解析原线程，删除前重新使用
+BB 的单线程查询核对归档状态，覆盖线程已改绑到其他环境的情况。仅靠 Git 已推送及闲置时间不证明归档。
+
 ## Linux DevCloud Audit Ledger
 
 After every storage investigation, append the run details to `storage-audit.log`, a
