@@ -55,6 +55,7 @@ DEADLINE = float('inf')
 LIVE = {}
 LIVE_LOCK = threading.Lock()
 EXECUTION = threading.local()
+
 CLONE_RECHECK_SECONDS = 120
 
 
@@ -2733,6 +2734,12 @@ def bundle_scope_guard(path):
     if any(re.search(r'(?:^|[-_.])backups?(?:$|[-_.])', part, re.I) or
            part == 'snapshots' or re.fullmatch(r'\.Trash(?:-\d+)?', part) for part in parts):
         raise ws.Keep('local bundle excludes backup, snapshot or Trash storage')
+    home = Path.home()
+    cache = Path(os.environ.get('XDG_CACHE_HOME') or home / '.cache')
+    for root in (cache / 'code-issue-review', cache / 'lightx-review',
+                 home / '.agentflow/knowledge-cache', home / '.bmad/cache/external-modules'):
+        if inside(path, canonical(str(root))):
+            raise ws.Keep('local bundle excludes tool-managed cache storage')
     pairs = zip(parts, parts[1:])
     if any((a, b) in {('.tmp', 'plugins'), ('plugins', 'marketplaces')} or
            (re.fullmatch(r'git-v\d+', a) and b == 'checkouts') for a, b in pairs):
@@ -2818,15 +2825,37 @@ def check_existing_bundle_copy(row):
         raise ws.Keep('retained repository archive refs changed')
 
 
+def bounded_bundle_copy(row, heads, key, verify, run):
+    global DEADLINE
+    prior = DEADLINE
+    # Reuse is an optimization. Leave most of the per-tree budget for the
+    # normal archive when the catalog contains no cheap proof.
+    DEADLINE = min(prior, time.monotonic() + 3)
+    try:
+        with execution_step('bundle_reuse_lookup'):
+            return bundle_copy(row, heads, key, verify, run)
+    except (subprocess.TimeoutExpired, ws.ScanIncomplete):
+        return None
+    finally:
+        DEADLINE = prior
+
+
 def bundle_copy(row, heads, key, verify, run):
     required = set(heads.values())
     path = row['path']
     # Rank exact coverage first, but also try donors with different ref names
     # or newer tips. Each possible donor is unpacked in an empty repository.
     catalog = sorted(bundle_catalog(), key=lambda entry: -len(required & set(entry[1].values())))
+    nonexact = {sha for _, refs in catalog if not required <= set(refs.values())
+                for sha in refs.values()}
+    present = set(run(path, 'cat-file', '--batch-check=%(objectname)',
+                      input_text=''.join(sha + '\n' for sha in sorted(nonexact))).splitlines()) if nonexact else set()
     for bundle, expected in catalog:
         try:
             checkpoint()
+            tips = set(expected.values())
+            if not required <= tips and not tips <= present:
+                continue
             # Cheap reachability proof from local history avoids unpacking
             # unrelated archives. If history is missing, an exact tip still
             # qualifies; other unprovable candidates use normal archiving.
@@ -2959,7 +2988,7 @@ def archive_bundle(row, log):
                     raise ws.Keep('existing bundle receipt disagrees with current evidence')
                 target = bundle
             else:
-                copy = bundle_copy(row, heads, key, verify, run)
+                copy = bounded_bundle_copy(row, heads, key, verify, run)
                 if copy:
                     record.pop('bundle')
                     record['existing_copy'] = copy
@@ -3274,13 +3303,31 @@ def run_clone_bundle(row, log, budget_end):
         DEADLINE = prior
 
 
+def previous_bundle_deferrals(log):
+    directory = Path(log).parent
+    for path in sorted(directory.glob('git-tree-sweep-*.json'), reverse=True):
+        try:
+            report = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if report.get('mode') != 'execute' or not report.get('complete'):
+            continue
+        return {row['path']: 2 if row.get('execution_started_at') else 1
+                for row in report['items'] if 'bundle_objects' in row and row.get('deferred')}
+    return {}
+
+
 def execute(rows, inventory, anchors, refs, roots, excluded, stamp, log):
     global DEADLINE
     round_deadline = DEADLINE
     execution_end = round_deadline - BUNDLE_RESERVE
     bundle_end = None
-    # Ordinary cleanup should not wait behind the bundle backlog.
-    for row in sorted(rows, key=lambda row: 'bundle_objects' in row):
+    previous = previous_bundle_deferrals(log)
+    # Let the unstarted tail go first, then retry timed-out trees. A large
+    # tree that always times out must not keep the same peers behind it.
+    def order(row):
+        return (previous.get(row['path'], 3) if 'bundle_objects' in row else 0)
+    for row in sorted(rows, key=order):
         if row['action'] == 'keep':
             continue
         started = time.monotonic()

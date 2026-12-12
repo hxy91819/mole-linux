@@ -4037,3 +4037,50 @@ def test_bundle_reuses_verified_reachable_copy_and_restores(case, monkeypatch, m
     recovery.mkdir()
     shell('sh', '-c', rec['restore'], cwd=recovery)
     assert shell('git', 'rev-parse', 'refs/heads/restored', cwd=recovery / 'recovered') == heads['refs/heads/restored']
+
+
+def test_bundle_reuse_timeout_falls_back_to_verified_archive(case, monkeypatch):
+    c = case
+    root = c.root / 'archives'
+    monkeypatch.setattr(c.m, 'BUNDLE_ROOT', str(root))
+    monkeypatch.setattr(c.m, 'dirty_live_guard', lambda _: None)
+    def timeout(*args):
+        raise subprocess.TimeoutExpired('git cat-file', 3)
+    monkeypatch.setattr(c.m, 'bundle_copy', timeout)
+    head = shell('git', 'rev-parse', 'HEAD', cwd=c.repo)
+    row = dict(path=str(c.repo), head=head, bundle_objects={})
+    c.m.archive_bundle(row, c.root / 'events')
+    bundle = row['bundle_archive']['bundle']
+    assert 'refs/devcloud-bundle/head' in shell('git', 'bundle', 'list-heads', bundle)
+    assert 'existing_copy' not in row['bundle_archive']
+
+
+def test_clone_retries_unstarted_deferrals_before_timed_out_and_new(case, monkeypatch):
+    c = case
+    log = c.root / 'events'
+    base = dict(type='clone', action='archive+remove', bytes=4096,
+                objects={}, identity=[1, 2], archive_objects={}, bundle_objects={})
+    rows = [dict(base, path=name) for name in ('new', 'slow', 'tail')]
+    (c.root / 'git-tree-sweep-prior.json').write_text(json.dumps(dict(
+        mode='execute', complete=True, items=[
+            dict(rows[1], deferred='bundle', execution_started_at='earlier'),
+            dict(rows[2], deferred='bundle'),
+        ])))
+    by_path = {row['path']: row for row in rows}
+    monkeypatch.setattr(c.m, 'plan', lambda path, *a, **kw: dict(by_path[path]))
+    attempted = []
+    monkeypatch.setattr(c.m, 'archive_bundle', lambda row, log: attempted.append(row['path']))
+    monkeypatch.setattr(c.m, 'remove', lambda *a, **kw: None)
+    c.m.execute(rows, {}, {}, {}, [], set(), 'test', log)
+    assert attempted == ['tail', 'slow', 'new']
+
+
+def test_bundle_excludes_owner_cache_but_not_temporary_test_repo(case, monkeypatch):
+    c = case
+    monkeypatch.setattr(c.m.Path, 'home', lambda: c.root)
+    monkeypatch.delenv('XDG_CACHE_HOME', raising=False)
+    for relative in ('.cache/code-issue-review/openclaw', '.cache/lightx-review/openclaw',
+                     '.agentflow/knowledge-cache/kb-git-123', '.bmad/cache/external-modules/cis'):
+        with pytest.raises(c.m.ws.Keep, match='tool-managed cache'):
+            c.m.bundle_scope_guard(str(c.root / relative))
+    c.m.bundle_scope_guard('/data/system-tmp/gittest')
