@@ -90,7 +90,7 @@ def schedule(runs, now):
 def task_probe(key, task_id, project=PROJECT):
     return {'show': attempt(lambda: bb_json('automation', 'show', task_id, '--project', project, '--json')),
             'runs': [] if key == 'retired' else bb_json('automation', 'runs', task_id, '--project',
-                                                        project, '--limit', '200' if key in ('docker', 'brake', 'go', 'pnpm') else '30',
+                                                        project, '--limit', '200' if key in ('docker', 'brake', 'go', 'pnpm', 'git') else '30',
                                                         '--json')['runs']}
 
 
@@ -180,19 +180,30 @@ def tmp_probe(now, log=TMP_LOG, stderr_log=TMP_STDERR):
     return {'summaries': summaries, 'failed': failed, 'stderr': stderr}
 
 
+def git_launches(runs, now):
+    launches = {}
+    for run in runs:
+        start = run.get('startedAt') or run.get('scheduledFor')
+        if (run.get('trigger') not in ('schedule', 'manual') or run.get('status') != 'succeeded'
+                or not start or start > now.timestamp() * 1000):
+            continue
+        # BB records the brake dispatch as a manual run of this automation.
+        # Require the execute launcher receipt, not merely a successful BB tick.
+        output = run.get('output') or ''
+        match = re.search(r'invocation ID: ([0-9a-f]{32})\b', output)
+        if match and 'Git tree execute launched;' in output:
+            launches[match[1]] = {'start': start, 'evidence': task_cmd('git', run)}
+    return launches
+
+
 def git_probe(task, now):
     snap = immutable_script(task, 'git_tree_sweep_run.sh')
     run = proc(['/usr/bin/python3', '-I', str(snap / 'daily_git_cleanup_check.py')], 120)
     check = json.loads(run.stdout)
-    runs = schedule(task['runs'], now)
     service = command(['systemctl', 'show', 'devcloud-git-tree-sweep.service', '-p', 'ActiveState', '-p', 'Result', '-p', 'InvocationID'])
     active_inv = re.search(r'(?m)^InvocationID=([0-9a-f]{32})$', service)
-    invocations = {}
-    for record in runs:
-        found = re.search(r'invocation ID: ([0-9a-f]{32})', record.get('output') or '')
-        if found:
-            invocations[found[1]] = record['scheduledFor']
-    current = slot(now, 6, 30)
+    launches = git_launches(task['runs'], now)
+    current = now.replace(hour=0, minute=0, second=0, microsecond=0)
     stages = []
     for stage, (prefix, _, _) in STAGES.items():
         for path in sorted(STATE.glob(f'{prefix}-????????T??????Z.jsonl'), reverse=True):
@@ -205,11 +216,11 @@ def git_probe(task, now):
             report_path = path.with_suffix('.json')
             report = read(report_path) if report_path.is_file() else None
             inv = (report or {}).get('invocation_id') or start.get('invocation_id')
-            if inv not in invocations:
+            if inv not in launches:
                 # Old start records lack an invocation. Never bind a completed
                 # manual report by timestamp alone; pending uses systemd state.
                 continue
-            stages.append(stage_record(stage, inv, invocations[inv], at, report, str(path)))
+            stages.append(stage_record(stage, inv, launches[inv]['start'], at, report, str(path)))
     worker = (snap / 'git_tree_sweep_worker.sh').read_text()
     launcher = (snap / 'git_tree_sweep_run.sh').read_text()
     configured = task['show']['execution']['script']
@@ -228,7 +239,7 @@ def git_probe(task, now):
             locks.append({'path': path, 'index_lock': lock,
                           'exists': isinstance(lock, str) and Path(lock).is_file()})
     return {'check': check, 'exit': run.returncode, 'stages': stages, 'service': service, 'index_locks': locks,
-            'bound_active': bool(active_inv and invocations.get(active_inv[1], 0) >= current.timestamp() * 1000),
+            'launches': launches, 'active_invocation': active_inv[1] if active_inv else None,
             'contract': contract, 'snapshot': str(snap)}
 
 
@@ -683,43 +694,76 @@ def check_git(c, data, now):
     if 'stages' not in probe:
         c.unavailable.append('git:stage-details')
         return
-    start = slot(now, 6, 30)
-    start_ms = start.timestamp() * 1000
-    current = {}
-    previous = {}
-    for stage in probe['stages']:
-        target = current if stage['scheduled'] >= start_ms else previous
-        target.setdefault(stage['stage'], stage)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff = now.timestamp()
+    launches = dict(probe.get('launches', {}))
+    grouped = {}
+    for row in probe['stages']:
+        inv = row['invocation']
+        launches.setdefault(inv, {'start': row['scheduled'], 'evidence': task_cmd('git')})
+        grouped.setdefault(inv, {}).setdefault(row['stage'], []).append(row)
+
+    def evaluate(inv, launch):
+        rows, faults = {}, []
+        start = launch['start'] / 1000
+        finish = start
+        cli = None
+        for stage, (prefix, schema, limit) in STAGES.items():
+            label = {'bb-environments': 'env', 'linked': 'linked', 'clones': 'clone'}[stage]
+            entries = grouped.get(inv, {}).get(stage, [])
+            row = entries[0] if len(entries) == 1 else {}
+            report = row.get('report')
+            log = report.get('output') if report else row.get('log')
+            if not report:
+                reason = '同阶段报告不唯一' if len(entries) > 1 else f'缺少 {prefix} JSON 完成报告'
+            elif not (report.get('schema_version') == schema and report.get('policy') == stage
+                      and report.get('complete') is True and report.get('error') is None
+                      and report.get('mode') == 'execute' and report.get('invocation_id') == inv
+                      and report.get('bb_cli') and not report.get('global_unresolved')
+                      and not report.get('discovery', {}).get('errors')):
+                reason = f'完成证据无效：complete={report.get("complete")}, error={report.get("error")}'
+            elif (row['start'] + 1 < finish or row['finished'] > min(cutoff, start + limit * 60 + 1)
+                  or type(report.get('timings', {}).get('total_seconds')) not in (int, float)):
+                reason = '阶段顺序或结束时间超出该轮预算'
+            elif cli is not None and report['bb_cli'] != cli:
+                reason = '与此前阶段的 BB CLI 不一致'
+            else:
+                cli, finish = report['bb_cli'], row['finished']
+                rows[stage] = row
+                continue
+            faults.append({'stage': label, 'reason': reason, 'report': log})
+        return rows, faults
+
+    candidates = sorted(((inv, launch) for inv, launch in launches.items()
+                         if midnight.timestamp() <= launch['start'] / 1000 <= cutoff),
+                        key=lambda pair: pair[1]['start'], reverse=True)
+    evaluated = [(inv, launch, *evaluate(inv, launch)) for inv, launch in candidates]
+    done = next((v for v in evaluated if not v[3]), None)
+    pending = next((v for v in evaluated if v[0] == probe.get('active_invocation')
+                    and re.search(r'(?m)^ActiveState=(active|activating)$', probe.get('service', ''))
+                    and cutoff <= v[1]['start'] / 1000 + 53 * 60), None)
+    chosen = done or pending or (max(evaluated, key=lambda v: len(v[2])) if evaluated else None)
+    current = chosen[2] if chosen else {}
+    earlier = sorted(((inv, launch) for inv, launch in launches.items()
+                      if launch['start'] / 1000 < midnight.timestamp()),
+                     key=lambda pair: pair[1]['start'], reverse=True)
+    previous = {stage: rows[0] for stage, rows in grouped.get(earlier[0][0], {}).items()} if earlier else {}
     c.notes['git:stages'] = {'current': current, 'previous': previous, 'service': probe.get('service'),
-                            'index_locks': probe.get('index_locks')}
-    service = 'systemctl show devcloud-git-tree-sweep.service -p ActiveState -p Result'
-    clis, invocations = set(), set()
-    finish = 0
-    for stage, (_, schema, limit) in STAGES.items():
-        row = current.get(stage, {})
-        report = row.get('report')
-        deadline = start + timedelta(minutes=limit)
-        active = probe.get('bound_active') and re.search(r'(?m)^ActiveState=(active|activating)$', probe.get('service', ''))
-        if not report and now <= deadline and active:
-            c.notes[f'git:pending:{stage}'] = deadline.isoformat()
-            continue
-        if not report:
-            c.issue(1, f'git:{stage}:missing', '当日定时阶段有完整报告', '缺报告或超出时限', service)
-            continue
-        invocations.add(row['invocation'])
-        if report.get('bb_cli'):
-            clis.add(report['bb_cli'])
-        if not (report.get('schema_version') == schema and report.get('policy') == stage
-                and report.get('complete') is True and report.get('error') is None and report.get('mode') == 'execute'
-                and report.get('invocation_id') == row['invocation'] and report.get('bb_cli')
-                and not report.get('global_unresolved') and not report.get('discovery', {}).get('errors')):
-            c.issue(1, f'git:{stage}:report', '当日阶段 schema、模式、完成状态和引用证据正确',
-                    {k: report.get(k) for k in ('schema_version', 'policy', 'mode', 'complete', 'error',
-                                               'global_unresolved', 'discovery', 'bb_cli')}, row['log'])
-        if row['start'] + 1 < finish or row['finished'] > deadline.timestamp() + 1:
-            c.issue(1, f'git:{stage}:order-budget', '三阶段依序且在累计预算内结束',
-                    {'start': row['start'], 'finished': row['finished'], 'deadline': deadline.isoformat()}, row['log'])
-        finish = row['finished']
+                            'invocation': chosen[0] if chosen else None, 'index_locks': probe.get('index_locks')}
+    if not done:
+        if pending:
+            c.notes['git:pending:invocation'] = pending[0]
+        else:
+            if chosen:
+                inv, launch, _, faults = chosen
+            else:
+                inv, launch = '无', {'evidence': task_cmd('git')}
+                faults = [{'stage': 'env / linked / clone', 'reason': '当天无带 invocation 的执行启动记录'}]
+            c.issue(1, 'git:daily-coverage', '当天同一次执行在预算内完成 env、linked、clone',
+                    {'invocation': inv, 'stages': faults},
+                    launch['evidence'] + ''.join(f'；cat {shlex.quote(f["report"])}' for f in faults if f.get('report')))
+    for stage, row in current.items():
+        report = row['report']
         comparison = report.get('reviewed_comparison')
         if comparison and comparison.get('added'):
             c.issue(1, f'git:{stage}:reviewed-preview', '首批人工执行不增加预演之外候选',
@@ -730,10 +774,7 @@ def check_git(c, data, now):
                                and (bundle.get('bundle') or (bundle.get('existing_copy') or {}).get('path'))):
                 c.issue(8, f'{stage}:bundle-receipt:{a["path"]}', 'bundle 有已核验的副本及恢复回执',
                         bundle, f'cat {row["log"]}')
-    if len(clis) > 1 or len(invocations) > 1:
-        c.issue(1, 'git:binding', '三阶段使用相同 invocation 和绑定 CLI',
-                {'invocations': sorted(invocations), 'bb_cli': sorted(clis)}, service)
-    if any(k.startswith('git:pending:') for k in c.notes):
+    if pending and not done:
         for stage, row in previous.items():
             if (row.get('report') or {}).get('complete') is not True or row['report'].get('error'):
                 c.issue(1, f'git:{stage}:previous', '等待当日阶段时上一轮报告完整',

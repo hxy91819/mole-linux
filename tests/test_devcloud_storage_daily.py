@@ -129,3 +129,48 @@ def test_replay_reads_archive_without_probes_or_state(monkeypatch, tmp_path, cap
     assert daily.main(['--replay', str(archive), '--state-dir', str(path)]) == 0
     assert not path.exists()
     assert list(json.loads(capsys.readouterr().out)['issues']) == ['5:/data']
+
+
+@pytest.mark.parametrize('fault', [None, 'later-incomplete', 'missing', 'mixed', 'late', 'none'])
+def test_daily_git_requires_one_complete_invocation_including_brake(fault):
+    start = NOW.replace(hour=6, minute=15)
+    inv = 'b70928c15d4e4b288fe24452527b34b9'
+    runs = [
+        dict(id='brake-git', trigger='manual', status='succeeded', startedAt=start.timestamp() * 1000,
+             output=f'Git tree execute launched; reports: example\ninvocation ID: {inv}\n'),
+        dict(id='scheduled', trigger='schedule', status='succeeded',
+             startedAt=(start + timedelta(minutes=15)).timestamp() * 1000,
+             output='Git tree sweep already running; skipped.'),
+    ]
+    launches = daily.git_launches(runs if fault != 'none' else runs[1:], NOW)
+    rows = []
+    for stage, offset, duration in [('bb-environments', 1, 25), ('linked', 27, 578), ('clones', 606, 1664)]:
+        prefix, schema, _ = daily.STAGES[stage]
+        row_inv = 'another-invocation' if fault == 'mixed' and stage == 'clones' else inv
+        path = f'/reports/{prefix}-20261212T221508Z.json'
+        if fault == 'none' or (fault == 'missing' and stage == 'clones'):
+            continue
+        if fault == 'late' and stage == 'clones':
+            duration = 2800
+        report = dict(schema_version=schema, policy=stage, complete=True, error=None, mode='execute',
+                      invocation_id=row_inv, bb_cli='/bin/bb', output=path, timings={'total_seconds': duration})
+        rows.append(daily.stage_record(stage, row_inv, start.timestamp() * 1000,
+                                       start + timedelta(seconds=offset), report, path + 'l'))
+    c = daily.Check()
+    daily.check_git(c, {'git': {'stages': rows, 'check': {}, 'launches': launches}}, NOW)
+    if fault == 'later-incomplete':
+        launches['later'] = {'start': NOW.replace(hour=7, minute=25).timestamp() * 1000, 'evidence': 'later'}
+        c = daily.Check()
+        daily.check_git(c, {'git': {'stages': rows, 'check': {}, 'launches': launches}}, NOW)
+    if fault in (None, 'later-incomplete'):
+        assert not c.issues
+        assert c.notes['git:stages']['invocation'] == inv
+    else:
+        assert list(c.issues) == ['1:git:daily-coverage']
+        message = daily.render(NOW, c.issues)
+        assert message.count('- 第 1 项') == 1
+        assert 'clone' in message and 'bb automation runs' in message and 'systemctl' not in message
+        if fault != 'none':
+            assert inv in message
+        if fault == 'late':
+            assert '/reports/git-tree-sweep-' in message
