@@ -450,7 +450,7 @@ BB script 的 timeout 最大 900 秒，不能因为更新失败而继续运行�
 |---|---|---|
 | `docs/DEVCLOUD_STORAGE_DESIGN.md` | 本文：布局、为什么、决策、教训 | 第一次接手、改布局、做取舍 |
 | `docs/DEVCLOUD_AUTOMATION.md` | 现行任务、命令、部署、复现、验证 | 查任务、改调度、换机器 |
-| `docs/DEVCLOUD_DAILY_CHECK_PROMPT.md` | 每日 DSH 检查 prompt 原文 | 改检查项、同步 BB 任务 |
+| `docs/DEVCLOUD_DAILY_CHECK_PROMPT.md` | 每日存储检查脚本的规则清单 | 改检查项、核对脚本和部署 |
 | `.claude/skills/devcloud-patrol/references/storage-rules.md` | 逐目标规则与授权，唯一规则源 | 判断某个具体路径能不能清 |
 | `.claude/skills/devcloud-patrol/SKILL.md` | 只读巡检 + 服务暴露流程 | 做全机巡检、查监听面 |
 | `.claude/skills/devcloud-storage-upkeep/SKILL.md` | 长期维护操作流程 | 手工预览/执行清理 |

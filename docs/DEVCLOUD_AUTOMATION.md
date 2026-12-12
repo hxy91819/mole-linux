@@ -155,18 +155,10 @@ SDK 升级时先用隔离 SQLite 副本核对删除边界，再更新运行时�
 脚本任务超时：Docker/Go 600 秒，pnpm 900 秒（发现只访问常见 store 根和一层项目 store，不再全盘 find；删除前仍核物理布局及挂载）。。Git 的 BB launcher 超时120秒（仅启动/检查 worker）；宿主机 worker 先给BB环境回收5分钟，再给 linked 15分钟，再给独立 clone 预演/执行各30分钟，systemd 整体硬限均53分钟。预算按两条路径实测分别设置，不缩小发现范围。`--quiet` 只表示“没有实际
 清理且命令没有失败时保持安静”，BB 把它记为 `skipped`；`skipped` 不是失败。
 
-每日检查是 agent 任务，不是脚本任务：
-
-| 任务 | ID | 时间 | 执行 | 行为 |
-|---|---|---|---|---|
-| 每日 DSH 检查 | `auto_5gacevqssoe` | 每天 07:30 | `acp-dsh`，只读，复用环境 `env_enxy84wqn2` | 核对七个启用脚本任务的 schedule 运行及旧 tmp 任务停用、Go 缓存、03:30 的 /tmp 与 /var/tmp、tmpfiles、两盘可用、日增 Top5 与未知来源、Git 与 Cursor SDK 清理效果、BB 归档策略、prompt 同步和 BB CLI 版本；全部符合只回一句，不符合才发协调线程 |
-
-[DEVCLOUD_DAILY_CHECK_PROMPT](DEVCLOUD_DAILY_CHECK_PROMPT.md) 是唯一来源。改完运行
-`python3 -I scripts/sync_daily_check_prompt.py --apply`，脚本更新 BB 并回读比对完整内容（含末尾换行）。
-每日检查运行同一脚本的 `--check`；不同则输出 diff 并以非零退出。
-暂存 prompt 时，pre-commit 比对 Git 索引内的版本；缺少 BB CLI 或内容不一致都阻止提交。
-协调线程换了也要同步改 prompt 里的 `bb thread tell` 目标。每日检查只看 `trigger=schedule`
-的运行，`manual` 是人工测试，不算周期成功。
+每日检查 `auto_5gacevqssoe` 在每天 07:30（Asia/Shanghai）从独立不可变快照
+`103f2b7f16ca5877` 运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
+先用 `--preview` 验证只读采集并回放历史证据，再更新保存脚本、读回模式、启用状态、时间、工作目录和入口。
+全符合或只剩重复异常时保持空输出；新增或明显恶化的异常合并通知协调线程。原 prompt 同步脚本与 pre-commit 的 BB 检查已下线。
 
 另有一次性提醒 `auto_5oawixqha0u`（2026-11-19）：BB 0.49 稳定且未回滚后，删除
 `/data/bb-data/thread-storage/thr_2j6ff75sxy/upgrade-049`（cutover-backup 约 11.5 GiB）。
@@ -220,7 +212,7 @@ launcher创建同一个有时限的systemd unit，worker先回收遗弃BB环境�
 2. 手动每次调用先检查绑定成功：`BB_CLI="$(/usr/bin/python3 -I <snap>/git_tree_sweep_bb_cli.py)" && export BB_CLI && python3 -I <snap>/bb_environment_sweep.py --json` 核对遗弃环境，再运行linked： `BB_CLI="$(/usr/bin/python3 -I <snap>/git_tree_sweep_bb_cli.py)" && export BB_CLI && python3 -I <snap>/worktree_sweep.py --json`；完整后用其专用预演文件执行 `--execute --reviewed-preview <linked-preview.json>`。只读Git登记定位不重扫磁盘；主仓来自实时BB source/环境和最近一次完整两盘发现库存。无缓存的初次安装先用clone全盘预演建立库存。
 3. clone入口 `BB_CLI="$(/usr/bin/python3 -I <snap>/git_tree_sweep_bb_cli.py)" && export BB_CLI && python3 -I <snap>/git_tree_sweep.py --json` 保持7天、全部原引用/凭据/恢复证明规则；只送独立clone进通用计划，linked仅作为引用来源/下次主仓索引。其人工执行只绑定自己的clone预演，不混用linked预演。
 4. 部署保存脚本 `bash <snap>/git_tree_sweep_run.sh --execute`，读回enabled、cron=30 6 * * *、Asia/Shanghai、timeout=120000及命令快照。launcher只接受无参数或--execute；手动绑定预演使用上面各自Python入口。
-5. 旧tmp任务auto_3jiqtmzreq8保持disabled+noop，不恢复或手动触发；每日检查prompt同步读回。其余维护任务不跟随更换快照。
+5. 旧tmp任务auto_3jiqtmzreq8保持disabled+noop，不恢复或手动触发；每日检查用脚本读取当前部署。其余维护任务不跟随更换快照。
 6. linked 按最新 Git 登记与实时证据判断。干净副本闲置 24h 后用普通 Git remove；脏副本适用 30 天和归档核验规则。网络后立即复核 BB、进程、登记、HEAD、闲置时间和工作树内容；实际Git状态文件计活动，不让管理目录的临时锁mtime刷活。Git prune按显式命令清失效登记，锁定登记仍保留。单主仓无法读登记只保留并报告该主仓，不扩大成全局阻断；BB/cwd整体读取未知则该阶段不执行。
 7. BB环境回收预算5m；linked预算15m；clone预算预演/执行各30m；同一worker整体硬限均53m。一阶段失败仍尝试另一阶段并最终非零。06:30执行最迟07:23，07:30应已结束，linked必须已有完整结果；同时检查上一轮已结束结果。
 8. 环境阶段另写bb-environment-sweep-<UTC>.json(l)（schema1/policy=bb-environments）；两条Git路径分别写linked-worktree-sweep-<UTC>.json(l)（schema3/policy=linked）和git-tree-sweep-<UTC>.json(l)（schema2/policy=clones）。逐路径删除/保留/原SHA归档与Git拒绝原因、prune输出、目录原du及两盘可用容量变化分列。人工单独linked验证不算首次完整schedule。
@@ -389,9 +381,8 @@ writable_roots = ["/root/.cache/go-build", "/root/.cache/golangci-lint"]
    设 `0444/0555`、跑 `--help` 和预演。
 7. **crontab**：按第 3 节写 clean-tmp 行；`crontab -l` 回读。
 8. **tmpfiles**：按第 4 节写 `/etc/tmpfiles.d/tmp.conf`；`systemd-tmpfiles --cat-config` 回读。
-9. **BB 任务**：按第 1 节创建/更新现行启用脚本任务和每日 DSH 检查，并停用旧 tmp clone 任务；时区 `Asia/Shanghai`；
-   回读 ID、cron、工作目录、命令、enabled。每日检查 prompt 从
-   [DEVCLOUD_DAILY_CHECK_PROMPT](DEVCLOUD_DAILY_CHECK_PROMPT.md) 复制。
+9. **BB 任务**：按第 1 节创建/更新现行启用脚本任务和每日存储检查，并停用旧 tmp clone 任务；时区 `Asia/Shanghai`；
+   回读 ID、cron、工作目录、命令、enabled。每日检查见 [检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
 10. **验证**：先手动跑各入口的默认预演；Git 按本轮子集条件核验后才开启执行，其他已授权任务验证 exit 0 / skipped；
     跑一次 DSH 检查（`manual` 不算周期）；确认两盘可用 ≥150 GiB、共享缓存可写、
     `/tmp` summary 两个根都有、tmpfiles 的 `/tmp` 年龄为 `-`。
@@ -504,7 +495,7 @@ owner 阶段限时 700 秒，工作台阶段限时 180 秒，各有 5 秒终止�
 PR #670 合并后与线上 owner handoff 同步：Node 26.7.0，保留 `.runtime`、`.local/execution-separation` 和 personal-relay 下的恢复配置等 19 个精确路径（完整清单见包装器 `PROTECTED_PATHS` 与 storage-rules）。不再整棵保护 personal-relay；owner 按 current/previous 回收更旧 releases，按 `.opencraft-disposable.json` 回收已登记验收产物。凭据、工作簿/Git、审计、恢复状态、进程、容器 bind mount（含 stopped/created）及检查未知继续保留。
 
 增长计量 `auto_u4kos3to-di` 使用快照 `c89bb205f4cdc92e`；`/data/code` 与 `/data/system-tmp` 的直接子项共享有界计量队列，登记指纹优先，单项 `timeout` 保留路径并将父根标为部分，不计入 unknown owner。`/data/bb-archives` 归属 devcloud 存储维护的本地 git bundle 归档。
-更新每日 prompt 后执行 `python3 -I scripts/sync_daily_check_prompt.py --apply` 和 `--check`。
+每日检查通过任务日志验证本轮工作台输出，规则见 [检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
 任务保存命令、enabled、cron、时区、timeout、工作目录须读回一致；人工执行不替代首次 schedule 验收。
 逐项首次清理清单、df/du、PR #286 后新增路径的生产证据只保存在本机账本及
 `.local/devcloud/opencraft-runtime-20261128/`，不把私有运行记录提交到公开仓库。

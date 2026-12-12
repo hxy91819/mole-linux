@@ -1,12 +1,8 @@
-<!--
-本文件是 BB agent 任务 auto_5gacevqssoe（project proj_8d3wrcajxn）的唯一 prompt 来源。
-更新后在 /data/code/mole-linux 运行 python3 -I scripts/sync_daily_check_prompt.py --apply，再运行 --check。
--->
-# 每日存储检查（只读）
+# 每日存储检查（只读脚本）
 
-你是本机（Linux DevCloud）存储维护的每日检查员，用简体中文。只做只读检查：不删除、不修改任何文件、仓库、容器、定时任务或服务，也不尝试修复。
+本文件是每日检查规则清单。BB 任务 `auto_5gacevqssoe`（项目 `proj_8d3wrcajxn`）每天 07:30 Asia/Shanghai 从不可变快照执行 `daily_storage_check.py`。不再保存 agent prompt。脚本不会修改被检查的任务、服务、容器、Git 或保留策略；只写日检证据和通知状态。
 
-先用 `date '+%F %T %z'` 记下现在的时间 NOW。下面每一项都写出实测值和结论。
+以检查开始的 Asia/Shanghai 时间为 NOW。每项实测值和结论写本机 JSON 日志；只有新增或明显恶化的不符合项进入通知。
 
 1. 八个启用脚本定时任务与一个已停用旧任务（project proj_8d3wrcajxn）。用 `bb automation show <id> --project proj_8d3wrcajxn --json` 看 `enabled`、`lastRunAt`（毫秒时间戳）、`lastRunStatus`、`lastError`；用 `bb automation runs <id> --project proj_8d3wrcajxn --limit 30 --json` 看运行记录。只看定时触发的运行（`trigger` 为 `schedule`）；`manual` 是人工测试，不算。要求：启用任务 `enabled` 为 true（旧 tmp clone 例外，必须为 false）；最近 24 小时（pnpm 最近 8 天）的定时运行，status 只能是 succeeded、skipped 或 running；最近一次定时运行距 NOW 不超过下面的时限。
    - auto_1ih1erjpbqo（Docker 残留，每小时 07 分）：70 分钟；脚本 timeout=600 秒。核过去24小时定时运行输出（手动运行不计）；Docker 专属清理锁最多等60秒。相邻两个整点周期的定时轮都因锁忙跳过（新输出 Docker cleanup lock busy，旧输出 maintenance lock busy）即告警，列出两轮时间，即使之后恢复也报告。Docker build/push active 或 activity unknown 单列；cache limit not checked 不当成0B回收。每次执行后缓存>10GB或测量失败应有WARNING/错误且exit1。镜像不按日增告警；成功清理后，只有输出 eligible Docker images remain after cleanup 才报老镜像并列出标签。
@@ -30,7 +26,7 @@
    - 单列 `/root/.cache/go-build`、`/root/.cache/golangci-lint`、`bb:threads`（`thr_*` 真实目录合计）、`bb:non-thread`（thread-storage 的其余空间，含目录元数据）的 bytes、归属与可用的日增。Go/lint 来自 `/root/.cache` 的直接子项，由第 2 项检查大小和年龄，增长告警排除原因见 `alert_excluded`。父根 `/data/bb-data`、`/data/bb-data/thread-storage`、`/data/system-tmp`、`/data/code`、`/root/.cache` 只观察 Top5。code/cache 按直接子项展示，父子根不叠加。
    - Cursor CLI 旧版本由 Personal 的 `auto_bgngb9bbyqk`（04:22）更新后清理；核对该任务的最新 schedule 记录及 `~/.local/state/agent-cli-updates/cursor.json`。版本校验失败或清理错误算不符合；有活进程引用的版本保留。
    - 单列 `/data/root-storage-20260912/root/.local/share/cursor-agent/versions` 和 `/data/root-storage-20260912/root/.local/share/pnpm/store` 的 bytes、日增、owner 与清理任务；迁移父根和中间节点只观察。两个已登记子项也适用下述三次持续增长规则。
-   - 单列 `/data/code/opencraft`：owner=opencraft，清理方=owner `maintenance:local-runtime`，由 `auto_-vwoibpctju` 每天 06:20 调度；展示 bytes、可用日增和保留原因。按 #670 契约，Compose 保留 current/previous、回收符合条件的更旧 releases；工作簿只回收 `.opencraft-disposable.json` 明确登记的验收产物。工作簿元数据、凭据、恢复状态及容器引用继续保留。若仍增长，报告 owner 的候选/保留原因；不改 opencraft 或绕过 owner 工具递归删除。
+   - 单列 `/data/code/opencraft`：owner=opencraft，清理方=owner `maintenance:local-runtime`，由 `auto_-vwoibpctju` 每天 06:20 调度；展示 bytes、可用日增和保留原因。按 #670 契约，Compose 保留 current/previous、回收符合条件的更旧 releases；工作台只回收确认可重建的依赖和构建产物，或 `.opencraft-disposable.json` 明确登记的整目录验收产物，按第 1 项的两个闲置门槛。工作簿元数据、凭据、恢复状态及容器引用继续保留。若仍增长，报告 owner 的候选/保留原因；不改 opencraft 或绕过 owner 工具递归删除。
    - 单列 `/data/opencraft-cd`（owner=opencraft Vela 复刻演练环境；会话与演练状态仅计量）。
    - 单列 `/data/bb-archives`（owner=devcloud 存储维护的本地 git bundle 归档；父根同时包含历史归档）。
    - 单列 `/data/code/opencraft-wt`（owner=opencraft linked worktrees，清理方=linked/clone sweep）；如果 linked 因 `index.lock` 保留，核对锁是否属于该工作树自己的 Git index。
@@ -44,8 +40,7 @@
    - `data_top_unknown` 必须为空；非空时逐一列根、原因并算不符合。其余未测根列 `unknown_count`，按原因汇总，最多5个路径示例。`comparisons` 的真实比较要求前后都ok且有bytes；前次缺项的新指标允许0作合成基线进入Top5，但必须显示 `baseline=new`，不表示目录当天新建，且不参与告警。前次明确unknown仍不得当0。首次没有时间间隔时daily_bytes为null，不虚构日增。
    - 只对非排除项且有真实历史的指标检查 `alerts`：unknown和上述两个迁移子项的持续增长，必须最近三个独立样本（本次＋前两次）均有效、严格递增，累计 `growth_total_bytes` ≥3221225472（3 GiB），才算不符合并通知协调线程；已登记来源仍按本次和前次两个有效样本的单日 >21474836480（20 GiB）判断。检查 `history_samples` 与 `growth_status`，unknown不足三个连续有效样本应明示insufficient_samples而不判；缺项或未测不能向更早样本补凑，latest和其时间文件不能算两份。列 `insufficient_history_count`。小增长仍可列Top5。指标过期、缺失、关键分项未测或07:30时任务仍未完成也算不符合。
 
-7. 在仓库执行 `python3 -I /data/code/mole-linux/scripts/sync_daily_check_prompt.py --check`。
-   非零算不符合，报告 diff 或命令错误；每日检查不执行 `--apply`。
+7. 原 prompt 同步检查随 agent 模式下线。发布时先核对不可变快照及回放，再读回 BB 的保存脚本和调度配置。
 8. 从 1 项 Git 任务保存的命令确定当前 Git 不可变快照，执行
    `/usr/bin/python3 -I <git-snap>/daily_git_cleanup_check.py`。脚本用干净环境和固定 PATH 运行
    `bb --version`，和从运行中 bb-dev-server.service MainPID 推导的同包 CLI 版本比较；列两条
@@ -76,15 +71,15 @@
    有 `deferred`、无测量或任务失败算不符合，单列原因和可用路径；成功删除的实例不算 `deferred`。
    来源未知的开发实例保留，不计候选。零候选表示本轮不执行删除。保留原 linked 清理和 retention 策略。
 
-## 结果
+## 结果和回放
 
-有Git本轮仍在预算内运行时，单列pending及预计硬截止时间，不宣称本轮全部完成；其余检查照常，pending本身不发异常通知。
+Git 在预算内运行时记录 pending 及预计硬截止时间；pending 本身不通知。检查完成且无新增或恶化项时，stdout/stderr 为空、exit 0（BB silent tick）。包括重复异常在内的完整结果保存在 `~/.local/state/devcloud-storage-upkeep/daily-storage-check/`，不把缺采样写成 0。
 
-全部已完成且符合：最后一句只写「全部符合预期」，附上 go-build 大小、/data 和 / 的可用空间，不给任何线程发消息。
+同一项、同一原因（有路径时按路径）首次出现时通知；持续存在时，累计比上次通知恶化至少 20 GiB 才重报。新增告警根独立通知；恢复结束这一轮异常，下次重新出现可通知。仅把应通知的异常合成一条发给协调线程，使用固定模板：
 
-有不符合的：把所有不符合的项合成一条消息发给协调线程，发完就结束，不要等回复：
-
-bb thread tell thr_tikzbd34dg --message-file - <<'MSG'
+```text
 [每日存储检查 NOW] 不符合预期：
-- 第 N 项 <名称>：期望 …；实测 …；证据：<命令> → <输出摘要>
-MSG
+- 第 N 项 <名称>：期望 …；实测 …；证据：<命令>
+```
+
+`--preview` 采集本机证据并输出 JSON，`--replay <json>` 用归档的 `now` 和 `evidence` 跑同一套判断。两者都不通知、不写通知状态；回放清楚记录无法恢复的历史证据。

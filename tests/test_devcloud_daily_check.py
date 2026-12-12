@@ -4,9 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
-import sys
 
 import pytest
 
@@ -25,35 +23,6 @@ def load(path):
 daily = load(SCRIPTS / 'daily_git_cleanup_check.py')
 
 
-@pytest.mark.parametrize('missing_cli', [False, True])
-def test_precommit_rejects_unsynced_staged_prompt_even_when_worktree_matches(tmp_path, missing_cli):
-    prompt = tmp_path / 'docs/DEVCLOUD_DAILY_CHECK_PROMPT.md'
-    prompt.parent.mkdir()
-    script = tmp_path / 'scripts/sync_daily_check_prompt.py'
-    script.parent.mkdir()
-    shutil.copyfile(ROOT / 'scripts/sync_daily_check_prompt.py', script)
-    subprocess.run(['git', 'init', '-q'], cwd=tmp_path, check=True)
-    prompt.write_text('staged prompt\n')
-    subprocess.run(['git', 'add', str(prompt)], cwd=tmp_path, check=True)
-    prompt.write_text('live prompt\n')
-    bin_dir = tmp_path / 'bin'
-    bin_dir.mkdir()
-    for name in ('git', 'grep', 'bash'):
-        (bin_dir / name).symlink_to(shutil.which(name))
-    (bin_dir / 'python3').symlink_to(sys.executable)
-    if not missing_cli:
-        bb = bin_dir / 'bb'
-        bb.write_text('#!/bin/sh\n'
-                      """printf '%s\\n' '{"id":"auto_5gacevqssoe","projectId":"proj_8d3wrcajxn","execution":{"mode":"agent","prompt":"live prompt\\n"}}'\n""")
-        bb.chmod(0o755)
-    out = subprocess.run([shutil.which('bash'), str(ROOT / '.githooks/pre-commit')],
-                         cwd=tmp_path, env=dict(os.environ, PATH=str(bin_dir)),
-                         capture_output=True, text=True)
-    assert out.returncode == 1
-    if missing_cli:
-        assert 'BB CLI (bb) is required' in out.stdout
-    else:
-        assert '+staged prompt' in out.stdout and '--apply' in out.stdout
 sweep = load(SCRIPTS / 'git_tree_sweep.py')
 GIB = 2**30
 DAYS = [date(2026, 11, 21) + timedelta(days=i) for i in range(3)]
@@ -201,46 +170,6 @@ def test_clean_path_does_not_reuse_injected_bb_cli(tmp_path, monkeypatch, versio
     assert observed['cli'] == str(clean)
     assert observed['cli_version'] == version
     assert observed['server_version'] == '0.49.0'
-
-
-def test_prompt_check_and_apply_read_back_exact_full_file(tmp_path, monkeypatch):
-    sync = load(ROOT / 'scripts/sync_daily_check_prompt.py')
-    source = tmp_path / 'prompt.md'
-    source.write_bytes('检查\n\n'.encode())
-    state = tmp_path / 'stored'
-    state.write_text('检查\n')
-    calls = tmp_path / 'calls'
-    cli = tmp_path / 'bb'
-    cli.write_text(f'''#!{sys.executable}
-import json, os, sys
-from pathlib import Path
-state = Path(os.environ["MOCK_PROMPT"])
-args = sys.argv[1:]
-assert args[0] == "automation"
-assert args[2:6] == [{sync.AUTOMATION!r}, "--project", {sync.PROJECT!r}, "--json"]
-with open(os.environ["MOCK_CALLS"], "a") as out:
-    print(args[1], file=out)
-if args[1] == "update":
-    assert args[6] == "--prompt"
-    state.write_text(args[7].rstrip() if os.getenv("MOCK_TRIM") else args[7])
-print(json.dumps(dict(id=args[2], projectId=args[4], execution=dict(mode="agent", prompt=state.read_text()))))
-''')
-    cli.chmod(0o755)
-    monkeypatch.setenv('PATH', str(tmp_path))
-    monkeypatch.setenv('MOCK_PROMPT', str(state))
-    monkeypatch.setenv('MOCK_CALLS', str(calls))
-    monkeypatch.setattr(sync, 'SOURCE', source)
-    assert sync.main(['--check']) == 1
-    assert calls.read_text().splitlines() == ['show']
-    assert sync.main(['--apply']) == 0
-    assert state.read_bytes() == source.read_bytes()
-    assert calls.read_text().splitlines() == ['show', 'show', 'update', 'show']
-    assert sync.main(['--check']) == 0
-    assert sync.main(['--apply']) == 0  # No write when already synchronized.
-    assert calls.read_text().splitlines()[-2:] == ['show', 'show']
-    state.write_text('drift')
-    monkeypatch.setenv('MOCK_TRIM', '1')
-    assert sync.main(['--apply']) == 1  # Update success alone proves nothing.
 
 
 @pytest.mark.parametrize('reasons', [

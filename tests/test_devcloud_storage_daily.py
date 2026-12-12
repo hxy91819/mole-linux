@@ -1,0 +1,131 @@
+"""Daily storage checks use archived evidence or fixture probes, never host config."""
+from datetime import datetime, timedelta, timezone
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+
+import pytest
+
+
+SOURCE = Path(__file__).resolve().parents[1] / '.claude/skills/devcloud-storage-upkeep/scripts/daily_storage_check.py'
+spec = importlib.util.spec_from_file_location('storage_daily', SOURCE)
+daily = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(daily)
+NOW = datetime(2026, 12, 12, 7, 30, tzinfo=timezone(timedelta(hours=8)))
+
+
+def run(hour, key, output=None, *, trigger='schedule', status='skipped'):
+    at = (NOW.replace(hour=hour, minute=7).timestamp()) * 1000
+    return dict(id=key, scheduledFor=at, startedAt=at, finishedAt=at + 10_000, trigger=trigger,
+                status=status, output=output, exitCode=0)
+
+
+def test_docker_lock_requires_consecutive_scheduled_slots_even_after_recovery():
+    blocked = 'docker: skipped: Docker cleanup lock busy; cache limit not checked'
+    rows = [run(7, 'recovered'), run(6, 'six', blocked),
+            run(5, 'manual', blocked, trigger='manual'), run(4, 'four', blocked)]
+    def check(values):
+        c = daily.Check()
+        daily.check_docker_runs(c, {}, daily.schedule(values, NOW), NOW)
+        return c
+    assert not check(rows).issues
+    c = check(rows + [run(5, 'five', 'maintenance lock busy')])
+    assert list(c.issues) == ['1:docker:consecutive-lock']
+    assert c.issues['1:docker:consecutive-lock']['actual'][0] == [
+        '2026-12-12T04:07:00+08:00', '2026-12-12T05:07:00+08:00']
+    assert check(rows + [run(3, 'old', 'WARNING: eligible Docker images remain after cleanup: repo:tag',
+                             status='succeeded')]).issues['1:docker:old-images']['actual'].endswith('repo:tag')
+
+
+def test_scheduled_cursor_report_must_match_run():
+    row = run(6, 'arun_expected', status='succeeded')
+    ts = datetime.fromtimestamp(row['startedAt'] / 1000, daily.LOCAL).isoformat()
+    report = dict(schema_version=1, mode='execute', complete=True, errors=[], run_id='arun_other', ts=ts)
+    c = daily.Check()
+    daily.check_cursor(c, {'cursor_state': report}, [row], NOW)
+    assert list(c.issues) == ['1:cursor:report']
+    report['run_id'] = row['id']
+    c = daily.Check()
+    daily.check_cursor(c, {'cursor_state': report}, [row], NOW)
+    assert not c.issues
+
+
+def test_growth_does_not_alert_on_new_baselines_and_preserves_missing_key_evidence():
+    rows = [dict(root=root, bytes=0, status='ok') for root in (*daily.FEATURED, *daily.DOCKER_ROWS)
+            if root != 'docker:images']
+    samples = dict(schema_version=3, ts=NOW.timestamp(), rows=rows, fingerprint_coverage={'missing_exact': ['/missing']},
+                   alerts=[dict(root='/new', baseline='new', owner='source', daily_bytes=99 * daily.GIB),
+                           dict(root='/known', baseline='measured', owner='source', daily_bytes=21 * daily.GIB),
+                           dict(root='/unknown', baseline='measured', owner='unknown', history_samples=3,
+                                growth_total_bytes=3 * daily.GIB, growth_status='continuous_threshold_met')])
+    c = daily.assess({'growth': samples}, NOW)
+    assert set(c.issues) == {'6:fingerprint:/missing', '6:unmeasured:docker:images',
+                             '6:growth:/known:daily', '6:growth:/unknown:continuous'}
+
+
+def test_tmp_uses_first_summary_after_cutoff(tmp_path):
+    log = tmp_path / 'clean.log'
+    stderr = tmp_path / 'stderr'
+    rows = [dict(event='summary', ts=NOW.replace(hour=h, minute=m, second=s).isoformat(),
+                 path='/var/tmp', failed=0, status=status, scan='complete')
+            for h, m, s, status in ((3, 29, 59, 'old'), (3, 30, 1, 'ok'), (5, 0, 0, 'failed'))]
+    log.write_text('\n'.join(map(json.dumps, rows)))
+    result = daily.tmp_probe(NOW, log, stderr)
+    assert result['summaries'] == {'/var/tmp': rows[1]}
+    c = daily.assess({'tmp': result}, NOW)
+    assert set(c.issues) == {'3:/data/system-tmp'}
+
+
+def test_notice_uses_last_notification_not_last_observation_and_recovers():
+    def issues(gib, extra=False):
+        c = daily.Check()
+        c.issue(5, '/data', '≥150 GiB', gib, 'df', -gib * daily.GIB)
+        if extra:
+            c.issue(6, 'new-root', '无告警', '/growing', 'metrics')
+        return c.issues
+    first, state = daily.select_notices(issues(145), {})
+    assert set(first) == {'5:/data'}
+    second, state = daily.select_notices(issues(135, extra=True), state)
+    assert set(second) == {'6:new-root'}
+    third, state = daily.select_notices(issues(125), state)
+    assert set(third) == {'5:/data'}
+    _, state = daily.select_notices({}, state)
+    renewed, _ = daily.select_notices(issues(149), state)
+    assert set(renewed) == {'5:/data'}
+
+
+@pytest.mark.parametrize('is_bad', [False, True])
+def test_live_silent_tick_and_push_once(monkeypatch, tmp_path, capsys, is_bad):
+    messages = []
+    def checked(*_):
+        c = daily.Check()
+        if is_bad:
+            c.issue(5, '/data', '≥150 GiB', '149 GiB', 'df /data')
+        return c
+    def mock_notify(args, **kw):
+        assert args == ['bb', 'thread', 'tell', daily.COORDINATOR, '--message-file', '-']
+        messages.append(kw['input'])
+        return subprocess.CompletedProcess(args, 0)
+    monkeypatch.setattr(daily, 'collect', lambda _: {})
+    monkeypatch.setattr(daily, 'assess', checked)
+    monkeypatch.setattr(daily.subprocess, 'run', mock_notify)
+    for trial in range(2):
+        assert daily.main(['--state-dir', str(tmp_path)]) == 0
+        out = capsys.readouterr()
+        assert out.err == ''
+        assert bool(out.out) == (is_bad and trial == 0)
+    assert len(messages) == int(is_bad)
+    if is_bad:
+        assert '第 5 项 磁盘容量：期望 ≥150 GiB；实测 149 GiB；证据：df /data' in messages[0]
+    assert len(list(tmp_path.glob('20*.json'))) == 2
+
+
+def test_replay_reads_archive_without_probes_or_state(monkeypatch, tmp_path, capsys):
+    archive = tmp_path / 'replay.json'
+    archive.write_text(json.dumps(dict(now=NOW.isoformat(), evidence={'disk:/data': 140 * daily.GIB})))
+    monkeypatch.setattr(daily, 'collect', lambda *_: pytest.fail('replay probed the host'))
+    path = tmp_path / 'not-created'
+    assert daily.main(['--replay', str(archive), '--state-dir', str(path)]) == 0
+    assert not path.exists()
+    assert list(json.loads(capsys.readouterr().out)['issues']) == ['5:/data']
