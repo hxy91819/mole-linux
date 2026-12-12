@@ -396,7 +396,7 @@ thread-storage由一次物理du遍历拆成共享go-build、共享golangci-lint�
 
 ### 增长计量的路径指纹
 
-以下为上述已知来源中可仅凭路径确认归属的部分。发布时将表复制为 `storage_growth_fingerprints.md`，
+以下为上述已知来源中可仅凭路径确认归属的部分。运行时还会读取 BB 项目 source 清单，按真实 source 路径动态归属为 `BB project <name> (<project_id>) source`，不扩展为 `/data/code` 的宽泛归属。发布时将表复制为 `storage_growth_fingerprints.md`，
 与 `storage_growth_measure.py` 同目录入 manifest；运行仅读该快照内副本，规则修改须重新发布。
 BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/code`、`/root/.cache`）、
 匿名数据库卷和泛称 Go 缓存仍需内容/进程证据，不凭目录名套用项目归属，未匹配为 `unknown`。

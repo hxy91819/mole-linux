@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import subprocess
 import stat
+import shutil
 import time
 
 OUT = Path(os.environ.get('MOLE_GROWTH_METRICS', '/var/lib/devcloud-storage-upkeep/metrics'))
@@ -90,8 +91,37 @@ def fingerprints(path=RULES):
     return rows
 
 
+PROJECT_SOURCE_CACHE = None
+
+
+def project_source_owner(root):
+    """Attribute live BB project sources without hard-coded project paths."""
+    global PROJECT_SOURCE_CACHE
+    if not root.startswith('/data/code/'):
+        return None
+    if PROJECT_SOURCE_CACHE is None:
+        PROJECT_SOURCE_CACHE = {}
+        cli = os.environ.get('BB_CLI') or shutil.which('bb')
+        if cli:
+            try:
+                result = subprocess.run([cli, 'project', 'list', '--json'],
+                                        capture_output=True, text=True, timeout=10, check=True)
+                projects = json.loads(result.stdout)
+                for project in projects if isinstance(projects, list) else []:
+                    name = project.get('name') or project.get('id') or 'unknown'
+                    for source in project.get('sources', []):
+                        path = source.get('path') if isinstance(source, dict) else None
+                        if path and path.startswith('/data/code/'):
+                            PROJECT_SOURCE_CACHE[os.path.realpath(path)] = (
+                                f'BB project {name} ({project.get("id", "unknown")}) source')
+            except Exception:
+                pass
+    return PROJECT_SOURCE_CACHE.get(os.path.realpath(root))
+
+
 def owner(root, rules):
-    return next((name for pattern, name in rules if fnmatch.fnmatchcase(root, pattern)), 'unknown')
+    static = next((name for pattern, name in rules if fnmatch.fnmatchcase(root, pattern)), None)
+    return static or project_source_owner(root) or 'unknown'
 
 
 def fingerprint_coverage(rows, rules):

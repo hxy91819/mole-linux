@@ -2817,6 +2817,19 @@ def test_growth_discovery_defers_tmp_children_to_shared_pool(monkeypatch):
     assert len(roots) == 6
 
 
+def test_growth_owner_attributes_live_bb_project_source_without_path_rule(monkeypatch):
+    g = load_upkeep('storage_growth_measure')
+    payload = json.dumps([{'id': 'proj_4pwk3mw92w', 'name': 'lightvela',
+                           'sources': [{'path': '/data/code/lightvela'}]}])
+    g.PROJECT_SOURCE_CACHE = None
+    monkeypatch.setattr(g.shutil, 'which', lambda _: '/usr/bin/bb')
+    monkeypatch.setattr(g.subprocess, 'run', lambda *args, **kwargs:
+                        subprocess.CompletedProcess(args[0], 0, payload, ''))
+    assert g.owner('/data/code/lightvela', []) == (
+        'BB project lightvela (proj_4pwk3mw92w) source')
+    assert g.owner('/data/code/unregistered', []) == 'unknown'
+
+
 @pytest.mark.parametrize('source_owner,daily,expected', [
     ('unknown', -1, False), ('unknown', 0, False), ('unknown', 1, False),
     ('unknown', 1024 ** 3 - 1, False), ('unknown', 1024 ** 3, False),
