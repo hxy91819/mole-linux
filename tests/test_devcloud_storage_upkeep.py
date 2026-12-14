@@ -1040,10 +1040,14 @@ class TaggedImagePolicyTests(unittest.TestCase):
                execute=True, help_text='--max-used-space bytes', rm_failure=False, old_buildkit=False,
                prune_failure=False, final_query_failure=False, fallback_failure=False,
                multiple=False, final_inspect_failure=False, images_override=None, quiet=False,
-               cache_size="9GB", cache_error=False, older_witness=False, rm_keeps_tag=False):
+               cache_size="9GB", cache_error=False, older_witness=False, rm_keeps_tag=False,
+               registry_tag_time=None, final_tag_time=None, registry_event=None, registry_journal=False):
         from datetime import datetime, timezone
         old = {'Id': 'sha256:old', 'RepoTags': ['registry:5000/team/app:v1.0.0'],
                'Created': '2020-01-01T00:00:00Z', 'Size': 1234, 'Config': {'Labels': labels or {}}}
+        if registry_tag_time is not None:
+            old['RepoDigests'] = ['registry:5000/team/app@sha256:old']
+            old['Metadata'] = {'LastTagTime': registry_tag_time}
         newer = {'Id': 'sha256:new', 'RepoTags': ['registry:5000/team/app:v2.0.0'],
                  'Created': '2026-10-01T00:00:00Z', 'Size': 5678, 'Config': {'Labels': {}}}
         if recent:
@@ -1078,9 +1082,15 @@ class TaggedImagePolicyTests(unittest.TestCase):
                 if 'registry:5000/team/app:v1.0.0' in cmd:
                     if retag:
                         found[0]['Id'] = 'sha256:replacement'
+                    if final_tag_time:
+                        found[0]['Metadata'] = {'LastTagTime': final_tag_time}
                     if protect_final:
                         found[0]['Config'] = {'Labels': {'mole.protect': 'true'}}
                 data = json.dumps(found)
+            elif cmd[0] == 'journalctl':
+                data = '{}' if registry_journal else ''
+            elif cmd[:2] == ['docker', 'events']:
+                data = json.dumps(registry_event) if registry_event else ''
             elif cmd[:3] == ['docker', 'container', 'ls']:
                 queries += 1
                 rc = 1 if query_failure == 'ls' or (final_query_failure and queries > 1) else 0
@@ -1123,6 +1133,29 @@ class TaggedImagePolicyTests(unittest.TestCase):
 
     def test_tagged_repository_latest_kept(self):
         self.assert_kept('latest batch', latest=True)
+
+    def test_registry_version_keeps_recent_local_tag_and_docker_zero_time(self):
+        for last_tag in ('2099-01-01T00:00:00Z', '0001-01-01T00:00:00Z'):
+            with self.subTest(last_tag=last_tag):
+                rc, out, removed, _ = self.policy(registry_tag_time=last_tag)
+                self.assertEqual((rc, removed), (0, []), out)
+                self.assertIn('keep: registry image', out)
+                self.assertNotIn('eligible Docker images remain', out)
+
+    def test_registry_version_rechecks_local_tag_after_selection(self):
+        rc, out, removed, _ = self.policy(registry_tag_time='2020-01-01T00:00:00Z',
+                                          final_tag_time='2099-01-01T00:00:00Z')
+        self.assertEqual((rc, removed), (0, []), out)
+        self.assertIn('registry image tagged within 24 hours', out)
+
+    def test_registry_version_keeps_recent_use_with_no_remaining_container(self):
+        pull = {'Type': 'image', 'Action': 'pull', 'Actor': {'ID': 'registry:5000/team/app:v1.0.0'}}
+        for kwargs in ({'registry_event': pull}, {'registry_journal': True}):
+            rc, out, removed, _ = self.policy(registry_tag_time='2020-01-01T00:00:00Z', **kwargs)
+            self.assertEqual((rc, removed), (0, []), out)
+            self.assertIn('within 24 hours', out)
+        rc, out, removed, _ = self.policy(registry_tag_time='2020-01-01T00:00:00Z')
+        self.assertEqual((rc, len(removed)), (0, 1), out)
 
     def test_tagged_under_24_hours_kept(self):
         self.assert_kept('not older than 24 hours', recent=True)

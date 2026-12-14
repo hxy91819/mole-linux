@@ -114,6 +114,9 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
   保留最新整组全部变体，Created 并列最新的组也都保留。镜像 Created 不能证明 tag 的赋值时间，
   不将其称为 last-used。无法识别为提交/版本的 tag 按固定别名保留，包括 latest、local、stable。
   旧组的镜像 Created 严格超过 24h、没有任何容器（含 stopped/created）引用 image ID 时才删。
+  带 registry digest 的版本 tag 还检查本机 `Metadata.LastTagTime`、Docker 拉取/创建/启动事件及容器日志：
+  24h 内有拉取、赋标签或使用证据就保留；Docker 返回缺失或零值的本机 tag 时间也保留。
+  计划、删前复核和清理后可删校验用同一判定；commit 批规则保持不变。
   `mole.protect=true` / `devcloud.protect=true` 一律保留，悬空 prune 同样排除这两个标签。
   删除前复查精确 tag 指向、保护标签、24h、最新组证据和完整容器引用；未知即保留并 exit 1。
   单 tag 复查失败继续报告其他项；只用 `docker image rm <repo:tag>`，不加 force。

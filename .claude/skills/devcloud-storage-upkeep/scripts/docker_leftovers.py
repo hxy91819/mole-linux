@@ -281,6 +281,62 @@ def image_created(image):
     return created.timestamp()
 
 
+IMAGE_RETENTION_SECONDS = 24 * 3600
+
+
+def image_name(tag):
+    """Normalize the Docker Hub spellings used by pull and container events."""
+    tag = tag.removeprefix('docker.io/').removeprefix('index.docker.io/').removeprefix('library/')
+    return tag.rsplit('@', 1)[0] if '@' in tag else tag
+
+
+def registry_version_activity(tag, image):
+    # Registry-backed version tags include upstream service images. Leave
+    # commit-batch turnover governed by its existing build/refs policy.
+    if not image.get('RepoDigests') or not (image_batch(tag) or '').startswith('version:'):
+        return None
+    raw = (image.get('Metadata') or {}).get('LastTagTime')
+    try:
+        tagged = datetime.fromisoformat(raw.replace('Z', '+00:00')) if raw else None
+        if tagged is None or tagged.year == 1 or tagged.tzinfo is None:
+            return 'registry image local tag time unknown'
+        if time.time() - tagged.timestamp() <= IMAGE_RETENTION_SECONDS:
+            return 'registry image tagged within 24 hours'
+    except (ValueError, OverflowError, OSError, AttributeError):
+        return 'registry image local tag time unknown'
+    # Docker does not expose last-used on image inspect. Check recent use
+    # recorded by this host's journald driver, plus daemon pull/start events.
+    now = int(time.time())
+    since = now - IMAGE_RETENTION_SECONDS
+    name = image_name(tag)
+    aliases = {tag, name, 'docker.io/' + name}
+    if '/' not in name:
+        aliases.update(('library/' + name, 'docker.io/library/' + name, 'index.docker.io/library/' + name))
+    try:
+        journal = run(['journalctl', '--quiet', '--no-pager', '--since', f'@{since}', '--lines=1',
+                       '--output=json', *['IMAGE_NAME=' + a for a in sorted(aliases)]], timeout=10)
+        if journal.returncode:
+            return 'registry image recent use unknown'
+        if journal.stdout.strip():
+            return 'registry image used within 24 hours'
+        events = run(['docker', 'events', '--since', str(since), '--until', str(now),
+                      '--filter', 'event=pull', '--filter', 'event=create',
+                      '--filter', 'event=start', '--format', '{{json .}}'], timeout=10)
+        if events.returncode:
+            return 'registry image recent use unknown'
+        for line in events.stdout.splitlines():
+            event = json.loads(line)
+            actor = event.get('Actor') or {}
+            attrs = actor.get('Attributes') or {}
+            source = attrs.get('image') or event.get('from') or actor.get('ID') or ''
+            if (source == image['Id'] or source in (image.get('RepoDigests') or [])
+                    or image_name(source) == name):
+                return 'registry image pulled or used within 24 hours'
+    except (ValueError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired):
+        return 'registry image recent use unknown'
+    return None
+
+
 def owner_protected(image):
     labels = (image.get('Config') or {}).get('Labels') or {}
     return any(labels.get(key) == 'true' for key in ('mole.protect', 'devcloud.protect'))
@@ -351,10 +407,10 @@ def tagged_images(args, report, quiet_notes):
                 reason = 'fixed tag'
             elif tag in newest:
                 reason = 'latest batch'
-            elif time.time() - image_created(image) <= 24 * 3600:
+            elif time.time() - image_created(image) <= IMAGE_RETENTION_SECONDS:
                 reason = 'not older than 24 hours'
             else:
-                reason = None
+                reason = registry_version_activity(tag, image)
             if reason is None and args.execute:
                 # Rebind the exact tag and its strictly newer repository witness.
                 try:
@@ -378,7 +434,7 @@ def tagged_images(args, report, quiet_notes):
                     reason = 'tag changed'
                 elif owner_protected(current):
                     reason = 'owner protection'
-                elif time.time() - image_created(current) <= 24 * 3600:
+                elif time.time() - image_created(current) <= IMAGE_RETENTION_SECONDS:
                     reason = 'not older than 24 hours'
                 elif newest[0] not in (witness.get('RepoTags') or []) or image_created(witness) <= image_created(current):
                     reason = 'repository newer image changed'
@@ -392,6 +448,8 @@ def tagged_images(args, report, quiet_notes):
                     else:
                         if current['Id'] in fresh_references:
                             reason = 'container reference'
+                        else:
+                            reason = registry_version_activity(tag, current)
             entry['action'] = f'keep: {reason}' if reason else 'docker image rm ' + tag
             if reason is None and args.execute:
                 result = docker_mutation(['docker', 'image', 'rm', tag], timeout=600)
