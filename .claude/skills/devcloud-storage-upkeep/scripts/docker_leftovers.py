@@ -16,12 +16,14 @@ from datetime import datetime
 from decimal import Decimal
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 GIB = 2**30
@@ -282,6 +284,32 @@ def image_created(image):
 
 
 IMAGE_RETENTION_SECONDS = 24 * 3600
+IMAGE_FIRST_SEEN = Path.home() / '.local/state/devcloud-storage-upkeep/docker-image-first-seen.json'
+
+
+def observe_images(image_ids, *, persist, now=None):
+    """Record the first observation of each currently installed image ID."""
+    now = time.time() if now is None else now
+    try:
+        previous = json.loads(IMAGE_FIRST_SEEN.read_bytes())
+    except FileNotFoundError:
+        previous = {}
+    if not isinstance(previous, dict) or any(
+            type(at) not in (float, int) or not math.isfinite(at) or at < 0 for at in previous.values()):
+        raise ValueError('invalid Docker image first-seen ledger')
+    observed = {image_id: min(now, previous.get(image_id, now)) for image_id in image_ids}
+    if persist and observed != previous:
+        IMAGE_FIRST_SEEN.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w', dir=IMAGE_FIRST_SEEN.parent, delete=False) as output:
+            name = Path(output.name)
+            try:
+                json.dump(observed, output, sort_keys=True)
+                output.write('\n')
+                output.close()
+                name.replace(IMAGE_FIRST_SEEN)
+            finally:
+                name.unlink(missing_ok=True)
+    return observed
 
 
 def image_name(tag):
@@ -290,7 +318,7 @@ def image_name(tag):
     return tag.rsplit('@', 1)[0] if '@' in tag else tag
 
 
-def registry_version_activity(tag, image):
+def registry_version_activity(tag, image, first_seen):
     # Registry-backed version tags include upstream service images. Leave
     # commit-batch turnover governed by its existing build/refs policy.
     if not image.get('RepoDigests') or not (image_batch(tag) or '').startswith('version:'):
@@ -298,12 +326,14 @@ def registry_version_activity(tag, image):
     raw = (image.get('Metadata') or {}).get('LastTagTime')
     try:
         tagged = datetime.fromisoformat(raw.replace('Z', '+00:00')) if raw else None
-        if tagged is None or tagged.year == 1 or tagged.tzinfo is None:
-            return 'registry image local tag time unknown'
-        if time.time() - tagged.timestamp() <= IMAGE_RETENTION_SECONDS:
-            return 'registry image tagged within 24 hours'
+        tagged_at = tagged.timestamp() if tagged and tagged.year > 1 and tagged.tzinfo is not None else None
     except (ValueError, OverflowError, OSError, AttributeError):
-        return 'registry image local tag time unknown'
+        tagged_at = None
+    if tagged_at is None:
+        if time.time() - first_seen.get(image['Id'], time.time()) < IMAGE_RETENTION_SECONDS:
+            return 'registry image first seen within 24 hours'
+    elif time.time() - tagged_at <= IMAGE_RETENTION_SECONDS:
+        return 'registry image tagged within 24 hours'
     # Docker does not expose last-used on image inspect. Check recent use
     # recorded by this host's journald driver, plus daemon pull/start events.
     now = int(time.time())
@@ -367,7 +397,7 @@ def newest_batch_tags(tags, tag):
                   key=lambda name: image_created(tags[name]), reverse=True)
 
 
-def tagged_inventory():
+def tagged_inventory(image_ids=None):
     listed = run(['docker', 'image', 'ls', '-aq', '--no-trunc'], timeout=60)
     if listed.returncode:
         raise ValueError('image listing failed: ' + listed.stderr.strip())
@@ -376,16 +406,20 @@ def tagged_inventory():
     for image in images:
         # Parse every creation time before any removal: unknown inventory stays intact.
         image_created(image)
+        if image_ids is not None:
+            image_ids.add(image['Id'])
         for tag in image.get('RepoTags') or []:
             if ':' in tag.rsplit('/', 1)[-1] and not tag.startswith('<none>'):
                 tags[tag] = image
     return tags
 
 
-def tagged_images(args, report, quiet_notes):
+def tagged_images(args, report, quiet_notes, *, record_seen=False):
     target = 'docker old commit/version image batches'
     try:
-        tags = tagged_inventory()
+        image_ids = set()
+        tags = tagged_inventory(image_ids)
+        first_seen = observe_images(image_ids, persist=args.execute or record_seen)
         if not tags:
             return
         try:
@@ -410,7 +444,7 @@ def tagged_images(args, report, quiet_notes):
             elif time.time() - image_created(image) <= IMAGE_RETENTION_SECONDS:
                 reason = 'not older than 24 hours'
             else:
-                reason = registry_version_activity(tag, image)
+                reason = registry_version_activity(tag, image, first_seen)
             if reason is None and args.execute:
                 # Rebind the exact tag and its strictly newer repository witness.
                 try:
@@ -449,7 +483,7 @@ def tagged_images(args, report, quiet_notes):
                         if current['Id'] in fresh_references:
                             reason = 'container reference'
                         else:
-                            reason = registry_version_activity(tag, current)
+                            reason = registry_version_activity(tag, current, first_seen)
             entry['action'] = f'keep: {reason}' if reason else 'docker image rm ' + tag
             if reason is None and args.execute:
                 result = docker_mutation(['docker', 'image', 'rm', tag], timeout=600)
@@ -465,7 +499,7 @@ def tagged_images(args, report, quiet_notes):
 def verify_old_images(report, quiet_notes):
     """Use the same image policy on a new inventory after successful cleanup."""
     rows, notes = [], []
-    tagged_images(argparse.Namespace(execute=False), rows, notes)
+    tagged_images(argparse.Namespace(execute=False), rows, notes, record_seen=True)
     if report_failed(rows):
         report.extend(rows)
         quiet_notes.extend(notes)

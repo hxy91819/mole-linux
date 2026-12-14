@@ -781,6 +781,7 @@ class DockerLeftoversTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         self.lock = root / 'docker-cleanup.lock'
+        self.enterContext(mock.patch.object(leftovers, 'IMAGE_FIRST_SEEN', root / 'image-first-seen.json'))
         self.real_docker_producer = leftovers.docker_producer
         self.enterContext(mock.patch.object(leftovers, 'docker_producer', return_value=None))
         free_bytes = leftovers.free_bytes
@@ -1141,6 +1142,28 @@ class TaggedImagePolicyTests(unittest.TestCase):
                 self.assertEqual((rc, removed), (0, []), out)
                 self.assertIn('keep: registry image', out)
                 self.assertNotIn('eligible Docker images remain', out)
+
+    def test_zero_tag_time_uses_first_seen_across_executions(self):
+        zero = '0001-01-01T00:00:00Z'
+        ledger = leftovers.IMAGE_FIRST_SEEN
+        _, preview, removed, _ = self.policy(registry_tag_time=zero, execute=False)
+        self.assertIn('registry image first seen within 24 hours', preview)
+        self.assertFalse(ledger.exists())
+        rc, out, removed, _ = self.policy(registry_tag_time=zero)
+        self.assertEqual((rc, removed), (0, []), out)
+        first = json.loads(ledger.read_bytes())
+        self.assertIn('sha256:old', first)
+        rc, out, removed, _ = self.policy(registry_tag_time=zero)
+        self.assertEqual((rc, removed), (0, []), out)
+        self.assertEqual(json.loads(ledger.read_bytes()), first)
+        first['sha256:old'] -= 86401
+        ledger.write_text(json.dumps(first))
+        rc, out, removed, _ = self.policy(registry_tag_time=zero, final_reference=True)
+        self.assertEqual((rc, removed), (0, []), out)
+        self.assertIn('container reference', out)
+        rc, out, removed, _ = self.policy(registry_tag_time=zero)
+        self.assertEqual((rc, len(removed)), (0, 1), out)
+        self.assertNotIn('sha256:old', leftovers.observe_images({'sha256:new'}, persist=True))
 
     def test_registry_version_rechecks_local_tag_after_selection(self):
         rc, out, removed, _ = self.policy(registry_tag_time='2020-01-01T00:00:00Z',
