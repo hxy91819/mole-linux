@@ -91,6 +91,7 @@ def affected_root_sizes(rows, samples):
         if root:
             affected.setdefault(root, Counter())[row.get('reason', 'unknown')] += 1
     return [{'path': root, 'bytes_by_day': [sample.get(root) for sample in samples],
+             'in_use_only': all(in_use_reason(reason) for reason in affected[root]),
              'retention_reasons': [reason for reason, _ in sorted(
                  affected[root].items(), key=lambda pair: (-pair[1], pair[0]))[:5]]}
             for root in sorted(affected)]
@@ -114,9 +115,46 @@ TIME_WINDOW = re.compile(
 )
 
 
+def project_source_reason(reason):
+    return reason.startswith('BB project source') or (
+        reason.startswith('嵌套于 ') and '由该项目自行保留' in reason)
+
+
+def in_use_reason(reason):
+    if project_source_reason(reason):
+        return True
+    if retention_class(reason) == 'evidence-gap':
+        return False
+    return (reason.startswith(('BB environment', 'unarchived threads',
+                               'BB worktree belongs to unarchived thread'))
+            or bool(re.match(r'(?:(?:provider workspace )?active|BB activity) within ', reason)))
+
+
+def project_source_growth(stage, history, usable):
+    if not all(usable[-2:]):
+        return []
+    by_day = []
+    for report, ok in zip(history, usable):
+        rows = report.get('retention_items', report.get('items', [])) if ok else []
+        by_day.append({row['path']: row for row in rows
+                       if row.get('result', row.get('action')) in ('keep', 'kept')
+                       and project_source_reason(row.get('reason', '')) and type(row.get('bytes')) is int})
+    alerts = []
+    for path in sorted(by_day[-1].keys() & by_day[-2].keys()):
+        latest = by_day[-1][path]
+        sizes = [day.get(path, {}).get('bytes') for day in by_day]
+        if sizes[-1] - sizes[-2] > THRESHOLD:
+            alerts.append(dict(stage=stage, kind='project_source_daily_growth', path=path,
+                               reason=latest['reason'], bytes_by_day=sizes,
+                               growth_total_bytes=sizes[-1] - sizes[-2]))
+    return alerts
+
+
 def retention_class(reason):
     if reason.startswith(('unpushed refs', 'unpushed branch')):
         return 'protection'
+    if project_source_reason(reason):
+        return 'project-source'
     if TIME_WINDOW.fullmatch(reason):
         return 'time-window'
     return 'evidence-gap' if EVIDENCE_GAP.search(reason) else 'protection'
@@ -139,7 +177,7 @@ def protection_members(report):
     for row in rows:
         if row.get('result', row.get('action')) not in ('keep', 'kept') or not row.get('path'):
             continue
-        reason = row.get('reason', 'unknown').split(':', 1)[0].strip()[:80]
+        reason = row.get('reason', 'unknown').split(':', 1)[0].strip()
         if retention_class(reason) != 'protection':
             continue
         members = groups.setdefault(stable_reason(reason), {})
@@ -178,7 +216,8 @@ def retention_alerts(stage, ranking, history, usable, changes):
         paths = [path for path in common if not any(str(parent) in common for parent in Path(path).parents)]
         sizes = [sum(group[path] for path in paths) for group in groups]
         if sustained_growth(sizes):
-            growth = [dict(path=path, bytes=groups[-1][path], growth_bytes=groups[-1][path] - groups[0][path])
+            growth = [dict(path=path, bytes=groups[-1][path], growth_bytes=groups[-1][path] - groups[0][path],
+                           bytes_by_day=[group[path] for group in groups])
                       for path in paths if groups[-1][path] > groups[0][path]]
             growth.sort(key=lambda row: (-row['growth_bytes'], row['path']))
             alerts.append(dict(stage=stage, kind='retention_protection_continuous_growth',
@@ -200,6 +239,7 @@ def assess(days, invocations, reports, samples):
         status["retention_membership_changes"] = changes = []
         trends = retention_alerts(stage, ranking, history, usable, changes)
         alerts.extend(trends)
+        alerts.extend(project_source_growth(stage, history, usable))
         for change in changes:
             change["day"] = days[change.pop("sample_index")].isoformat()
         if stage == 'bb-environments':
@@ -213,7 +253,7 @@ def assess(days, invocations, reports, samples):
             status['affected_roots'] = affected_root_sizes(kept, samples)
             for growth in status['affected_roots']:
                 sizes = growth['bytes_by_day']
-                if not sustained_growth(sizes):
+                if growth['in_use_only'] or not sustained_growth(sizes):
                     continue
                 # Report a single alert when the same tree dominates a protection
                 # trend and its measured growth also explains the zero-delete alert.

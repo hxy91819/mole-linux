@@ -3952,6 +3952,16 @@ def linked_registrations(main):
     return primary, rows
 
 
+def uv_cache_git_placeholder(path):
+    if not re.fullmatch(r'sdists-v[0-9]+', os.path.basename(path)):
+        return False
+    try:
+        marker = os.lstat(os.path.join(path, '.git'))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISREG(marker.st_mode) and marker.st_size == 0
+
+
 def linked_inventory(sources):
     mains, failures = {}, []
     def inspect(path):
@@ -3960,7 +3970,7 @@ def linked_inventory(sources):
                 info = os.stat(path)
             except (FileNotFoundError, NotADirectoryError):
                 return None
-            if not stat.S_ISDIR(info.st_mode):
+            if not stat.S_ISDIR(info.st_mode) or uv_cache_git_placeholder(path):
                 return None
             return linked_registrations(path)
         except Exception as exc:
@@ -3990,7 +4000,8 @@ def linked_inventory(sources):
     registered = {row['path'] for entries in mains.values() for row in entries}
     failed_paths = {canonical(row['path']) for row in failures}
     for path in sources:
-        if os.path.isfile(os.path.join(path, '.git')) and canonical(path) not in registered and canonical(path) not in failed_paths:
+        if (os.path.isfile(os.path.join(path, '.git')) and canonical(path) not in registered
+                and canonical(path) not in failed_paths and not uv_cache_git_placeholder(path)):
             failures.append({'path': canonical(path), 'reason': 'gitfile is not a registered linked worktree (submodule/separate gitdir)'})
     return mains, failures
 

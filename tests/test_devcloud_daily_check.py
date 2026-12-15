@@ -173,7 +173,6 @@ def test_clean_path_does_not_reuse_injected_bb_cli(tmp_path, monkeypatch, versio
 
 
 @pytest.mark.parametrize('reasons', [
-    ['BB project source'] * 3,
     ['BB environment'] * 3,
     ['unarchived threads'] * 3,
     ['dirty working tree (including untracked)'] * 3,
@@ -293,11 +292,11 @@ def test_bb_storage_rescan_rejects_stale_report():
 def test_protection_growth_uses_only_shared_members(grow):
     reports = {}
     for i, day in enumerate(DAYS):
-        rows = [kept('/data/stable', (20 + i * 2 * grow) * GIB, reason='BB project source')]
+        rows = [kept('/data/stable', (20 + i * 2 * grow) * GIB, reason='BB environment')]
         if i == 0:
-            rows.append(kept('/data/removed', GIB, reason='BB project source'))
+            rows.append(kept('/data/removed', GIB, reason='BB environment'))
         for j in range(i):
-            rows.append(kept(f'/data/added-{j}', 10 * GIB, reason='BB project source'))
+            rows.append(kept(f'/data/added-{j}', 10 * GIB, reason='BB environment'))
         reports[('clones', day)] = dict(complete=True, items=rows, summary=sweep.summarize(rows))
     report = daily.assess(DAYS, {day: day for day in DAYS}, reports, [{}, {}, {}])
     changes = report['stages']['clones']['retention_membership_changes']
@@ -306,7 +305,7 @@ def test_protection_growth_uses_only_shared_members(grow):
     if grow:
         alert, = report['alerts']
         assert alert['bytes_by_day'] == [20 * GIB, 22 * GIB, 24 * GIB]
-        assert alert['largest_paths'] == [dict(path='/data/stable', bytes=24 * GIB, growth_bytes=4 * GIB)]
+        assert alert['largest_paths'] == [dict(path='/data/stable', bytes=24 * GIB, growth_bytes=4 * GIB, bytes_by_day=[20 * GIB, 22 * GIB, 24 * GIB])]
     else:
         assert report['alerts'] == []
 
@@ -386,3 +385,30 @@ def test_dev_instance_keeps_process_in_deleted_checkout_via_tmp_alias(tmp_path, 
     process.mkdir(parents=True)
     (process / 'cwd').symlink_to('/data/system-tmp/vanished/subdir (deleted)')
     assert '123 cwd' in storage.instance_in_use(tmp_path / 'instance', Path('/tmp/vanished'), process.parent)
+
+@pytest.mark.parametrize('reason', ['BB project source: proj', '嵌套于 /data/code/mono2，由该项目自行保留'])
+@pytest.mark.parametrize('delta', [3, 20, 21])
+def test_project_source_only_alerts_on_daily_growth_over_20_gib(reason, delta):
+    root = '/data/code/project'
+    sizes = [30 * GIB, 32 * GIB, (32 + delta) * GIB]
+    reports = {}
+    for day, size in zip(DAYS, sizes):
+        rows = [kept(root, size, reason=reason)]
+        reports[('clones', day)] = dict(complete=True, items=rows, summary=sweep.summarize(rows))
+    result = daily.assess(DAYS, {day: day for day in DAYS}, reports, [{root: s} for s in sizes])
+    assert result['stages']['clones']['retention']['by_bytes'][0]['reason'] in reason
+    assert [r['kind'] for r in result['alerts']] == (['project_source_daily_growth'] if delta > 20 else [])
+
+
+def test_zero_delete_reports_mixed_reasons_even_if_actionable_reason_outside_top_five():
+    root = '/data/code/project'
+    rows = [kept(root + '/locked', 1, reason='locked')]
+    for i in range(6):
+        rows.extend(kept(f'{root}/env-{i}-{j}', 1, reason=f'BB environment: env_{i}') for j in range(2))
+    reports = {('linked', day): dict(complete=True, items=rows) for day in DAYS}
+    samples = [{root: gib * GIB} for gib in (30, 32, 34)]
+    [alert] = daily.assess(DAYS, {day: day for day in DAYS}, reports, samples)['alerts']
+    assert alert['kind'] == 'zero_deletions_for_3_days_with_growth'
+    for r in reports.values():
+        r['items'] = rows[1:]
+    assert daily.assess(DAYS, {day: day for day in DAYS}, reports, samples)['alerts'] == []

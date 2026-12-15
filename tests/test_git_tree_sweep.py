@@ -4157,3 +4157,18 @@ def test_linked_bb_path_uses_thread_id_even_after_environment_rebind(case, monke
     monkeypatch.setattr(c.m, 'bb_list', lambda *a, **kw: [live_thread])
     with pytest.raises(c.m.ws.Keep, match='unarchived thread'):
         c.m.bb_worktree_guard(str(target), ctx, live=True)
+
+
+def test_linked_inventory_ignores_uv_empty_git_marker_but_keeps_real_registration(case):
+    c = case
+    target = linked(c)
+    cache = target / 'pm-cache' / 'sdists-v10'
+    cache.mkdir(parents=True)
+    (cache / '.git').touch()
+    broken = target / 'broken'
+    broken.mkdir()
+    (broken / '.git').write_text('invalid nonempty gitfile')
+    mains, failures = c.m.linked_inventory([str(c.repo), str(target), str(cache), str(broken)])
+    assert str(target) in {row['path'] for row in mains[str(c.repo)]}
+    assert [row['path'] for row in failures] == [str(broken)]
+    assert (cache / '.git').is_file()

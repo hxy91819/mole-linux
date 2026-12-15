@@ -174,3 +174,15 @@ def test_daily_git_requires_one_complete_invocation_including_brake(fault):
             assert inv in message
         if fault == 'late':
             assert '/reports/git-tree-sweep-' in message
+
+
+def test_git_alert_notification_uses_chinese_labels_deduplicated_and_bounded():
+    c = daily.Check()
+    alert = dict(stage='linked', kind='zero_deletions_for_3_days_with_growth',
+                 path='/data/worktrees', bytes_by_day=[n * 2**30 for n in (7, 8, 11)],
+                 retention_reasons=['BB environment: e1', 'BB environment: e2',
+                                    'active within 24h', 'unpushed branch', 'locked'])
+    c.issue(8, 'git-alert', 'expectation', alert, 'command')
+    assert daily.render(NOW, c.issues).splitlines()[1] == (
+        '- 第 8 项 Git 日检：关联工作树｜/data/worktrees｜三天大小：7.00 GiB → 8.00 GiB → 11.00 GiB'
+        '｜主要保留原因：BB 环境或未归档线程、24 小时内活跃、分支未推送')

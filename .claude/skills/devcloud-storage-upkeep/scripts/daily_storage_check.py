@@ -665,6 +665,33 @@ def check_growth(c, data, now):
                 alert, cmd, severity)
 
 
+def git_retention_label(reason):
+    labels = (
+        (r'^嵌套于 ', '由所属项目保留'), (r'^BB project source', 'BB 项目源'),
+        (r'^BB environment|BB worktree|^unarchived threads', 'BB 环境或未归档线程'),
+        (r'^(?:provider workspace )?active within 24h|^BB activity within 24h', '24 小时内活跃'),
+        (r'active within', '近期活跃'), (r'^(?:process|live process)', '活进程引用'),
+        (r'dirty snapshot would transform', 'Git 属性可能改写文件'),
+        (r'dirty|stash', '有未提交改动'), (r'unpushed', '分支未推送'),
+        (r'registration|gitdir|invalid git', 'Git 登记异常'), (r'^locked', '工作树已锁定'),
+        (r'credential', '含凭据'), (r'collision', '名称碰撞'), (r'remote', '远端证据不足'),
+        (r'timeout|exceeded|budget', '检查超时'), (r'reference', '仍有引用'),
+    )
+    return next((label for pattern, label in labels if re.search(pattern, reason, re.I)), '保留证据待核查')
+
+
+def git_alert_text(alert):
+    stage = {'clones': '独立克隆', 'linked': '关联工作树', 'bb-environments': 'BB 环境'}
+    largest = (alert.get('largest_paths') or [{}])[0]
+    path = alert.get('path') or largest.get('path') or '未定位'
+    sizes = largest.get('bytes_by_day') or alert.get('bytes_by_day') or [None, None, largest.get('bytes', alert.get('bytes'))]
+    trend = ' → '.join(f'{size / GIB:.2f} GiB' if size is not None else '无数据' for size in sizes)
+    reasons = alert.get('retention_reasons') or [alert['reason']]
+    labels = list(dict.fromkeys(git_retention_label(reason) for reason in reasons))[:3]
+    return (f'{stage.get(alert["stage"], alert["stage"])}｜{path}｜三天大小：{trend}'
+            f'｜主要保留原因：{"、".join(labels)}')
+
+
 def check_git(c, data, now):
     path = 'daily_git_cleanup_check.py'
     probe = c.value(data, 'git', 8, path)
@@ -816,6 +843,9 @@ def render(now, issues):
     for key in sorted(issues, key=lambda k: (issues[k]['item'], k)):
         row = issues[key]
         item = row['item']
+        if item == 8 and isinstance(row['actual'], dict) and 'kind' in row['actual']:
+            lines.append(f'- 第 8 项 {NAMES[8]}：{git_alert_text(row["actual"])}')
+            continue
         actual = ' '.join(fmt(row['actual']).splitlines())
         lines.append(f'- 第 {item} 项 {NAMES[item]}：期望 {fmt(row["expected"])}；实测 {actual[:1600]}；证据：{row["evidence"]}')
     return '\n'.join(lines)
