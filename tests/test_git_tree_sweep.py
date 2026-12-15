@@ -4172,3 +4172,64 @@ def test_linked_inventory_ignores_uv_empty_git_marker_but_keeps_real_registratio
     assert str(target) in {row['path'] for row in mains[str(c.repo)]}
     assert [row['path'] for row in failures] == [str(broken)]
     assert (cache / '.git').is_file()
+
+
+@pytest.mark.parametrize('fault', [None, 'restore-mismatch', 'changed', 'credential'])
+def test_attributes_bundle_keeps_index_and_verifies_raw_worktree_bytes(case, monkeypatch, fault):
+    import tarfile
+
+    c = case
+    path = str(c.repo)
+    (c.repo / '.gitattributes').write_text('a text eol=crlf\nuntracked.txt text\n')
+    (c.repo / 'deleted.txt').write_text('original\n')
+    shell('git', 'add', '.gitattributes', 'deleted.txt', cwd=c.repo)
+    shell('git', 'commit', '-qm', 'attributes fixture', cwd=c.repo)
+    (c.repo / 'a').write_bytes(b'staged\r\n')
+    shell('git', 'add', 'a', cwd=c.repo)
+    (c.repo / 'a').write_bytes(b'working\r\n')
+    (c.repo / 'untracked.txt').write_bytes(b'exact\r\n')
+    (c.repo / 'deleted.txt').unlink()
+    (c.repo / 'node_modules').mkdir()
+    (c.repo / 'node_modules/cert.pem').write_bytes(b'dependency fixture')
+    if fault == 'credential':
+        (c.repo / 'private.key').write_bytes(b'credential fixture')
+    shell('git', 'remote', 'remove', 'origin', cwd=c.repo)
+    monkeypatch.setattr(sys.modules[__name__], 'OLD', time.time() - 31 * 86400)
+    age(c.repo)
+    root = c.root / 'archive'
+    monkeypatch.setattr(c.m, 'BUNDLE_ROOT', str(root))
+    monkeypatch.setattr(c.m, 'dirty_live_guard', lambda _: None)
+    inventory = inv(c)
+    row = c.m.plan(path, 'clone', inventory, {}, {})
+    if fault == 'credential':
+        assert row['action'] == 'keep' and 'credential' in row['reason'] and not root.exists()
+        return
+    assert row['action'] == 'archive+remove', row
+    original_index = (c.repo / '.git/index').read_bytes()
+    if fault == 'restore-mismatch':
+        raw_sha = c.m.raw_sha
+        monkeypatch.setattr(c.m, 'raw_sha', lambda stream: 'bad' if '/restored/' in str(stream.name) else raw_sha(stream))
+        with pytest.raises(c.m.ws.Keep, match='SHA-256 restore verification failed'):
+            c.m.archive_bundle(row, c.root / 'events')
+        assert c.repo.exists() and not list(root.glob('raw-*'))
+        return
+    trees = c.m.archive_bundle(row, c.root / 'events')
+    assert original_index == (c.repo / '.git/index').read_bytes()
+    rec = json.loads(Path(row['raw_archive']['receipt']).read_bytes())
+    assert rec['skipped_credentials'] == ['node_modules/cert.pem'] and rec['deleted'] == ['deleted.txt']
+    recovery = c.root / 'recovery'
+    recovery.mkdir()
+    shell('sh', '-c', rec['git']['restore_dirty'], cwd=recovery)
+    checkout = recovery / 'recovered'
+    assert shell('git', 'show', ':a', cwd=checkout) == 'staged'
+    with tarfile.open(rec['tar']) as tar:
+        assert set(tar.getnames()) == {'a', 'untracked.txt'}
+    shell('sh', '-c', rec['restore_overlay'], cwd=checkout)
+    assert (checkout / 'a').read_bytes() == b'working\r\n'
+    assert (checkout / 'untracked.txt').read_bytes() == b'exact\r\n'
+    if fault == 'changed':
+        (c.repo / 'untracked.txt').write_bytes(b'changed\r\n')
+        with pytest.raises(c.m.ws.Keep, match='content.*changed'):
+            c.m.confirm_dirty(row, row, trees)
+    else:
+        c.m.confirm_dirty(row, row, trees)

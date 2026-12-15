@@ -180,7 +180,8 @@ BB owner 盘点任务 `auto_ziaxnfa6kx4` 每天 05:45（Asia/Shanghai），调�
 脏 Git 副本归档适用 storage-rules 的 30 天例外。线上 launcher 的脚本设置
 `MOLE_DEVCLOUD_SITE` 为本机私有站点配置文件的绝对路径；未配置私有 origin 的脏副本保留。
 部署前分别用 `--dirty-only` 预演 linked 和 clone，报告中的 `dirty_archive`、`archive_url`、`idle_hours`、
-`bytes` 给出候选证据。执行加 `--execute --dirty-only --reviewed-preview <报告>`，只处理这批脏副本。推送核验后从
+`bytes` 给出候选证据。Git attributes 生效时，`dirty_archive.raw_worktree` 列出原字节文件和删除项；
+归档后 `raw_archive` 记录经试恢复验哈希的 tar 和回执，详见 storage-rules。执行加 `--execute --dirty-only --reviewed-preview <报告>`，只处理这批脏副本。推送核验后从
 报告 `archives` 取 `restore`，或在空闲恢复副本里运行 `restore_dirty`，恢复原 HEAD、暂存内容
 与未跟踪文件；如需恢复 stash，按报告 `stash_restore` 顺序执行。
 
@@ -201,7 +202,7 @@ Clone 执行先处理普通候选，再处理本地 bundle；bundle 内优先处
 
 ## 2. 不可变快照与发布
 
-仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `a4d498b33fa9ee22`），包含
+仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `9cba665d9eda2a38`），包含
 `git_tree_sweep_bb_cli.py`、`bb_environment_sweep.py`、`git_tree_sweep.py`、`git_tree_sweep_run.sh`、
 `git_tree_sweep_worker.sh`、`worktree_sweep.py`、`tmp_clone_sweep.py`、
 `daily_git_cleanup_check.py`、`bb_storage_maintenance.py` 九个脚本和 `manifest.json`。上一版七脚本性能快照为 `3c35f7ad513b5140`。

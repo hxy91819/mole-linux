@@ -25,6 +25,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import tarfile
 import threading
 import time
 from urllib.parse import urlsplit, unquote
@@ -2370,6 +2371,124 @@ def dirty_activity(workspace_latest, gitdir, shared_logs=()):
     return latest
 
 
+def dirty_attributes(path, paths):
+    for offset in range(0, len(paths), 128):
+        attrs = dirty_git(path, 'check-attr', '-z', 'filter', 'text', 'eol',
+                          'working-tree-encoding', 'ident', '--', *paths[offset:offset+128])
+        if any(value not in ('unspecified', 'unset') for value in attrs.split('\0')[2::3]):
+            return True
+    return False
+
+
+@contextlib.contextmanager
+def raw_dirty_file(path, rel):
+    if any(part in ('', '.', '..', '.git') for part in rel.split('/')) or credential_path(rel):
+        raise ws.Keep('unsafe path in raw dirty archive: ' + rel)
+    with physical_parent(os.path.join(path, rel), trusted=True) as (fd, name):
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ws.Keep('raw dirty archive only accepts independent regular files')
+            yield stream, info
+
+
+def raw_sha(stream):
+    h = hashlib.sha256()
+    while data := stream.read(1024 * 1024):
+        checkpoint()
+        h.update(data)
+    return h.hexdigest()
+
+
+def raw_dirty_manifest(path, paths):
+    files, deleted = {}, []
+    for rel in sorted(set(paths)):
+        checkpoint()
+        try:
+            with raw_dirty_file(path, rel) as (stream, info):
+                files[rel] = {'sha256': raw_sha(stream), 'size': info.st_size, 'mode': stat.S_IMODE(info.st_mode)}
+        except FileNotFoundError:
+            deleted.append(rel)
+    return {'files': files, 'deleted': deleted}
+
+
+def raw_dirty_archive(row, git_receipt, log):
+    raw = (row.get('dirty_archive') or {}).get('raw_worktree')
+    if raw is None:
+        return
+    root = Path(BUNDLE_ROOT)
+    with physical_parent(str(root), trusted=True, missing_leaf=True) as (fd, name):
+        try:
+            os.mkdir(name, 0o700, dir_fd=fd)
+            os.fsync(fd)
+        except FileExistsError:
+            pass
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ws.Keep('raw archive directory is not private and physical')
+    record = dict(original_path=row['path'], original_head=row['head'], git=git_receipt, **raw)
+    key = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+    dest = root / ('raw-' + key)
+    record.update(tar=str(dest / 'worktree.tar'),
+                  restore_overlay=shlex.join(['tar', '-xf', str(dest / 'worktree.tar')]),
+                  restore_order='Run Git restore_dirty first in an empty destination, remove the listed deleted paths, then overlay tar.')
+    with tempfile.TemporaryDirectory(prefix='.raw-', dir=root) as scratch:
+        stage = Path(scratch) / 'payload'
+        stage.mkdir(mode=0o700)
+        temp_tar = stage / 'worktree.tar'
+        with tarfile.open(temp_tar, 'w', format=tarfile.PAX_FORMAT) as tar:
+            for rel, expected in raw['files'].items():
+                checkpoint()
+                with raw_dirty_file(row['path'], rel) as (stream, info):
+                    member = tarfile.TarInfo(rel)
+                    member.size, member.mode = info.st_size, stat.S_IMODE(info.st_mode)
+                    if member.size != expected['size'] or member.mode != expected['mode']:
+                        raise ws.Keep('raw dirty file changed during archive')
+                    tar.addfile(member, stream)
+        payload = dest / 'worktree.tar'
+        receipt = dest / 'receipt.json'
+        exists = os.path.lexists(dest)
+        if exists:
+            if (dest.is_symlink() or any(not f.is_file() or f.is_symlink() for f in (payload, receipt))
+                    or json.loads(receipt.read_text()) != record):
+                raise ws.Keep('existing raw dirty archive disagrees with receipt')
+        # Restore regular files only, under a fresh temporary directory.
+        restored = Path(scratch) / 'restored'
+        restored.mkdir()
+        observed = {}
+        with tarfile.open(payload if exists else temp_tar, 'r') as tar:
+            for member in tar:
+                checkpoint()
+                rel = member.name
+                if not member.isreg() or rel not in raw['files'] or rel in observed:
+                    raise ws.Keep('unexpected member in raw dirty tar')
+                expected = raw['files'][rel]
+                if (member.size, member.mode) != (expected['size'], expected['mode']):
+                    raise ws.Keep('raw dirty tar metadata verification failed')
+                target = restored / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open('xb') as out, tar.extractfile(member) as incoming:
+                    while data := incoming.read(1024 * 1024):
+                        checkpoint()
+                        out.write(data)
+                with target.open('rb') as stream:
+                    observed[rel] = raw_sha(stream)
+        if observed != {rel: f['sha256'] for rel, f in raw['files'].items()}:
+            raise ws.Keep('raw dirty tar SHA-256 restore verification failed')
+        if not exists:
+            (stage / receipt.name).write_text(json.dumps(record, ensure_ascii=True, indent=2) + '\n')
+            for f in (temp_tar, stage / receipt.name):
+                f.chmod(0o400)
+                sync_file(f)
+            sync_directory(stage)
+            checkpoint()
+            stage.rename(dest)
+            sync_directory(root)
+    row['raw_archive'] = dict(record, receipt=str(receipt), bytes=payload.stat().st_size,
+                              identities=[copy_identity(f) for f in (payload, receipt)])
+    persist(log, dict(row, event='raw_tar_verified'))
+
+
 def dirty_state(path, gitdir, latest, changes, stashes):
     if time.time() - latest < DIRTY_IDLE:
         raise ws.Keep('stash exists; dirty archive requires 30 days idle' if stashes
@@ -2410,7 +2529,11 @@ def dirty_state(path, gitdir, latest, changes, stashes):
             continue
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ws.Keep('dirty path is not an independent regular file')
-    return {'status_sha256': hashlib.sha256(changes.encode()).hexdigest(), 'stashes': stashes}
+    state = {'status_sha256': hashlib.sha256(changes.encode()).hexdigest(), 'stashes': stashes}
+    if paths and dirty_attributes(path, paths):
+        skipped = sorted(set(rel for rel in ignored.split('\0') if rel and credential_path(rel)))
+        state['raw_worktree'] = dict(raw_dirty_manifest(path, paths), skipped_credentials=skipped)
+    return state
 
 
 def dirty_origin(path):
@@ -2482,18 +2605,17 @@ def dirty_trees(row):
             raise ws.Keep('dirty status changed before building snapshot')
         records = [record for record in changes.split('\0') if record]
         paths = [record[3:] for record in records]
-        # Reject clean filters, EOL transforms, and encoding transforms on
-        # changed files rather than silently archiving different bytes.
-        for offset in range(0, len(paths), 128):
-            attrs = dirty_git(path, 'check-attr', '-z', 'filter', 'text', 'eol',
-                              'working-tree-encoding', 'ident', '--', *paths[offset:offset+128])
-            if any(value not in ('unspecified', 'unset') for value in attrs.split('\0')[2::3]):
-                raise ws.Keep('dirty snapshot would transform files via Git attributes')
+        raw = (row.get('dirty_archive') or {}).get('raw_worktree')
+        if dirty_attributes(path, paths):
+            if raw is None or raw_dirty_manifest(path, paths) != {k: raw[k] for k in ('files', 'deleted')}:
+                raise ws.Keep('raw dirty archive content or Git attributes changed')
+        elif raw is not None:
+            raise ws.Keep('Git attributes changed before snapshot')
         # The scratch index already includes staged changes. Limit add to
         # the observed worktree changes so a new file cannot race into a push.
         tracked = [record[3:] for record in records if record[:2] != '??' and record[1] != ' ']
         untracked = [record[3:] for record in records if record[:2] == '??']
-        for mode, selected in (('-u', tracked), ('-A', untracked)):
+        for mode, selected in (() if raw is not None else (('-u', tracked), ('-A', untracked))):
             if not selected:
                 continue
             # Tracked descendants of an ignored directory remain tracked.
@@ -2586,12 +2708,18 @@ def archive_dirty(row, stamp, log):
     push_dirty_refspecs(path, url, [f'{sha}:{ref}'], verify=[arc])
     row['archives'].append(arc)
     persist(log, dict(row, event='archive_verified'))
+    raw_dirty_archive(row, arc, log)
     return trees
 
 
 def confirm_dirty(row, current, trees):
     if current.get('dirty_archive') != row['dirty_archive'] or dirty_trees(row) != trees:
         raise ws.Keep('dirty worktree content or stash changed after archive')
+    if row['dirty_archive'].get('raw_worktree') is not None:
+        archive = row.get('raw_archive', {})
+        if not archive or any(copy_identity(archive[k]) != identity
+                              for k, identity in zip(('tar', 'receipt'), archive['identities'], strict=True)):
+            raise ws.Keep('raw dirty archive missing or changed after verification')
     dirty_live_guard(row['path'])
 
 
@@ -3010,6 +3138,7 @@ def archive_bundle(row, log):
                         sync_directory(root)
                     row['bundle_archive'] = record
                     persist(log, dict(row, event='bundle_verified'))
+                    raw_dirty_archive(row, record, log)
                     return trees
                 # Failed donor verification must not contaminate the empty
                 # repository used to verify a newly produced bundle.
@@ -3039,6 +3168,7 @@ def archive_bundle(row, log):
                 sync_directory(root)
     row['bundle_archive'] = record
     persist(log, dict(row, event='bundle_verified'))
+    raw_dirty_archive(row, record, log)
     return trees
 
 
@@ -3538,7 +3668,8 @@ def reviewed_comparison(rows, preview_path):
             return base
         state = item['dirty_archive']
         return (*base, item.get('archive_url'), tuple(item['identity']), item['head'],
-                state['status_sha256'], tuple(state['stashes']))
+                state['status_sha256'], tuple(state['stashes']),
+                json.dumps(state.get('raw_worktree'), sort_keys=True))
     allowed = {key(item) for item in preview['items'] if item['action'] in ('remove', 'archive+remove')}
     added = [{'path': item['path'], 'type': item['type']} for item in rows
              if item['action'] != 'keep' and key(item) not in allowed]
