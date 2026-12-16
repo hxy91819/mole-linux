@@ -140,10 +140,8 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
   `buildkit v0.17.0+ is required for max-used-space and min-free-space filters`；仅此明确拒绝
   可回退 `--keep-storage 10000000000`，不对权限/daemon 等真实错误重试，失败 exit 1。
   参数传明确字节，避免 buildx 的 MemBytes/RAMInBytes 把 `10GB` 解释为10GiB，与十进制告警线不一致。
-  每次 execute 后读一次 `docker system df --format '{{json .}}'` 的 Build Cache Size（Docker 显示精度），
-  超过 10,000,000,000 bytes 时即使 prune rc=0/回收0B 也输出 WARNING 并 exit 1；缺类、无效数值、
-  查询失败或超时按未知报错，不当0。仍被 Docker 锁定/共享的记录交 `docker buildx du --verbose`
-  核实，不以超限为理由删容器、镜像或 Docker data-root。
+  上限动作以原生 prune 的退出状态判断；成功表示已执行容量目标，仍被锁定或共享的记录可能不可回收。
+  清理及日检不另跑容量复核；07:00 分类计量继续观察占用。
 - **匿名测试 DB 卷满 1 小时即清**：无任何容器引用、名称为 64 位十六进制且只带
   `com.docker.volume.anonymous` 标签、内容是 MySQL/PostgreSQL 数据目录或为空，创建满 1 小时即
   `docker volume rm <id>`。容器已删的匿名卷没有任何程序还能挂回去；命名卷、compose 卷与 retained 登记照旧。

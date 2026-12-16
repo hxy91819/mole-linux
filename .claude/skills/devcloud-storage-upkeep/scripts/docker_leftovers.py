@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
-from decimal import Decimal
 import fcntl
 import json
 import math
@@ -231,17 +230,17 @@ def docker_caps(args, report, quiet_notes):
         lock = hold_docker_lock(DOCKER_LOCK_WAIT_SECONDS if args.execute else 0)
     except OSError as exc:
         report.append({'target': 'docker', 'action': 'Docker cleanup lock unavailable', 'failed': True})
-        quiet_notes.append(f'docker: Docker cleanup lock unavailable: {exc}; cache limit not checked')
+        quiet_notes.append(f'docker: Docker cleanup lock unavailable: {exc}; cache prune not confirmed')
         return
     if lock is None:
         report.append({"target": "docker", "action": "skipped: Docker cleanup lock busy"})
-        quiet_notes.append('docker: skipped: Docker cleanup lock busy; no Docker cleanup executed; cache limit not checked')
+        quiet_notes.append('docker: skipped: Docker cleanup lock busy; no Docker cleanup executed; cache prune not confirmed')
         return
     try:
         check_docker_activity()
         _docker_caps_locked(args, report, quiet_notes)
     except DockerCleanupBlocked as exc:
-        reason = f'cleanup blocked: {exc}; remaining Docker cleanup not executed; cache limit not checked'
+        reason = f'cleanup blocked: {exc}; remaining Docker cleanup not executed; cache prune not confirmed'
         report.append({'target': 'docker', 'action': reason, 'failed': isinstance(exc.__cause__, OSError)})
         quiet_notes.append(f'docker: {reason}')
     finally:
@@ -526,33 +525,6 @@ def builder_cap(report, quiet_notes):
         return None
 
 
-def verify_builder_limit(report, quiet_notes):
-    """Check Docker's post-prune total even when prune reports successful zero reclaim."""
-    target = 'docker BuildKit cache limit verification'
-    try:
-        result = run(['docker', 'system', 'df', '--format', '{{json .}}'], timeout=240)
-        if result.returncode:
-            raise ValueError(result.stderr.strip() or 'docker system df failed')
-        rows = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-        sizes = [row['Size'] for row in rows if row.get('Type') == 'Build Cache']
-        if len(sizes) != 1:
-            raise ValueError('missing or duplicate Build Cache summary')
-        match = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(B|kB|KB|MB|GB|TB|KiB|MiB|GiB|TiB)', sizes[0])
-        if not match:
-            raise ValueError('invalid Build Cache size: ' + str(sizes[0]))
-        units = {'B': 1, 'kB': 1000, 'KB': 1000, 'MB': 10**6, 'GB': 10**9, 'TB': 10**12,
-                 'KiB': 2**10, 'MiB': 2**20, 'GiB': 2**30, 'TiB': 2**40}
-        size = int(Decimal(match.group(1)) * units[match.group(2)])
-        over = size > BUILD_CACHE_LIMIT_BYTES
-        report.append({'target': target, 'bytes': size, 'limit_bytes': BUILD_CACHE_LIMIT_BYTES,
-                       'action': 'WARNING: build cache still exceeds 10GB' if over else 'within limit', 'failed': over})
-        if over:
-            quiet_notes.append(f'WARNING: docker BuildKit cache still {size} bytes after prune, limit {BUILD_CACHE_LIMIT_BYTES}; inspect docker buildx du --verbose for shared/in-use records')
-    except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
-        report.append({'target': target, 'action': 'measure failed', 'error': str(exc)})
-        quiet_notes.append(f'{target}: measure failed: {exc}')
-
-
 def _docker_caps_locked(args, report, quiet_notes):
     tagged_images(args, report, quiet_notes)
     vols = anonymous_db_volumes(args.volume_min_age_minutes * 60)
@@ -621,10 +593,8 @@ def _docker_caps_locked(args, report, quiet_notes):
                                    + (f" {result.stderr.strip()}" if result.returncode else ""))
         report.append(entry)
 
-    if args.execute:
-        verify_builder_limit(report, quiet_notes)
-        if not report_failed(report):
-            verify_old_images(report, quiet_notes)
+    if args.execute and not report_failed(report):
+        verify_old_images(report, quiet_notes)
 
 
 def report_failed(report):

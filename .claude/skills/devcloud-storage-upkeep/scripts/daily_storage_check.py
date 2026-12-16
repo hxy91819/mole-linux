@@ -4,7 +4,6 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta, timezone
-from decimal import Decimal
 import fcntl
 import gzip
 import json
@@ -142,19 +141,6 @@ def cache_probe(path):
     return {'physical': True, 'bytes': int(command(['du', '-sx', '-B1', str(path)], 240).split()[0]),
             'old': command(['find', str(path), '-mindepth', '2', '-maxdepth', '2', '-type', 'f',
                             '-name', '*-[ad]', '-mmin', '+1520', '-print', '-quit'], 120)}
-
-
-def docker_cache():
-    rows = list(json_lines(command(['docker', 'system', 'df', '--format', '{{json .}}'], 240)))
-    sizes = [row['Size'] for row in rows if row.get('Type') == 'Build Cache']
-    if len(sizes) != 1:
-        raise ValueError('Build Cache summary missing or duplicate')
-    units = dict(B=1, kB=1000, KB=1000, MB=10**6, GB=10**9, TB=10**12,
-                 KiB=2**10, MiB=2**20, GiB=2**30, TiB=2**40)
-    match = re.fullmatch(r'(\d+(?:\.\d+)?)\s*([A-Za-z]+)', sizes[0])
-    if not match or match[2] not in units:
-        raise ValueError(f'unknown Build Cache size: {sizes[0]}')
-    return int(Decimal(match[1]) * units[match[2]])
 
 
 def slot(now, hour, minute):
@@ -321,7 +307,6 @@ def collect(now):
                   'tmpfiles': lambda: {'conf': Path('/etc/tmpfiles.d/tmp.conf').read_text(),
                                        'result': command(['systemctl', 'show', 'systemd-tmpfiles-clean.service',
                                                           '-p', 'Result', '--value'])},
-                  'docker_cache': docker_cache,
                   'retention': lambda: bb_json('storage', 'retention')['policy'],
                   'cursor_state': lambda: read(METRICS / 'cursor-sessions/latest.json'),
                   'cursor_update_state': lambda: read(Path.home() / '.local/state/agent-cli-updates/cursor.json')}
@@ -410,7 +395,10 @@ def check_tasks(c, data, now):
                 c.notes['opencraft:failed-schedules'] = bad
             else:
                 c.issue(item, key + ':run-status', f'{key} 定时状态为 {"/".join(latest_allowed)}',
-                    [{k: r.get(k) for k in ('id', 'status', 'exitCode', 'error', 'scheduledFor')} for r in bad],
+                    [dict({k: r.get(k) for k in ('id', 'status', 'exitCode', 'error', 'scheduledFor')},
+                          error=next((line for line in (r.get('output') or '').splitlines()
+                                      if re.search(r'rc=[1-9]|measure failed|timed out', line)), r.get('error'))
+                          if key == 'docker' else r.get('error')) for r in bad],
                     task_cmd(key, bad[0]))
         if key == 'go':
             c.notes['go:bazel'] = [line for line in (latest.get('output') or '').splitlines()
@@ -438,15 +426,10 @@ def check_docker_runs(c, _, runs, now):
         if any(s in output for s in ('Docker cleanup lock busy', 'maintenance lock busy')):
             locks.append(r)
         for line in output.splitlines():
-            if any(t in line for t in ('build/push active', 'activity unknown', 'cache limit not checked')):
+            if any(t in line for t in ('build/push active', 'activity unknown', 'cache limit not checked', 'cache prune not confirmed')):
                 info.append({'run': r['id'], 'detail': line})
             if 'eligible Docker images remain after cleanup' in line:
                 c.issue(1, 'docker:old-images', '清理后无符合删除条件的旧镜像', line, task_cmd('docker', r))
-            if 'WARNING: docker BuildKit cache still' in line or 'cache limit verification: measure failed' in line:
-                info.append({'run': r['id'], 'detail': line, 'exit': r.get('exitCode')})
-                if r.get('exitCode') != 1:
-                    c.issue(1, 'docker:cache-check-exit', '缓存超上限或测量失败须 exit=1',
-                            {'detail': line, 'exit': r.get('exitCode')}, task_cmd('docker', r))
     pairs = [(a, b) for a, b in zip(locks, locks[1:]) if b['scheduledFor'] - a['scheduledFor'] == 3600_000]
     if pairs:
         c.issue(1, 'docker:consecutive-lock', '不能连续两个整点定时轮因锁跳过',
@@ -597,12 +580,6 @@ def check_growth(c, data, now):
         if seen != expected or seen.get('deleteStorageOnArchive') is not False:
             c.issue(6, 'retention', expected, seen, 'bb storage retention')
         c.notes['retention'] = retention
-    docker = "docker system df --format '{{json .}}'"
-    size = c.value(data, 'docker_cache', 6, docker)
-    if size is not None:
-        c.notes['docker:build-cache:current'] = size
-        if size > 10_000_000_000:
-            c.issue(6, 'docker:build-cache:current', 'Build Cache ≤10000000000 B', info_size(size), docker, size)
     tasks = data.get('tasks', {})
     updater = c.value(tasks, 'cursor-update', 6, task_cmd('cursor-update'))
     state = c.value(data, 'cursor_update_state', 6, '~/.local/state/agent-cli-updates/cursor.json')
@@ -836,9 +813,72 @@ def select_notices(issues, prior):
     return notified, {'active': active}
 
 
+TASK_LABELS = {'docker': 'Docker 清理', 'git': 'Git 清理', 'growth': '增长计量',
+               'cursor': 'Cursor 会话清理', 'cursor-update': 'Cursor CLI 更新',
+               'opencraft': 'OpenCraft 修剪', 'pnpm': 'pnpm 清理', 'go': 'Go/Bazel 清理',
+               'brake': '水位刹车', 'native': 'BB 原生清理', 'retired': '旧 tmp clone 任务'}
+FIELD_LABELS = {
+    'path': '路径', 'root': '路径', 'stage': '阶段', 'report': '报告', 'invocation': '执行编号',
+    'exit': '退出码', 'exitCode': '退出码', 'error': '原因', 'reason': '原因', 'status': '状态',
+    'complete': '完整', 'scan': '扫描', 'failed': '失败数', 'bytes': '字节',
+    'candidate_count': '候选数', 'candidate_bytes': '候选字节', 'removed_count': '删除数',
+    'removed_bytes': '删除字节', 'cwd': '工作目录', 'owner_elapsed': 'owner 耗时（秒）',
+    'elapsed_ms': '耗时（毫秒）', 'schema': '格式版本', 'ts': '采样时间',
+    'enabled': '已启用', 'physical': '真实目录', 'expected': '期望', 'result': '结果',
+    'ages': '清理年龄', 'cli_version': '命令行版本', 'server_version': '服务版本',
+    'archiveAfterDays': '归档天数', 'deleteAfterDays': '自动删除天数',
+    'deleteStorageOnArchive': '归档时删除存储',
+}
+
+
+def notice_value(value):
+    if value is None:
+        return '无'
+    if isinstance(value, bool):
+        return '是' if value else '否'
+    if isinstance(value, list):
+        return '、'.join(notice_value(entry) for entry in value[:3]) or '无'
+    if isinstance(value, dict):
+        return '，'.join(f'{label} {notice_value(value[key])}' for key, label in FIELD_LABELS.items()
+                        if key in value) or '详见本机日检记录'
+    return ' '.join(str(value).splitlines())[:350]
+
+
+def notice_details(key, row):
+    _, _, name = key.partition(':')
+    family = name.split(':', 1)[0]
+    target = TASK_LABELS.get(family, family)
+    location = re.search(r'(?:^|:)(/[^:]+)', name)
+    if location:
+        target = location[1]
+    actual = row['actual']
+    if name.startswith('growth:/') or name.startswith('growth:docker:'):
+        amount = actual['growth_total_bytes'] if name.endswith(':continuous') else actual['daily_bytes']
+        window = '三样本累计增长' if name.endswith(':continuous') else '日增'
+        owner = actual['owner'] if actual['owner'] != 'unknown' else '未归属'
+        return actual['root'], f'{window} {amount / GIB:.2f} GiB，归属：{owner}'
+    if name.endswith(':run-status') and isinstance(actual, list):
+        runs = []
+        for run in actual[:3]:
+            at = run.get('scheduledFor')
+            slot_text = datetime.fromtimestamp(at / 1000, LOCAL).strftime('%m-%d %H:%M') if at else '时间未知'
+            status = {'failed': '失败', 'skipped': '跳过', 'running': '运行中'}.get(run.get('status'), '状态异常')
+            runs.append(f'{slot_text} {status}，退出码 {notice_value(run.get("exitCode"))}'
+                        + (f'，{notice_value(run["error"])}' if run.get('error') else ''))
+        return target, f'{len(actual)} 轮异常：' + '；'.join(runs)
+    if name == 'git:daily-coverage':
+        stages = '；'.join(notice_value(stage) for stage in actual['stages'])
+        return target, f'执行编号 {actual["invocation"]}，{stages}'
+    if name.startswith('opencraft:execution:'):
+        return target, notice_value(actual) + '；工作台：' + notice_value(actual.get('workspace'))
+    if name in ('/data', '/') and row['item'] == 5:
+        return name, '可用 ' + notice_value(actual)
+    if isinstance(actual, dict) and isinstance(actual.get('summary'), dict):
+        return target, notice_value(actual['summary']) if actual['summary'] else '缺少完成摘要'
+    return target, notice_value(actual)
+
+
 def render(now, issues):
-    def fmt(value):
-        return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
     lines = [f'[每日存储检查 {now:%Y-%m-%d %H:%M:%S %z}] 不符合预期：']
     for key in sorted(issues, key=lambda k: (issues[k]['item'], k)):
         row = issues[key]
@@ -846,8 +886,8 @@ def render(now, issues):
         if item == 8 and isinstance(row['actual'], dict) and 'kind' in row['actual']:
             lines.append(f'- 第 8 项 {NAMES[8]}：{git_alert_text(row["actual"])}')
             continue
-        actual = ' '.join(fmt(row['actual']).splitlines())
-        lines.append(f'- 第 {item} 项 {NAMES[item]}：期望 {fmt(row["expected"])}；实测 {actual[:1600]}；证据：{row["evidence"]}')
+        target, actual = notice_details(key, row)
+        lines.append(f'- 第 {item} 项 {NAMES[item]}｜{target}｜实测：{actual}｜原因：{notice_value(row["expected"])}')
     return '\n'.join(lines)
 
 

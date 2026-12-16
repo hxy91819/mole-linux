@@ -117,7 +117,7 @@ def test_live_silent_tick_and_push_once(monkeypatch, tmp_path, capsys, is_bad):
         assert bool(out.out) == (is_bad and trial == 0)
     assert len(messages) == int(is_bad)
     if is_bad:
-        assert '第 5 项 磁盘容量：期望 ≥150 GiB；实测 149 GiB；证据：df /data' in messages[0]
+        assert '第 5 项 磁盘容量｜/data｜实测：可用 149 GiB｜原因：≥150 GiB' in messages[0]
     assert len(list(tmp_path.glob('20*.json'))) == 2
 
 
@@ -169,7 +169,7 @@ def test_daily_git_requires_one_complete_invocation_including_brake(fault):
         assert list(c.issues) == ['1:git:daily-coverage']
         message = daily.render(NOW, c.issues)
         assert message.count('- 第 1 项') == 1
-        assert 'clone' in message and 'bb automation runs' in message and 'systemctl' not in message
+        assert 'clone' in message and 'systemctl' not in message
         if fault != 'none':
             assert inv in message
         if fault == 'late':
@@ -186,3 +186,18 @@ def test_git_alert_notification_uses_chinese_labels_deduplicated_and_bounded():
     assert daily.render(NOW, c.issues).splitlines()[1] == (
         '- 第 8 项 Git 日检：关联工作树｜/data/worktrees｜三天大小：7.00 GiB → 8.00 GiB → 11.00 GiB'
         '｜主要保留原因：BB 环境或未归档线程、24 小时内活跃、分支未推送')
+
+
+def test_notice_renders_docker_run_and_growth_as_short_chinese_lines():
+    c = daily.Check()
+    c.issue(1, 'docker:run-status', '定时执行应成功', [
+        {'id': 'internal-id', 'status': 'failed', 'exitCode': 1,
+         'scheduledFor': int(NOW.replace(hour=7, minute=7).timestamp() * 1000),
+         'error': '容量 prune 失败'}], 'internal-command')
+    c.issue(6, 'growth:/data/code/project:continuous', '连续增长达到阈值',
+            {'root': '/data/code/project', 'growth_total_bytes': 4 * daily.GIB,
+             'owner': 'unknown', 'unused_raw_field': 'excluded'}, 'internal-command')
+    text = daily.render(NOW, c.issues)
+    assert 'Docker 清理｜实测：1 轮异常：12-12 07:07 失败，退出码 1，容量 prune 失败' in text
+    assert '/data/code/project｜实测：三样本累计增长 4.00 GiB，归属：未归属' in text
+    assert 'internal-' not in text and 'unused_raw_field' not in text

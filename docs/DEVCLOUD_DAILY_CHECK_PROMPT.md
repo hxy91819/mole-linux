@@ -5,7 +5,7 @@
 以检查开始的 Asia/Shanghai 时间为 NOW。每项实测值和结论写本机 JSON 日志；只有新增或明显恶化的不符合项进入通知。
 
 1. 八个启用脚本定时任务与一个已停用旧任务（project proj_8d3wrcajxn）。用 `bb automation show <id> --project proj_8d3wrcajxn --json` 看 `enabled`、`lastRunAt`（毫秒时间戳）、`lastRunStatus`、`lastError`；用 `bb automation runs <id> --project proj_8d3wrcajxn --limit 30 --json` 看运行记录。只看定时触发的运行（`trigger` 为 `schedule`）；`manual` 是人工测试，不算。要求：启用任务 `enabled` 为 true（旧 tmp clone 例外，必须为 false）；最近 24 小时（pnpm 最近 8 天）的定时运行，status 只能是 succeeded、skipped 或 running；最近一次定时运行距 NOW 不超过下面的时限。
-   - auto_1ih1erjpbqo（Docker 残留，每小时 07 分）：70 分钟；脚本 timeout=600 秒。核过去24小时定时运行输出（手动运行不计）；Docker 专属清理锁最多等60秒。相邻两个整点周期的定时轮都因锁忙跳过（新输出 Docker cleanup lock busy，旧输出 maintenance lock busy）即告警，列出两轮时间，即使之后恢复也报告。Docker build/push active 或 activity unknown 单列；cache limit not checked 不当成0B回收。每次执行后缓存>10GB或测量失败应有WARNING/错误且exit1。镜像不按日增告警；成功清理后，只有输出 eligible Docker images remain after cleanup 才报老镜像并列出标签。可删性以清理器的同一复核为准：registry 版本 tag 按 storage-rules 核对近 24 小时的本机 tag、拉取和使用证据，本机 tag 时间缺失或为零时按首次见到 image ID 的台账计 24 小时。
+   - auto_1ih1erjpbqo（Docker 残留，每小时 07 分）：70 分钟；脚本 timeout=600 秒。核过去24小时定时运行输出（手动运行不计）；Docker 专属清理锁最多等60秒。相邻两个整点周期的定时轮都因锁忙跳过（新输出 Docker cleanup lock busy，旧输出 maintenance lock busy）即告警，列出两轮时间，即使之后恢复也报告。Docker build/push active 或 activity unknown 单列；cache prune not confirmed 不当成0B回收。10 GB 容量 prune 失败报错；不追加容量查询。镜像不按日增告警；成功清理后，只有输出 eligible Docker images remain after cleanup 才报老镜像并列出标签。可删性以清理器的同一复核为准：registry 版本 tag 按 storage-rules 核对近 24 小时的本机 tag、拉取和使用证据，本机 tag 时间缺失或为零时按首次见到 image ID 的台账计 24 小时。
    - auto_-vwoibpctju（OpenCraft owner prune，每天 06:20）：25 小时。工作目录必须为 `/data/code/opencraft`，保存脚本调用不可变快照的 `opencraft_local_runtime.py --apply`（owner 命令为 `npm run maintenance:local-runtime -- --apply`），timeout=900 秒。读取最新 schedule 的 stdout/stderr/exit，必须 exit=0 且有 `summary`、`mode=apply`；列 removed 数量、reclaimable（owner 逻辑字节估算，不冒充 df 释放量）及 kept 原因。核对包装器显式扫描 `.local`/`.runtime`、使用宿主 `/proc`、保护 `.runtime`/`.local/execution-separation` 和 personal-relay 的恢复配置等 19 个精确路径（对照仓库包装器 `PROTECTED_PATHS`）；不得存在 personal-relay/compose/releases 的整棵保护。Node=26.7.0，owner 限时 700 秒，工作台限时 180 秒，各有 5 秒终止宽限。owner 结束后运行同快照的 `opencraft_workspace_trim.mjs --apply`。读取 `owner_prune_elapsed_seconds`、工作台 `elapsed_ms` 和分步 `timings`。工作台扫描达 150 秒时输出 `complete=false` 及 `partial`；即使 exit=0 也须单列扫描不完整、停下的位置和未完成范围，不能报作无候选。自动识别的生成目录要求阶段和产物均闲置满 72 小时，登记的整目录产物仍要求闲置满 7 天；单列两类候选、移除与保留理由；无候选时报告 0。保存脚本必须逐字等于仓库 `opencraft_local_runtime_run.sh`，引用的快照包装器与工作台脚本也必须各自与源码字节相同。首次 schedule 尚未发生时明确未验收，不用 manual 冒充成功。
    - auto_vad6yvkpdeq（Go/Bazel 缓存修剪，每小时 37 分）：70 分钟。
    - auto_hukidoavox0（每天06:30，先环境回收、linked、独立clone）：25小时。保存script调用当前不可变快照的git_tree_sweep_run.sh，模式按owner授权/部署记录核对。BB timeout=120秒；launcher读取BB注入BB_CLI（缺省从运行中bb-dev-server.service包推导），验证必需选项并经systemd --setenv传递，worker禁止PATH bb，JS入口由同包bin/node执行；三份报告bb_cli必须一致且指向绑定CLI。worker cwd=/，环境预算5分钟，linked预算15分钟，clone预算预演/执行各30分钟，整体硬限53分钟（如 06:30 启动，最迟 07:23）。BB succeeded 只表示启动。当日有任一轮在预算内完整执行即可，06:30 定时与水位刹车触发的正式执行都算；刹车在 BB 运行记录里标为 manual，以实际 execute launcher 回执识别。三个阶段必须属于同一 invocation，预算从该轮实际启动算起。缺证据时合并为一条，列阶段、invocation、报告路径或缺失原因，以启动回执和阶段报告为证。读取当日三个阶段的JSONL start与完整报告：linked-worktree-sweep-*.json（schema_version=3，policy=linked）及git-tree-sweep-*.json（schema_version=2，policy=clones）。环境回收必须先于linked，linked必须先于clone结束；clone尚在预算内记pending，并同时检查上一轮完整结果/失败项，不用旧报告冒充本轮成功。systemctl show devcloud-git-tree-sweep.service -p ActiveState -p Result核在途状态；collect后not-found正常，但已结束阶段必须有完整报告。三份报告complete=true、error=null，单列 discovery.invalid_parent_markers 路径与诊断（只建议核查，不删除标记），列候选、removed/kept、archive URL/ref/SHA、Git拒绝与prune结果、未计量大小和timings。同时检查bb-environment-sweep-<UTC>.json(l)：schema1/policy=bb-environments，全部归档/无线程且BB闲置24h才遗弃；未归档线程永久保护；provider cleanup实际show为destroyed才报回收，pending不报成功，路径型或拒绝仅解除环境证据，由Git现有规则决定。linked只看实时Git登记、未locked、不是仍受保护的BB环境（非遗弃或正在回收）、活进程cwd不在树内、当前分支/HEAD有远端分支证明或原SHA归档、≥24h（工作文件/目录及自身Git实际文件mtime，忽略Git管理目录自身mtime）；unresolved_mains按单主仓保留原因汇总，不能当成全局阻断；不套名称/项目fallback/嵌套/alternates等clone规则，干净 Git remove 不用 force；30 天脏副本仅在私有 origin 归档核验和最终内容/活引用复核后允许 force，Git拒绝保留，prune仅清失效登记。clone 仍全盘扫描，干净副本门槛是 7 天（只有已确认可重建的未跟踪产物视为干净，列 summary.worktree_status）/全部branch HEAD tag远端证明/凭据/主仓有linked/引用等保护；全局库存按本轮复用，核global_inventory的UTC时间，轮内新增静态消费者下轮发现；每sink实时复核cwd/fd/argv、status/stash/锁、该树远端证明与BB环境，并实时mountinfo确认无根/后代挂载；最终inode核验后还须预算检查，删前unknown或120秒单棵/整轮预算超时保留，单列 summary.recheck_timeouts，已开始的递归删除不取消并单列delete耗时。看execution_timings与execution_subprocess_seconds分项、每树total和全轮execution_seconds；不能把累计plan_seconds或并发计量时间相加冒充执行耗时；名称先归属有其他保护的同remote副本，cwd只护包含它的树，HOME/XDG保留原子树与三例外；逐条unknown source/expression/scope/protected_paths，global_unresolved为空，发现errors为空。JSON状态只读解析，非Git项目容器不扩展。脏副本须闲置至少30天且私有 origin 上 refs/archive/devcloud 的 SHA 已核验，报告 archives 含恢复命令；凭据、仍有BB环境或其他活引用一律保留。首批人工执行若带reviewed-preview，added必须为空；日常不绑定路径清单。目录原du与容量净变化分列。新版尚无schedule时写“等待首次定时运行”，人工单独linked验证不算完整schedule。
@@ -34,7 +34,6 @@
      `/data/root-migrated/agent-state/cursor/projects`（owner=BB Cursor provider sessions）和
      `/data/root-migrated/agent-state/bb-deployment-checkpoints`（owner=BB deployment checkpoints）。Cursor SDK 会话由 06:10 的 14 天清理任务处理；BB 检查点保留当前和上一次成功部署，旧检查点由部署维护方核对引用后清理。root-migrated 父根及中间目录只观察，子项按三次持续增长规则。
    - 只读执行 `bb storage retention`，核对 `archiveAfterDays=30`、`deleteAfterDays=null`、`deleteStorageOnArchive=false`；偏离策略算不符合。
-   - 再只读运行一次 `docker system df --format '{{json .}}'` 核当前 Build Cache；Size 超过10GB（10,000,000,000 bytes）或查询/解析失败算不符合，即使小时任务显示 skipped/succeeded。不要用07:00的旧指标代替07:07清理后的成效。
    - Docker四类必须有数值 bytes：`docker:images`、`docker:containers`、`docker:volumes`、`docker:build-cache`；来自Docker system df，不再用du /data/docker。分类缺失、失败、超时均不得当0。docker:images 仍展示增长，但以第 1 项的清理后保留告警为准。
    - `status=ok` 且带 `vanished` 的根表示du有本根合法总量、stderr全为条目消失（No such file or directory）；列诊断行数 `vanished` 与最多5条 `vanished_examples`，此情况不算不符合。分项扫描只在扫描父根附这些字段，避免重复计数；混有权限/I/O等错误、无本根合法总量或超时仍记unknown。
    - `data_top_unknown` 必须为空；非空时逐一列根、原因并算不符合。其余未测根列 `unknown_count`，按原因汇总，最多5个路径示例。`comparisons` 的真实比较要求前后都ok且有bytes；前次缺项的新指标允许0作合成基线进入Top5，但必须显示 `baseline=new`，不表示目录当天新建，且不参与告警。前次明确unknown仍不得当0。首次没有时间间隔时daily_bytes为null，不虚构日增。
@@ -62,7 +61,7 @@
    - 本项趋势只用 06:30 定时执行，以 BB launcher 的 systemd invocation ID 对应报告；刹车、人工或预演不计入三天趋势，第 1 项的当日覆盖判定独立。
      `result=vanished` 表示候选在扫描期间已消失，不计 Git 删除或保留。根增长告警列出的保留项是关联线索，不能据此认定它们贡献了增长。
      旧版缺 invocation ID、缺已完成报告或缺计量样本时明示证据不足；不补凑，也不把
-     缺测当零。第 1 项仍负责判断当日任务是否已完成。脚本非零时纳入告警或错误。第 8 项容量告警只显示阶段、路径、三天大小和最多 3 个去重后的中文保留短语；原始 JSON 留在日检日志。
+     缺测当零。第 1 项仍负责判断当日任务是否已完成。脚本非零时纳入告警或错误。第 8 项容量告警只显示阶段、路径、三天大小和最多 3 个去重后的中文保留短语；原始 JSON 留在日检日志，所有项都不把原始 JSON 发到通知。
 
 9. BB 原生存储盘点：核对 `auto_ziaxnfa6kx4`（同项目每天 05:45）最近一次定时运行，须成功且距 NOW
    不超过 25 小时。用 `bb automation runs auto_ziaxnfa6kx4 --project proj_8d3wrcajxn --output <runId> --json`
@@ -79,7 +78,7 @@ Git 在预算内运行时记录 pending 及预计硬截止时间；pending 本�
 
 ```text
 [每日存储检查 NOW] 不符合预期：
-- 第 N 项 <名称>：期望 …；实测 …；证据：<命令>
+- 第 N 项 <名称>｜<路径或任务>｜实测：<关键数字或状态>｜原因：<判定依据>
 ```
 
 `--preview` 采集本机证据并输出 JSON，`--replay <json>` 用归档的 `now` 和 `evidence` 跑同一套判断。两者都不通知、不写通知状态；回放清楚记录无法恢复的历史证据。

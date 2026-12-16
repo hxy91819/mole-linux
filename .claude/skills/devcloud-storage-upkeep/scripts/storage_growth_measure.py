@@ -3,6 +3,7 @@
 import argparse
 import concurrent.futures
 import fnmatch
+from functools import lru_cache
 from decimal import Decimal
 import re
 import json
@@ -12,6 +13,7 @@ import subprocess
 import stat
 import shutil
 import time
+from urllib.parse import urlsplit
 
 OUT = Path(os.environ.get('MOLE_GROWTH_METRICS', '/var/lib/devcloud-storage-upkeep/metrics'))
 RULES = Path(__file__).resolve().with_name('storage_growth_fingerprints.md')
@@ -119,9 +121,45 @@ def project_source_owner(root):
     return PROJECT_SOURCE_CACHE.get(os.path.realpath(root))
 
 
+CODE_ROOT = '/data/code'
+
+
+@lru_cache(maxsize=None)
+def clone_owner(path):
+    # Require a checkout's own .git directory, never inherit an ancestor's
+    # remote or treat a linked gitfile as a standalone clone.
+    marker = Path(path) / '.git'
+    if not marker.is_dir() or marker.is_symlink() or Path(path).is_symlink():
+        return None
+    try:
+        raw = subprocess.run(['git', '-C', path, 'config', '--local', '--get', 'remote.origin.url'],
+                             capture_output=True, text=True, check=True, timeout=1).stdout.strip()
+        if '://' in raw:
+            url = urlsplit(raw)
+            host, repo = url.hostname, url.path
+        else:
+            match = re.fullmatch(r'(?:[^@/:]+@)?([^/:]+):([^\s]+)', raw)
+            host, repo = match.groups() if match else (None, '')
+        repo = repo.strip('/').removesuffix('.git')
+        if host and re.fullmatch(r'[a-zA-Z0-9.-]+', host) and re.fullmatch(r'[\w./~-]+', repo):
+            return f'git clone {host.lower()}/{repo}'
+    except (ValueError, OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def code_checkout_owner(root):
+    path = Path(root)
+    parent = path.parent if path.name == '.worktrees' else path
+    if str(parent.parent) != CODE_ROOT:
+        return None
+    source = project_source_owner(str(parent)) or clone_owner(str(parent))
+    return (source + ' 的 linked worktrees' if path != parent else source) if source else None
+
+
 def owner(root, rules):
     static = next((name for pattern, name in rules if fnmatch.fnmatchcase(root, pattern)), None)
-    return static or project_source_owner(root) or 'unknown'
+    return static or code_checkout_owner(root) or 'unknown'
 
 
 def fingerprint_coverage(rows, rules):
@@ -239,6 +277,9 @@ def split_targets(root, rules):
     nested = [pattern for pattern, _ in rules if pattern.startswith(root + '/')
               and '/' in pattern[len(root) + 1:] and not any(c in pattern for c in '*?[')
               and os.path.isdir(pattern)]
+    if root == CODE_ROOT:
+        nested += [str(worktrees) for path in children if code_checkout_owner(path)
+                   and (worktrees := Path(path) / '.worktrees').is_dir() and not worktrees.is_symlink()]
     return sorted(set(children + nested), key=lambda path: (owner(path, rules) == 'unknown', path))
 
 
@@ -509,6 +550,7 @@ def retain(directory, now):
 
 def main(argv=None):
     argparse.ArgumentParser(description=__doc__).parse_args(argv)
+    clone_owner.cache_clear()
     started = time.monotonic()
     deadline = started + TOTAL_SECONDS
     roots, rows = discover()

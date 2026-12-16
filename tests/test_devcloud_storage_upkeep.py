@@ -944,7 +944,7 @@ class DockerLeftoversTests(unittest.TestCase):
             ['--execute', '--quiet'], run=run, which=lambda name: '/usr/bin/docker' if name == 'docker' else None)
         self.assertEqual(rc, 0, out + err)
         self.assertIn('Docker cleanup lock busy', out)
-        self.assertIn('cache limit not checked', out)
+        self.assertIn('cache prune not confirmed', out)
         self.assertEqual(err, '')
         self.assertEqual(commands, [])
 
@@ -986,7 +986,7 @@ class DockerLeftoversTests(unittest.TestCase):
                                          which=lambda _: '/usr/bin/docker')
                 self.assertEqual(rc, code, out)
                 self.assertIn(message, out)
-                self.assertIn('cache limit not checked', out)
+                self.assertIn('cache prune not confirmed', out)
 
     def test_process_probe_finds_build_and_push_clients(self):
         root = Path(self.temp.name)
@@ -1271,27 +1271,16 @@ class TaggedImagePolicyTests(unittest.TestCase):
         self.assertEqual(self.policy(help_text='unknown')[0], 1)
 
 
-    def test_builder_prune_uses_the_same_byte_limit_as_post_check(self):
+    def test_builder_prune_uses_decimal_byte_limit(self):
         rc, out, _, commands = self.policy(old_buildkit=True)
         self.assertEqual(rc, 0, out)
         caps = [c for c in commands if '--max-used-space' in c or '--keep-storage' in c]
         self.assertEqual([c[-1] for c in caps], ['10000000000', '10000000000'])
 
-    def test_cache_over_limit_warns_even_if_prune_reclaims_zero(self):
-        rc, out, _, _ = self.policy(latest=True, quiet=True, cache_size='60.9GB')
-        self.assertEqual(rc, 1, out)
-        self.assertIn('WARNING', out)
-        self.assertIn('60900000000', out)
-
-    def test_cache_measure_failure_is_not_silent_or_zero(self):
-        rc, out, _, _ = self.policy(latest=True, quiet=True, cache_error=True)
-        self.assertEqual(rc, 1, out)
-        self.assertIn('measure failed', out)
-
-    def test_cache_under_limit_and_zero_reclaim_stays_quiet(self):
-        rc, out, _, _ = self.policy(latest=True, quiet=True)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(out, '')
+    def test_successful_cache_prune_needs_no_second_measurement(self):
+        rc, out, _, commands = self.policy(latest=True, quiet=True, cache_error=True)
+        self.assertEqual((rc, out), (0, ''))
+        self.assertFalse(any(cmd[:3] == ['docker', 'system', 'df'] for cmd in commands))
 
     def test_short_lock_contention_waits_then_runs(self):
         import fcntl
@@ -4032,3 +4021,18 @@ def test_pnpm_discovery_uses_bounded_store_roots(monkeypatch):
     monkeypatch.setattr(p.Path, 'glob', lambda self, pattern: [])
     monkeypatch.setattr(p.Path, 'is_dir', lambda self: str(self) == root + '/v11')
     assert p.discovery_paths([]) == [p.Path(root + '/v11')]
+
+def test_growth_discovers_clone_worktrees_and_sanitizes_remote(tmp_path, monkeypatch):
+    g = load_upkeep('storage_growth_measure')
+    monkeypatch.setattr(g, 'CODE_ROOT', str(tmp_path))
+    monkeypatch.setattr(g, 'project_source_owner', lambda _: None)
+    clone = tmp_path / 'new-clone'
+    subprocess.run(['git', 'init', '-q', str(clone)], check=True)
+    subprocess.run(['git', '-C', str(clone), 'remote', 'add', 'origin',
+                    'https://user:secret@example.org/team/repo.git?private=value'], check=True)
+    child = clone / '.worktrees'
+    child.mkdir()
+    assert g.owner(str(clone), []) == 'git clone example.org/team/repo'
+    assert g.owner(str(child), []) == 'git clone example.org/team/repo 的 linked worktrees'
+    assert str(child) in g.split_targets(str(tmp_path), [])
+    assert g.owner(str(clone / 'unrelated'), []) == 'unknown'

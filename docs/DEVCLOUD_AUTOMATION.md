@@ -9,7 +9,7 @@
 
 ## 1. 现行任务
 
-水位刹车使用快照 `42c1721ef578ea6c`，增长计量使用快照 `c89bb205f4cdc92e`：
+水位刹车使用快照 `42c1721ef578ea6c`，增长计量使用快照 `ef96a93047b40901`：
 
 | 任务 | ID | cron（Asia/Shanghai） | 命令 | 超时 |
 |---|---|---|---|---|
@@ -46,6 +46,8 @@ danger 的每次派发、派发或运行查询失败、或较该盘上次通知�
 `/data/code/mono2/.worktrees` 单独采样，mono2 父根只观察。
 报告的 `fingerprint_coverage` 列出未命中的精确指纹和通配指纹；精确项缺失需要排查，
 临时目录通配规则当天无匹配不告警。
+`/data/code` 的直接检出优先使用登记指纹或 BB 项目源，再按本地 origin 的 host/path 归属；存在的 `.worktrees` 独立计量并继承仓库归属。
+
 不再 du `/data/docker`；`docker system df --format '{{json .}}'` 一次取得镜像、容器、卷、
 构建缓存四类 Size，转为数值 bytes，以 `docker:images`、`docker:containers`、
 `docker:volumes`、`docker:build-cache` 比较。缺类、失败或超时标unknown，不推成0。
@@ -82,7 +84,7 @@ python3 -m pytest tests/test_devcloud_storage_upkeep.py -q
 维护脚本任务都属于 project `proj_8d3wrcajxn`，时区 `Asia/Shanghai`。
 它们跑的是 `/data/tools/devcloud-storage-upkeep/releases/<sha16>/` 下的不可变副本，
 不是仓库工作区。`<sha16>` 是 `manifest.json` 规范化内容 sha256 的前 16 位；
-Docker 使用快照 `32e28c95d811c67f`，Go/Bazel 缓存修剪使用快照 `714a8d80278f17b8`；pnpm 使用 `4f952f28a61f2c59`。
+Docker 使用快照 `257c1f9f1f486bc3`，Go/Bazel 缓存修剪使用快照 `714a8d80278f17b8`；pnpm 使用 `4f952f28a61f2c59`。
 
 | 任务 | ID | 时间 | 工作目录 | 命令 | 无动作时 |
 |---|---|---|---|---|---|
@@ -100,9 +102,8 @@ Go/Bazel 缓存任务自动发现 `~/.cache/bazel/_bazel_*` 和 XDG 缓存目录
 
 Docker 小时、水位和手动清理用专属锁 `/run/devcloud-docker-cleanup.lock` 串行，执行最多等 60 秒。
 registry 版本 tag 的 24 小时保护包含本机 tag 时间、近期拉取和使用；本机 tag 时间缺失时用 `~/.local/state/devcloud-storage-upkeep/docker-image-first-seen.json` 的首次见到时间，详见 storage-rules；删前及删后都用同一规则。连续两个定时周期锁忙由日检告警。启动和每次删除前探测宿主上的 Docker build/push 等客户端，
-有活动或探测失败时停止剩余清理并说明缓存上限未检查；不等待 fork-maintenance 的队列锁。
-prune 后给 Docker Build Cache 总量复核 240 秒；超过 10GB 或测量未知
-输出告警并 exit 1；无回收且确认未超限才静默。提交/版本镜像保留同仓库最新整批、固定别名、
+有活动或探测失败时停止剩余清理并说明容量 prune 未确认；不等待 fork-maintenance 的队列锁。
+10GB 容量动作以原生 prune 退出状态为准，失败告警并 exit 1；无回收且成功可静默。清理与日检不追加测量；07:00 增长计量仍采集 Docker 分类。提交/版本镜像保留同仓库最新整批、固定别名、
 容器引用及 protect 标签，旧批 Created >24h 才删。清理成功后重新盘点同一规则下仍可清的旧标签，单列该告警。具体匹配和兼容参数见 storage-rules。
 linked 每轮用主仓登记快照做并发预判，近期目录和 Git 管理文件先判；
 删除前重读登记、BB/进程证据及状态，主仓登记 prune 在不同主仓间并发。容量测量有独立限时，
@@ -156,7 +157,7 @@ SDK 升级时先用隔离 SQLite 副本核对删除边界，再更新运行时�
 清理且命令没有失败时保持安静”，BB 把它记为 `skipped`；`skipped` 不是失败。
 
 每日检查 `auto_5gacevqssoe` 在每天 07:30（Asia/Shanghai）从独立不可变快照
-`9b52ccd85c5f8691` 运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
+`c02ade70a0d747bc` 运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
 先用 `--preview` 验证只读采集并回放历史证据，再更新保存脚本、读回模式、启用状态、时间、工作目录和入口。
 全符合或只剩重复异常时保持空输出；新增或明显恶化的异常合并通知协调线程。原 prompt 同步脚本与 pre-commit 的 BB 检查已下线。
 
