@@ -93,7 +93,7 @@ def affected_root_sizes(rows, samples):
     return [{'path': root, 'bytes_by_day': [sample.get(root) for sample in samples],
              'in_use_only': all(in_use_reason(reason) for reason in affected[root]),
              'retention_reasons': [reason for reason, _ in sorted(
-                 affected[root].items(), key=lambda pair: (-pair[1], pair[0]))[:5]]}
+                 affected[root].items(), key=lambda pair: (in_use_reason(pair[0]), -pair[1], pair[0]))[:5]]}
             for root in sorted(affected)]
 
 
@@ -107,9 +107,11 @@ EVIDENCE_GAP = re.compile(
     r'name collision|name reference|exceeded .*s|timed out|timeout|budget exhausted|'
     r'archive (?:push failed|sha verification failed)', re.I,
 )
-TIME_WINDOW = re.compile(
+ACTIVE_WINDOW = re.compile(
     r'(?:(?:provider workspace )?active|BB activity) within \d+(?:\.\d+)?[hdw]'
-    r'(?: \(\d+h\))?|'
+    r'(?: \(\d+h\))?'
+)
+ARCHIVE_WINDOW = re.compile(
     r'(?:dirty working tree \(including untracked\); archive|stash exists; dirty archive)'
     r' requires \d+ days idle'
 )
@@ -121,16 +123,18 @@ def project_source_reason(reason):
 
 
 def in_use_reason(reason):
-    if project_source_reason(reason):
-        return True
-    if retention_class(reason) == 'evidence-gap':
-        return False
-    return (reason.startswith(('BB environment', 'unarchived threads',
-                               'BB worktree belongs to unarchived thread'))
-            or bool(re.match(r'(?:(?:provider workspace )?active|BB activity) within ', reason)))
+    # Match the emitted reason, not words inside its path/ID. An observed
+    # alternates consumer uses these objects; an unknown reference is a gap.
+    return (project_source_reason(reason) or bool(ACTIVE_WINDOW.fullmatch(reason))
+            or reason in ('BB environment', 'unarchived threads',
+                          'BB worktree belongs to unarchived thread', 'alternates reference',
+                          'live process cwd in provider workspace')
+            or reason.startswith(('BB environment: ', 'BB worktree belongs to unarchived thread: ',
+                                  'alternates reference: /'))
+            or bool(re.fullmatch(r'process \d+ cwd(?: \(inode ancestry: .*\))?', reason)))
 
 
-def project_source_growth(stage, history, usable):
+def in_use_daily_growth(stage, history, usable):
     if not all(usable[-2:]):
         return []
     by_day = []
@@ -138,13 +142,13 @@ def project_source_growth(stage, history, usable):
         rows = report.get('retention_items', report.get('items', [])) if ok else []
         by_day.append({row['path']: row for row in rows
                        if row.get('result', row.get('action')) in ('keep', 'kept')
-                       and project_source_reason(row.get('reason', '')) and type(row.get('bytes')) is int})
+                       and in_use_reason(row.get('reason', '')) and type(row.get('bytes')) is int})
     alerts = []
     for path in sorted(by_day[-1].keys() & by_day[-2].keys()):
         latest = by_day[-1][path]
         sizes = [day.get(path, {}).get('bytes') for day in by_day]
         if sizes[-1] - sizes[-2] > THRESHOLD:
-            alerts.append(dict(stage=stage, kind='project_source_daily_growth', path=path,
+            alerts.append(dict(stage=stage, kind='in_use_daily_growth', path=path,
                                reason=latest['reason'], bytes_by_day=sizes,
                                growth_total_bytes=sizes[-1] - sizes[-2]))
     return alerts
@@ -153,9 +157,9 @@ def project_source_growth(stage, history, usable):
 def retention_class(reason):
     if reason.startswith(('unpushed refs', 'unpushed branch')):
         return 'protection'
-    if project_source_reason(reason):
-        return 'project-source'
-    if TIME_WINDOW.fullmatch(reason):
+    if in_use_reason(reason):
+        return 'in-use'
+    if ARCHIVE_WINDOW.fullmatch(reason):
         return 'time-window'
     return 'evidence-gap' if EVIDENCE_GAP.search(reason) else 'protection'
 
@@ -177,9 +181,10 @@ def protection_members(report):
     for row in rows:
         if row.get('result', row.get('action')) not in ('keep', 'kept') or not row.get('path'):
             continue
-        reason = row.get('reason', 'unknown').split(':', 1)[0].strip()
+        reason = row.get('reason', 'unknown')
         if retention_class(reason) != 'protection':
             continue
+        reason = reason.split(':', 1)[0].strip()
         members = groups.setdefault(stable_reason(reason), {})
         path = os.path.normpath(row['path'])
         size = row.get('bytes')
@@ -239,7 +244,7 @@ def assess(days, invocations, reports, samples):
         status["retention_membership_changes"] = changes = []
         trends = retention_alerts(stage, ranking, history, usable, changes)
         alerts.extend(trends)
-        alerts.extend(project_source_growth(stage, history, usable))
+        alerts.extend(in_use_daily_growth(stage, history, usable))
         for change in changes:
             change["day"] = days[change.pop("sample_index")].isoformat()
         if stage == 'bb-environments':

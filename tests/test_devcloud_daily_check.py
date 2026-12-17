@@ -66,8 +66,7 @@ def test_environment_retention_distinguishes_local_unknown_and_released_paths(tm
         ('unarchived threads', 0), ('different/unknown host', 1)]
     assert ranked[0]['bytes'] > 0
     assert ranked[1]['bytes'] is None
-    assert daily.protection_members({'items': rows, 'retention_items': items}) == {
-        'unarchived threads': {str(local): ranked[0]['bytes']}}
+    assert daily.protection_members({'items': rows, 'retention_items': items}) == {}
 
 
 @pytest.mark.parametrize('stage', list(daily.STAGES))
@@ -128,7 +127,7 @@ def test_same_growth_in_protection_and_zero_delete_reports_is_reported_once():
     sizes = [GIB, 2 * GIB, 4 * GIB]
     reports = {}
     for i, (day, size) in enumerate(zip(DAYS, sizes)):
-        rows = [kept(root, size, reason=f'process {100 + i} cwd')]
+        rows = [kept(root, size, reason=f'process {100 + i} holds file')]
         reports[('clones', day)] = dict(complete=True, items=rows, summary=sweep.summarize(rows))
     [alert] = daily.assess(DAYS, {day: day for day in DAYS}, reports,
                            [{root: size} for size in sizes])['alerts']
@@ -173,11 +172,8 @@ def test_clean_path_does_not_reuse_injected_bb_cli(tmp_path, monkeypatch, versio
 
 
 @pytest.mark.parametrize('reasons', [
-    ['BB environment'] * 3,
-    ['unarchived threads'] * 3,
     ['dirty working tree (including untracked)'] * 3,
     ['unpushed refs and no personal or internal remote'] * 3,
-    ['process 10 cwd', 'process 11 cwd', 'process 12 cwd'],
     ['process 10', 'process 11', 'process 12'],
 ])
 @pytest.mark.parametrize('scenario', ['growth', 'flat', 'small', 'missing', 'partial', 'unmeasured'])
@@ -232,7 +228,8 @@ def test_time_window_growth_stays_in_retention_rankings_without_alert(stage, rea
 @pytest.mark.parametrize('reason', ['Git registration unavailable', 'gitdir missing',
                                     'remote query incomplete', 'check unknown',
                                     'clone recheck exceeded 120s; retry next round',
-                                    'unresolved project reference', 'name collision'])
+                                    'unresolved project reference', 'name collision',
+                                    'alternates reference unknown: /data/code/repo'])
 def test_evidence_gap_is_an_absolute_threshold_category(reason):
     assert daily.retention_class(reason) == 'evidence-gap'
 
@@ -292,11 +289,11 @@ def test_bb_storage_rescan_rejects_stale_report():
 def test_protection_growth_uses_only_shared_members(grow):
     reports = {}
     for i, day in enumerate(DAYS):
-        rows = [kept('/data/stable', (20 + i * 2 * grow) * GIB, reason='BB environment')]
+        rows = [kept('/data/stable', (20 + i * 2 * grow) * GIB, reason='unpushed branch')]
         if i == 0:
-            rows.append(kept('/data/removed', GIB, reason='BB environment'))
+            rows.append(kept('/data/removed', GIB, reason='unpushed branch'))
         for j in range(i):
-            rows.append(kept(f'/data/added-{j}', 10 * GIB, reason='BB environment'))
+            rows.append(kept(f'/data/added-{j}', 10 * GIB, reason='unpushed branch'))
         reports[('clones', day)] = dict(complete=True, items=rows, summary=sweep.summarize(rows))
     report = daily.assess(DAYS, {day: day for day in DAYS}, reports, [{}, {}, {}])
     changes = report['stages']['clones']['retention_membership_changes']
@@ -386,9 +383,20 @@ def test_dev_instance_keeps_process_in_deleted_checkout_via_tmp_alias(tmp_path, 
     (process / 'cwd').symlink_to('/data/system-tmp/vanished/subdir (deleted)')
     assert '123 cwd' in storage.instance_in_use(tmp_path / 'instance', Path('/tmp/vanished'), process.parent)
 
-@pytest.mark.parametrize('reason', ['BB project source: proj', '嵌套于 /data/code/mono2，由该项目自行保留'])
+@pytest.mark.parametrize('reason', [
+    'BB project source: proj',
+    '嵌套于 /data/code/mono2，由该项目自行保留',
+    'BB environment: env_abc',
+    'BB worktree belongs to unarchived thread: thr_abc',
+    'unarchived threads',
+    'process 42 cwd',
+    'process 42 cwd (inode ancestry: /data/unknown/path)',
+    'active within 24h',
+    'active within 7d (168h)',
+    'alternates reference: /data/unknown/path',
+])
 @pytest.mark.parametrize('delta', [3, 20, 21])
-def test_project_source_only_alerts_on_daily_growth_over_20_gib(reason, delta):
+def test_in_use_paths_only_alert_on_daily_growth_over_20_gib(reason, delta):
     root = '/data/code/project'
     sizes = [30 * GIB, 32 * GIB, (32 + delta) * GIB]
     reports = {}
@@ -397,7 +405,7 @@ def test_project_source_only_alerts_on_daily_growth_over_20_gib(reason, delta):
         reports[('clones', day)] = dict(complete=True, items=rows, summary=sweep.summarize(rows))
     result = daily.assess(DAYS, {day: day for day in DAYS}, reports, [{root: s} for s in sizes])
     assert result['stages']['clones']['retention']['by_bytes'][0]['reason'] in reason
-    assert [r['kind'] for r in result['alerts']] == (['project_source_daily_growth'] if delta > 20 else [])
+    assert [r['kind'] for r in result['alerts']] == (['in_use_daily_growth'] if delta > 20 else [])
 
 
 def test_zero_delete_reports_mixed_reasons_even_if_actionable_reason_outside_top_five():
@@ -409,6 +417,32 @@ def test_zero_delete_reports_mixed_reasons_even_if_actionable_reason_outside_top
     samples = [{root: gib * GIB} for gib in (30, 32, 34)]
     [alert] = daily.assess(DAYS, {day: day for day in DAYS}, reports, samples)['alerts']
     assert alert['kind'] == 'zero_deletions_for_3_days_with_growth'
+    assert alert['retention_reasons'][0] == 'locked'
     for r in reports.values():
         r['items'] = rows[1:]
     assert daily.assess(DAYS, {day: day for day in DAYS}, reports, samples)['alerts'] == []
+
+
+@pytest.mark.parametrize('extra', [None, 'unpushed branch and no personal or internal remote',
+                                  'alternates reference unknown: /data/code/consumer'])
+def test_zero_delete_distinguishes_live_dependencies_from_actionable_reasons(extra):
+    root = '/data/code/project/.worktrees'
+    reports = {}
+    samples = []
+    for day, size in zip(DAYS, (23, 26, 28)):
+        rows = [kept(f'{root}/{name}', size * GIB // 10, reason) for name, reason in [
+            ('nested', '嵌套于 /data/code/project，由该项目自行保留'),
+            ('env', 'BB environment: env_abc'),
+            ('recent', 'active within 7d (168h)'),
+            ('objects', f'alternates reference: {root}/env'),
+            ('process', 'process 42 cwd'),
+        ]]
+        if extra:
+            rows.append(kept(f'{root}/other', GIB, extra))
+        reports[('clones', day)] = dict(complete=True, items=rows, summary=sweep.summarize(rows))
+        samples.append({root: size * GIB})
+    result = daily.assess(DAYS, {day: day for day in DAYS}, reports, samples)
+    assert [a['kind'] for a in result['alerts']] == (
+        ['zero_deletions_for_3_days_with_growth'] if extra else [])
+    if extra:
+        assert result['alerts'][0]['retention_reasons'][0] == extra

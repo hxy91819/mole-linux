@@ -157,7 +157,7 @@ SDK 升级时先用隔离 SQLite 副本核对删除边界，再更新运行时�
 清理且命令没有失败时保持安静”，BB 把它记为 `skipped`；`skipped` 不是失败。
 
 每日检查 `auto_5gacevqssoe` 在每天 07:30（Asia/Shanghai）从独立不可变快照
-`c02ade70a0d747bc` 运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
+`ca74f0382bbecfd2` 运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
 先用 `--preview` 验证只读采集并回放历史证据，再更新保存脚本、读回模式、启用状态、时间、工作目录和入口。
 全符合或只剩重复异常时保持空输出；新增或明显恶化的异常合并通知协调线程。原 prompt 同步脚本与 pre-commit 的 BB 检查已下线。
 
@@ -203,7 +203,7 @@ Clone 执行先处理普通候选，再处理本地 bundle；bundle 内优先处
 
 ## 2. 不可变快照与发布
 
-仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `9cba665d9eda2a38`），包含
+仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `9d56526d89d8a1f0`），包含
 `git_tree_sweep_bb_cli.py`、`bb_environment_sweep.py`、`git_tree_sweep.py`、`git_tree_sweep_run.sh`、
 `git_tree_sweep_worker.sh`、`worktree_sweep.py`、`tmp_clone_sweep.py`、
 `daily_git_cleanup_check.py`、`bb_storage_maintenance.py` 九个脚本和 `manifest.json`。上一版七脚本性能快照为 `3c35f7ad513b5140`。
@@ -244,11 +244,11 @@ bb automation runs auto_hukidoavox0 --project proj_8d3wrcajxn --limit 3 --json
 不同原因/阶段的字节不可相加，也不能视为可释放空间。证据缺口超过 20 GiB 告警；正常保护仅当同阶段、
 同原因最近三个完整定时样本按路径取交集，仅同一批树严格递增且累计 ≥3 GiB 才告警，
 按增长字节列最大的树；新增和移除成员单列信息，进程类别跨日忽略 PID。
-近期活跃和等待闲置期届满等时间窗口类原因仍列排名，不参加保留原因趋势告警。
+项目源、由项目自行保留的嵌套树、BB 环境或未归档线程、近期活跃、活进程 cwd 和已确认的 Git alternates 对象借用均属在用证据。它们仍列排名，同一路径日增 >20 GiB 才单报；等待闲置期届满也不参加保留原因趋势告警。
 缺桶、未测或不完整报告不作趋势样本。
 linked/clone 以 BB 定时 launcher 的 systemd invocation ID 对应报告；连续三个自然日的执行
 均完整且零删除、同日 07:00–07:30 的三个有效样本显示保留路径对应的最具体计量根持续增长，
-才告警。旧版、手动或不完整报告不计入；缺测不视为零。增长计量任务本身无需更换快照。
+才告警；该根若只有在用证据则不报，混有未推送或证据缺口等可处理原因仍照常判定。旧版、手动或不完整报告不计入；缺测不视为零。增长计量任务本身无需更换快照。
 脚本同时在固定的干净 PATH 下比较 `bb --version` 与运行中服务端包的版本。
 clone 报告的 `discovery.invalid_parent_markers` 单列 Git 不承认的父标记；报告只建议另行核查，
 标记不进入 Git 树计量或候选，清理器不删除标记。复现用 `git -C <parent> rev-parse --show-toplevel`。依赖包生成内容不参与
