@@ -4233,3 +4233,27 @@ def test_attributes_bundle_keeps_index_and_verifies_raw_worktree_bytes(case, mon
             c.m.confirm_dirty(row, row, trees)
     else:
         c.m.confirm_dirty(row, row, trees)
+
+
+def test_linked_remove_uses_gitfile_mount_spelling_after_identity_check(case):
+    c = case
+    target = linked(c)
+    ctx = linked_empty_context(c)
+    row = c.m.linked_plan(linked_row(c, target), ctx)
+    alias = c.root / 'registered-main'
+    alias.symlink_to(c.repo, target_is_directory=True)
+    gitdir = Path(row['gitdir'])
+    (target / '.git').write_text(f'gitdir: {alias / gitdir.relative_to(c.repo)}\n')
+    assert c.m.linked_remove_main(row, row) == str(alias)
+    wrong = c.root / 'different-gitdir'
+    wrong.mkdir()
+    (target / '.git').write_text(f'gitdir: {wrong}\n')
+    with pytest.raises(c.m.ws.Keep, match='marker changed'):
+        c.m.linked_remove_main(row, row)
+
+
+def test_linked_targeted_refresh_does_not_treat_partial_environment_list_as_absence(case, monkeypatch):
+    c = case
+    monkeypatch.setattr(c.m, 'bb_list', lambda *_, **__: [{'id': 'env_current', 'status': 'destroyed'}])
+    with pytest.raises(c.m.BBInventoryIncomplete, match='inventory shrank'):
+        c.m.linked_live_context(str(c.root), {'environment_ids': {'env_current', 'env_missing'}})

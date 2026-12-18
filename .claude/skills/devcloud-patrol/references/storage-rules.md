@@ -7,6 +7,8 @@ BB Git worktree 环境以 BB 为 owner。环境与线程清单必须显式翻页
 provider 实例目录解析线程 ID；只要原线程仍未归档，即使它已切到其他环境，原路径也保留。无法确认线程归档
 或环境归属时保留，交 BB owner 核对；独立 clone 清理不处理该 provider 存储。
 
+linked 先处理有远端证明的普通 Git remove，再处理限时归档。Git 登记使用的 bind mount 路径拼写须和实际 Git 管理指针一致，并证实主仓和 gitdir 身份不变；不得修写登记或绕过 Git 拒绝。删前继续刷新 BB 环境和活进程证据，匹配到仍存在的环境重新做全量归属检查；短清单不可视为无线程。clone 发现允许盘内子树并发，但不按父目录 mtime 跳过其后代，避免漏掉新的引用和嵌套仓库。
+
 本机存储调查沉淀的持久规则，按目标分组，是磁盘侧分类与清理的唯一规则源。
 设计原因、布局、决策和踩坑记录见
 [DEVCLOUD_STORAGE_DESIGN](../../../../docs/DEVCLOUD_STORAGE_DESIGN.md)；

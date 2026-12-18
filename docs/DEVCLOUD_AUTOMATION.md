@@ -205,7 +205,7 @@ Clone 执行先处理普通候选，再处理本地 bundle；bundle 内优先处
 
 ## 2. 不可变快照与发布
 
-仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `9d56526d89d8a1f0`），包含
+仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `faf88c379d958ca7`），包含
 `git_tree_sweep_bb_cli.py`、`bb_environment_sweep.py`、`git_tree_sweep.py`、`git_tree_sweep_run.sh`、
 `git_tree_sweep_worker.sh`、`worktree_sweep.py`、`tmp_clone_sweep.py`、
 `daily_git_cleanup_check.py`、`bb_storage_maintenance.py` 九个脚本和 `manifest.json`。上一版七脚本性能快照为 `3c35f7ad513b5140`。
@@ -220,6 +220,8 @@ launcher创建同一个有时限的systemd unit，worker先回收遗弃BB环境�
 6. linked 按最新 Git 登记与实时证据判断。干净副本闲置 24h 后用普通 Git remove；脏副本适用 30 天和归档核验规则。网络后立即复核 BB、进程、登记、HEAD、闲置时间和工作树内容；实际Git状态文件计活动，不让管理目录的临时锁mtime刷活。Git prune按显式命令清失效登记，锁定登记仍保留。单主仓无法读登记只保留并报告该主仓，不扩大成全局阻断；BB/cwd整体读取未知则该阶段不执行。
    BB 环境和线程列表必须翻页并核验完整性；环境或 linked 阶段如以退出码 3 报告清单不完整，worker 停止后续阶段，
    不删除任何工作树。linked 按 BB provider 路径中的原线程 ID 独立核验，删除前再查询该线程是否归档。
+   执行先处理普通 Git remove，再跑原归档通道；bundle 单候选 25 秒、归档段最多 240 秒。删除阶段每个远端只重新查询一次，仍须证明原 SHA；归档仍独立核验。实时复核先刷新环境路径与进程 cwd；匹配到非销毁环境则用全量交叉核验。清单缩水停止删除，provider 路径始终点查原线程。遇到 bind 别名，从该树的 Git 管理指针取得执行所用的主仓路径拼写，须指向相同 gitdir 与主仓，不写登记、不 force 干净树。容量计量除脏归档需要的证据外放在删除后并限时。
+   clone 仍访问所有发现目录和 Git 管理数据，显式盘根按原顺序扫描，盘内独立子树最多六路并发，共用 inode 去重、xdev 和失败即保留。有新文件的深层目录不一定刷新祖先 mtime，不用上轮父目录 mtime 跳过。
 7. BB环境回收预算5m；linked预算15m；clone预算预演/执行各30m；同一worker整体硬限均53m。一阶段失败仍尝试另一阶段并最终非零。06:30执行最迟07:23，07:30应已结束，linked必须已有完整结果；同时检查上一轮已结束结果。
 8. 环境阶段另写bb-environment-sweep-<UTC>.json(l)（schema1/policy=bb-environments）；两条Git路径分别写linked-worktree-sweep-<UTC>.json(l)（schema3/policy=linked）和git-tree-sweep-<UTC>.json(l)（schema2/policy=clones）。逐路径删除/保留/原SHA归档与Git拒绝原因、prune输出、目录原du及两盘可用容量变化分列。人工单独linked验证不算首次完整schedule。
 

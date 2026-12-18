@@ -450,20 +450,23 @@ def discover(roots, excluded):
     trees, bare, links, errors, skipped = {}, set(), [], [], {}
     visited = set()
     scan_roots = [canonical(root) for root in roots]
-    for root in scan_roots:
-        try:
-            device = os.stat(root).st_dev
-            pending = [root]
-            while pending:
+    seen_lock = threading.Lock()
+
+    def walk(pending, device, *, split=False):
+        frontier = []
+        while pending:
+            parent = pending.pop()
+            try:
                 checkpoint()
-                parent = pending.pop()
                 try:
                     info = os.stat(parent, follow_symlinks=False)
                 except FileNotFoundError:
-                    continue  # A vanished subtree cannot still reference a checkout.
-                if info.st_dev != device or (info.st_dev, info.st_ino) in visited:
                     continue
-                visited.add((info.st_dev, info.st_ino))
+                identity = (info.st_dev, info.st_ino)
+                with seen_lock:
+                    if info.st_dev != device or identity in visited:
+                        continue
+                    visited.add(identity)
                 try:
                     entries = list(os.scandir(parent))
                 except FileNotFoundError:
@@ -494,11 +497,23 @@ def discover(roots, excluded):
                         if reason:
                             skipped[entry.path] = reason
                         elif parent not in bare or entry.name not in ('objects', 'refs'):
-                            pending.append(entry.path)
+                            (frontier if split else pending).append(entry.path)
                     except FileNotFoundError:
                         continue
-        except Exception as exc:
-            errors.append(f'{parent if "parent" in locals() else root}: {ws.failure_text(exc)}')
+            except Exception as exc:
+                errors.append(f'{parent}: {ws.failure_text(exc)}')
+                break
+        return frontier
+
+    with cf.ThreadPoolExecutor(6) as pool:
+        for root in scan_roots:
+            try:
+                device = os.stat(root).st_dev
+                first = walk([root], device, split=True)
+                frontier = walk(first, device, split=True)
+                list(pool.map(lambda path: walk([path], device), frontier))
+            except Exception as exc:
+                errors.append(f'{root}: {ws.failure_text(exc)}')
     return {'trees': trees, 'bare': sorted(bare), 'links': links, 'errors': errors,
             'excluded': skipped, 'directories': len(visited), 'scan_roots': scan_roots}
 
@@ -3971,9 +3986,10 @@ def bb_environment_main(argv=None):
         return 3 if inventory_failed else 1 if error else 0
 
 
-def linked_context(proc='/proc', *, census=None):
+def linked_context(proc='/proc', *, census=None, projects=None):
     """Only BB environments and live process cwd belong to the linked policy."""
-    projects = json.loads(command(['bb', 'project', 'list', '--json']).stdout)
+    if projects is None:
+        projects = json.loads(command(['bb', 'project', 'list', '--json']).stdout)
     environments, threads = bb_census() if census is None else census
     if not isinstance(projects, list):
         raise ws.ScanIncomplete('BB linked project inventory incomplete')
@@ -4032,6 +4048,7 @@ def linked_context(proc='/proc', *, census=None):
             raise ws.ScanIncomplete(f'linked cwd scan incomplete: {pid}') from exc
     return {'sources': sorted(sources), 'environments': reserved, 'cwds': cwds, 'cwd_identities': cwd_identities,
             'bb_threads': {row['id']: row for row in threads}, 'bb_paths': bb_paths,
+            'environment_ids': {row['id'] for row in environments},
             'bb_inventory': {'environments': len(environments), 'threads': len(threads),
                              'unarchived_threads': sum(t['archivedAt'] is None for t in threads)}}
 
@@ -4313,14 +4330,69 @@ def linked_plan(registration, context, *, inventoried=False):
     return row
 
 
-def linked_execute(rows, log, stamp):
-    for row in rows:
+def linked_live_context(path, initial):
+    # Keep the independent full census at the start of the round. For a
+    # deletion, refresh environment paths and query owners only for this tree.
+    environments = bb_list('environment', required=('status',))
+    if not initial['environment_ids'] <= {row['id'] for row in environments}:
+        raise BBInventoryIncomplete('BB environment inventory shrank during linked removal')
+    matched = []
+    threads = {}
+    for env in environments:
+        value = env.get('path') or ((env.get('environmentProviderSelection') or {}).get('inputs') or {}).get('path')
+        if not value:
+            if bb_environment_classify(env, [])['protects'] and not (
+                    env.get('status') == 'error' and not env.get('environmentProviderInstanceKey')):
+                raise BBInventoryIncomplete('BB environment path unknown: ' + env['id'])
+        else:
+            root = canonical(value)
+            if inside(root, path) or inside(path, root):
+                matched.append(env)
+    # Matching live environments are rare among removal candidates. Use the
+    # same independent full lifecycle proof here, including hidden threads.
+    if any(bb_environment_classify(env, [])['protects'] for env in matched):
+        return linked_context()
+    _, owner = bb_worktree_owner(path)
+    if owner:
+        point = bb_list('thread', '--thread', owner, '--include-archived', '--include-hidden',
+                        required=('environmentId', 'archivedAt'))
+        threads.pop(owner, None)
+        if len(point) == 1 and point[0]['id'] == owner:
+            threads[owner] = point[0]
+    return linked_context(census=(matched, list(threads.values())), projects=[])
+
+
+def linked_remove_main(row, current):
+    """Use Git's registered mount spelling, after proving it is the same admin directory."""
+    registered = current['registered_path']
+    marker = Path(registered) / '.git'
+    text = marker.read_text().strip()
+    if not text.startswith('gitdir: '):
+        raise ws.Keep('linked Git marker format changed')
+    from_marker = Path(os.path.normpath(marker.parent / text.removeprefix('gitdir: ')))
+    if not os.path.samefile(from_marker, current['gitdir']):
+        raise ws.Keep('linked Git marker changed')
+    for parent in from_marker.parents:
+        if str(parent) != row['main'] and canonical(str(parent)) == row['main']:
+            return str(parent)
+    return row['main']
+
+
+def linked_execute(rows, log, stamp, context=None):
+    def refresh(path):
+        return linked_live_context(path, context) if context is not None else linked_context()
+    bundle_end = None
+    for row in sorted(rows, key=lambda r: r['action'] != 'remove'):
         if row['action'] == 'keep':
             continue
+        EXECUTION.row = row
         try:
-            LIVE.clear()
-            context = linked_context()
-            fresh = linked_plan(row, context)
+            if context is None:
+                LIVE.clear()
+            with execution_step('bb_and_cwd'):
+                live_context = refresh(row['path'])
+            with execution_step('recheck'):
+                fresh = linked_plan(row, live_context)
             if fresh['action'] == 'keep':
                 raise ws.Keep(fresh['reason'])
             for key in ('identity', 'head', 'gitdir', 'main', 'objects'):
@@ -4336,8 +4408,12 @@ def linked_execute(rows, log, stamp):
             bundle = 'bundle_objects' in fresh
             if bundle:
                 row['bundle_repository_candidates'] = [row['main']]
-            trees = archive_bundle(row, log) if bundle else (
-                archive_dirty(row, stamp, log) if row.get('dirty_archive') else None)
+                if bundle_end is None:
+                    bundle_end = min(DEADLINE, time.monotonic() + 240)
+            with execution_step('archive'):
+                trees = (run_clone_bundle(row, log, bundle_end) if bundle and context is not None else
+                         archive_bundle(row, log) if bundle else
+                         archive_dirty(row, stamp, log) if row.get('dirty_archive') else None)
             for source, sha in fresh['archive_objects'].items():
                 ref = f'refs/heads/archive/git-tree/{ws.archive_slug(row["path"])}-{stamp}/' + re.sub(r'[^A-Za-z0-9-]', '-', source)
                 url = fresh['archive_url']
@@ -4349,13 +4425,15 @@ def linked_execute(rows, log, stamp):
                 row['archives'].append(archive)
                 persist(log, dict(row, event='archive_verified'))
             # BB/cwd/registration/age/cleanliness are live after network IO.
-            if bundle:
-                LIVE.clear()
-                current = linked_plan(row, linked_context())
-                if current['action'] == 'keep' or current.get('bundle_objects') != row['bundle_objects']:
-                    raise ws.Keep('bundle refs or worktree evidence changed after archiving')
-            else:
-                current = linked_state(row, linked_context())
+            with execution_step('bb_and_cwd'):
+                final_context = refresh(row['path'])
+            with execution_step('final_recheck'):
+                if bundle:
+                    current = linked_plan(row, final_context)
+                    if current['action'] == 'keep' or current.get('bundle_objects') != row['bundle_objects']:
+                        raise ws.Keep('bundle refs or worktree evidence changed after archiving')
+                else:
+                    current = linked_state(row, final_context)
             for key in ('identity', 'head', 'gitdir', 'main', 'objects'):
                 if current[key] != row[key]:
                     raise ws.Keep(key + ' changed before Git remove')
@@ -4369,15 +4447,19 @@ def linked_execute(rows, log, stamp):
                 if [actual.st_dev, actual.st_ino] != row['identity']:
                     raise ws.Keep('directory identity changed')
                 check_existing_bundle_copy(row)
-                bb_worktree_guard(row['path'], context, live=True)
+                with execution_step('thread_point_check'):
+                    bb_worktree_guard(row['path'], final_context, live=True)
                 checkpoint()
-                source_git(row['main'], 'worktree', 'remove', *(['--force'] if trees and not bundle else []),
-                           '--', current['registered_path'])
+                with execution_step('git_remove'):
+                    source_git(linked_remove_main(row, current), 'worktree', 'remove',
+                               *(['--force'] if trees and not bundle else []), '--', current['registered_path'])
             row['result'] = 'removed'
         except BBInventoryIncomplete:
             raise
         except Exception as exc:
             row.update(result='kept', reason=ws.failure_text(exc))
+        finally:
+            EXECUTION.row = None
         persist(log, row)
 
 
@@ -4407,12 +4489,20 @@ def linked_main(argv=None):
         persist(log, {'event':'start','timestamp':stamp,'mode':'execute' if args.execute else 'dry-run','policy':'linked','bb_cli':os.environ.get('BB_CLI')})
         rows, mains, failures, error, indexed, comparison, prunes, context = [], {}, [], None, None, None, [], {}
         inventory_failed = False
+        timings = {}
         try:
-            context = linked_context(); sources, indexed = linked_known_sources(args.state_dir, context)
+            phase = time.monotonic()
+            context = linked_context()
+            timings['bb_inventory_and_cwd_seconds'] = round(time.monotonic()-phase, 3)
+            phase = time.monotonic()
+            sources, indexed = linked_known_sources(args.state_dir, context)
             mains, failures = linked_inventory(sources)
+            timings['registration_seconds'] = round(time.monotonic()-phase, 3)
+            phase = time.monotonic()
             registrations = [row for entries in mains.values() for row in entries]
             with cf.ThreadPoolExecutor(8) as pool:
                 rows = list(pool.map(lambda row: linked_plan(row, context, inventoried=True), registrations))
+            timings['planning_seconds'] = round(time.monotonic()-phase, 3)
             registered_paths = {row['path'] for row in rows}
             rows.extend(dict(failure, type='linked', action='keep', archives=[], reason='Git registration unavailable: ' + failure['reason'])
                         for failure in failures if failure['path'] not in registered_paths and os.path.isfile(os.path.join(failure['path'], '.git')))
@@ -4430,8 +4520,9 @@ def linked_main(argv=None):
                 with cf.ThreadPoolExecutor(4) as pool:
                     list(pool.map(size, rows_to_measure))
             # Best-effort sizing cannot consume the time needed for cleanup.
-            measure([row for row in rows if row['action'] != 'keep'
-                     and (not args.dirty_only or row.get('dirty_archive'))], 30)
+            phase = time.monotonic()
+            measure([row for row in rows if row.get('dirty_archive') and row['action'] != 'keep'], 30)
+            timings['pre_measurement_seconds'] = round(time.monotonic()-phase, 3)
             scope_dirty_batch(rows, args.dirty_only)
             persist(log, {'event':'planned','seconds':time.monotonic()-started,'summary':summarize(rows)})
             if args.reviewed_preview:
@@ -4439,7 +4530,13 @@ def linked_main(argv=None):
                 if prior.get('policy') != 'linked': raise ws.Keep('reviewed preview is not a linked preview')
                 comparison = reviewed_comparison(rows,args.reviewed_preview)
                 if comparison['added']: raise ws.Keep('new linked candidates outside reviewed preview; no actions performed')
-            if args.execute: linked_execute(rows,log,stamp)
+            phase = time.monotonic()
+            if args.execute:
+                # Reuse one fresh proof per URL within the execution pass.
+                LIVE.clear()
+                linked_execute(rows, log, stamp, context if 'environment_ids' in context else None)
+            timings['execution_seconds'] = round(time.monotonic()-phase, 3)
+            phase = time.monotonic()
             def prune(main):
                 try:
                     flags = [] if args.execute else ['--dry-run']
@@ -4451,8 +4548,11 @@ def linked_main(argv=None):
                 with cf.ThreadPoolExecutor(8) as pool:
                     for entry in pool.map(prune, mains):
                         prunes.append(entry); persist(log,dict(entry,event='prune'))
-            measure([row for row in rows if row['action'] == 'keep'],
-                    max(0, min(120, DEADLINE - time.monotonic() - 2)))
+            timings['prune_seconds'] = round(time.monotonic()-phase, 3)
+            phase = time.monotonic()
+            measure([row for row in rows if row.get('result') != 'removed' and row.get('bytes') is None],
+                    max(0, min(45, DEADLINE - time.monotonic() - 2)))
+            timings['post_measurement_seconds'] = round(time.monotonic()-phase, 3)
         except Exception as exc:
             inventory_failed = isinstance(exc, BBInventoryIncomplete)
             error = ws.failure_text(exc)
@@ -4460,7 +4560,8 @@ def linked_main(argv=None):
         report = {'schema_version':3,'policy':'linked','mode':'execute' if args.execute else 'dry-run','timestamp':stamp,'bb_cli':os.environ.get('BB_CLI'),
                   'invocation_id':os.environ.get('INVOCATION_ID'),'complete':not bool(error),'error':error,'indexed_discovery':indexed,'mains':sorted(mains),
                   'unresolved_mains':failures,'bb_inventory':context.get('bb_inventory'),'items':rows,'prunes':prunes,'reviewed_comparison':comparison,
-                  'timings':{'total_seconds':round(time.monotonic()-started,3)},'summary':summarize(rows),'output':str(output)}
+                  'timings':dict(timings, total_seconds=round(time.monotonic()-started, 3)),
+                  'summary':summarize(rows),'output':str(output)}
         with open(output,'w',opener=lambda p,flags:os.open(p,flags,0o600)) as handle: json.dump(report,handle,ensure_ascii=True,indent=2)
         for row in rows: persist(log,row)
         persist(log, {'event': 'finish', 'complete': report['complete'], 'summary': report['summary']})
@@ -4501,7 +4602,9 @@ def main(argv=None):
             excluded = managed_roots()
         except Exception as exc:
             error = 'managed storage unknown: ' + ws.failure_text(exc)
+        phase_started = time.monotonic()
         inventory = discover(roots, excluded)
+        walk_seconds = round(time.monotonic() - phase_started, 3)
         inventory['parent_git_states'] = parent_git_inventory(inventory['trees'])
         inventory['invalid_parent_markers'] = [
             {'path': os.path.join(parent, '.git'), 'reason': detail,
@@ -4510,7 +4613,7 @@ def main(argv=None):
         ]
         inventory['linked_markers'] = [path for path, kind in inventory['trees'].items() if kind == 'linked']
         inventory['marker_counts'] = {kind: sum(value == kind for value in inventory['trees'].values()) for kind in set(inventory['trees'].values())}
-        timings = {'discovery_seconds': round(time.monotonic() - started, 3)}
+        timings = {'discovery_seconds': round(time.monotonic() - started, 3), 'discovery_walk_seconds': walk_seconds}
         persist(log, {'event': 'discovered', 'seconds': timings['discovery_seconds'],
                       'trees': len(inventory['trees']), 'directories': inventory['directories'], 'errors': inventory['errors']})
         global_inventory = {'started_at': started_at,
