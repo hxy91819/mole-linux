@@ -446,3 +446,61 @@ def test_zero_delete_distinguishes_live_dependencies_from_actionable_reasons(ext
         ['zero_deletions_for_3_days_with_growth'] if extra else [])
     if extra:
         assert result['alerts'][0]['retention_reasons'][0] == extra
+
+
+@pytest.fixture
+def bb_upgrade_home(tmp_path):
+    mod = load(SCRIPTS / 'bb_upgrade_retention.py')
+    base = tmp_path / '.local'
+    opt = base / 'opt/bb'
+    package = [opt / f'bb-fork-v0.52.0-202612{day}.1-linux-x64' for day in (15, 17, 18)]
+    latest = base / 'state/bb-cutover/20261217.1'
+    other = [
+        base / 'state/bb-upgrades/20261018T021904Z',
+        base / 'share/bb/maintenance/upgrades/20261207-0510',
+        base / 'share/bb/maintenance/upgrade-20261215-1',
+        opt / '.thread-search-release-test',
+        opt / 'database-backup',
+        opt / 'rollback/cli-before-20261215.4',
+    ]
+    rollback = opt / 'rollback/cli-backup-20261218.1'
+    for p in [*other, *package, latest, rollback]:
+        p.mkdir(parents=True)
+        os.utime(p, (10, 10))
+    os.utime(latest, (20, 20))
+    (rollback / 'machine').write_text(f"#!/bin/sh\nexec '{package[1]}/bin/bb' \"$@\"\n")
+    result = opt / 'cutover-20261218.1.result.json'
+    result.write_text(json.dumps(dict(status='succeeded', oldDir=str(package[1]), newDir=str(package[2]),
+                                      cutoverId='20261218.1')))
+    proc = tmp_path / 'proc'
+    (proc / 'self').mkdir(parents=True)
+    (proc / 'self/mountinfo').write_text('')
+    return mod, tmp_path, proc, package, latest, rollback, other, result
+
+
+def test_bb_upgrade_retention_keeps_latest_and_skips_exe_cwd_fd_and_mount(bb_upgrade_home):
+    mod, home, proc, packages, latest, rollback, other, _ = bb_upgrade_home
+    task = proc / '42'
+    (task / 'fd').mkdir(parents=True)
+    (task / 'exe').symlink_to(packages[0] / 'bin/node')
+    (task / 'cwd').symlink_to(other[0])
+    (task / 'fd/3').symlink_to(str(other[1] / 'bb.db') + ' (deleted)')
+    (proc / 'self/mountinfo').write_text(f'1 2 3:4 / {other[2]}/nested rw - ext4 disk rw\n')
+    active = lambda h, opt: (packages[2], {packages[2]})
+    preview = mod.run(home, proc=proc, active=active)
+    assert {Path(r['path']) for r in preview['items'] if r['result'] == 'ready'} == set(other[3:])
+    assert all(p.exists() for p in other)
+    actual = mod.run(home, proc=proc, active=active, execute=True)
+    assert all(p.exists() for p in [*packages, latest, rollback, *other[:3]])
+    assert all(not p.exists() for p in other[3:])
+    assert actual['removed_bytes'] > 0
+    assert {r['reason'] for r in actual['items'] if r['result'] == 'deferred'} == {
+        'PID 42 exe', 'PID 42 cwd', 'PID 42 fd/3', 'Contains a mount'}
+
+
+def test_bb_upgrade_retention_does_not_delete_with_unverified_rollback(bb_upgrade_home):
+    mod, home, proc, packages, latest, rollback, other, _ = bb_upgrade_home
+    (rollback / 'machine').write_text(f"exec '{packages[0]}/bin/bb'\n")
+    with pytest.raises(ValueError, match='rollback CLI'):
+        mod.run(home, proc=proc, active=lambda h, opt: (packages[2], {packages[2]}), execute=True)
+    assert all(p.exists() for p in other)

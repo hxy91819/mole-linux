@@ -273,6 +273,14 @@ def main(argv=None):
         exec(compile(path.read_bytes(), str(path), 'exec'), binder.__dict__)
         command = binder.command_for(binder.resolve(server_only=True))
         result = maintain(lambda *args: bb_call(command, *args), args.execute)
+        path = path.with_name('bb_upgrade_retention.py')
+        spec = importlib.util.spec_from_file_location('upgrade_retention', path)
+        retention = importlib.util.module_from_spec(spec)
+        exec(compile(path.read_bytes(), str(path), 'exec'), retention.__dict__)
+        try:
+            result['upgrade_retention'] = retention.run(execute=args.execute)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            result['upgrade_retention'] = {'error': str(exc)}
         print(json.dumps(result, indent=2))
         return 0
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:

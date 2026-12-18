@@ -157,7 +157,7 @@ SDK 升级时先用隔离 SQLite 副本核对删除边界，再更新运行时�
 清理且命令没有失败时保持安静”，BB 把它记为 `skipped`；`skipped` 不是失败。
 
 每日检查 `auto_5gacevqssoe` 在每天 07:30（Asia/Shanghai）从独立不可变快照
-`ca74f0382bbecfd2` 运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
+`fb52484a6473ab61` 运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
 先用 `--preview` 验证只读采集并回放历史证据，再更新保存脚本、读回模式、启用状态、时间、工作目录和入口。
 全符合或只剩重复异常时保持空输出；新增或明显恶化的异常合并通知协调线程。原 prompt 同步脚本与 pre-commit 的 BB 检查已下线。
 
@@ -165,8 +165,8 @@ SDK 升级时先用隔离 SQLite 副本核对删除边界，再更新运行时�
 `/data/bb-data/thread-storage/thr_2j6ff75sxy/upgrade-049`（cutover-backup 约 11.5 GiB）。
 它不是周期任务，删除前仍要核实版本、回滚状态和 `who-uses`。
 
-BB owner 盘点任务 `auto_ziaxnfa6kx4` 每天 05:45（Asia/Shanghai），调用同一 Git 快照的
-`/usr/bin/python3 -I <git-snap>/bb_storage_maintenance.py --execute`，750 秒任务上限。
+BB owner 盘点任务 `auto_ziaxnfa6kx4` 每天 05:45（Asia/Shanghai），调用独立 BB 原生存储快照 `10816108cb8ec45f` 的
+`/usr/bin/python3 -I <native-snap>/bb_storage_maintenance.py --execute`，750 秒任务上限。
 它仅扫描唯一联网的 BB 服务端宿主，最多等 600 秒，拒读过期报告；若 retention 已启用
 “checkout 删除后清理开发数据”，直接拒绝 rescan，避免盘点隐式触发删除。策略本身不修改。
 手工去掉 `--execute` 预演；执行模式零候选不调用删除。无法安全执行的候选列为 `deferred`：
@@ -177,6 +177,8 @@ BB owner 盘点任务 `auto_ziaxnfa6kx4` 每天 05:45（Asia/Shanghai），调�
 | remove-dev-instances | `developerStorage.entries` 的 missing、非 current 条目 | 复核 checkout 不存在、无进程引用 cwd/exe/argv、无活 PID 或监听端口，才逐项调用 `--instance`；未知来源保留，不使用批量模式 |
 | retry-worktree-cleanup | `leftoverWorktrees` 可列已测残留 | 无 dry-run；执行实时选退休环境，可能包含扫描未测的对象，不以列表当完整计划 |
 | remove-external-worktrees | `externalWorktrees` | 现有 BB 判断无活进程 cwd、24 小时或实时远端恢复证明，扫描只覆盖 BB 项目源；不替换 linked |
+
+盘点结束后，同一任务执行 `bb_upgrade_retention.py`（最多 75 秒内开始逐项删除）。它按修改时间留最新 BB 升级备份，按运行进程、CLI 和成功 cutover 回执留运行包与回滚包。删前核对 cwd、exe、打开文件、挂载和路径身份；无证据或仍被使用时跳过。去掉 `--execute` 同时预演此步骤；逐项路径、`du` 字节和结果在 `upgrade_retention`，日检第 9 项检查执行报告与跳过原因。
 
 脏 Git 副本归档适用 storage-rules 的 30 天例外。线上 launcher 的脚本设置
 `MOLE_DEVCLOUD_SITE` 为本机私有站点配置文件的绝对路径；未配置私有 origin 的脏副本保留。

@@ -13,6 +13,12 @@ provider 实例目录解析线程 ID；只要原线程仍未归档，即使它�
 现行任务和复现见 [DEVCLOUD_AUTOMATION](../../../../docs/DEVCLOUD_AUTOMATION.md)。
 新规则按 [本机账本与晋升条件](../../../../docs/DEVCLOUD_STORAGE_DESIGN.md#linux-devcloud-audit-ledger) 记账并晋升到这里。
 
+## BB 宿主机升级备份
+
+- 每天随 BB 原生存储任务盘点宿主机 `~/.local/state/{bb-cutover,bb-upgrades}`、`~/.local/share/bb/maintenance` 已知升级目录、`~/.local/opt/bb` 下的线程搜索发布和数据库备份。按目录修改时间只留最新一份，另留当前切换的 rollback CLI 文件；只处理已知命名的旧 rollback 项，不删 rollback 容器或其他文件。线程内的手工备份和 BB 运行数据不在规则内。
+- 程序包保留运行中 host-daemon/CLI 引用的版本，以及最新成功 cutover 回执和 rollback CLI 共同确认的回滚版本。回执缺失、版本不一致或最新备份晚于回执时，本轮不删。候选逐项确认无进程 cwd、exe、打开文件和子挂载；删前再核路径身份和版本证据。仍有引用的旧包留到后续轮次。
+- 报告逐项记录原目录 `du` 字节及结果；共享区段不可重复当作释放量，系统盘净变化单独用 `df` 记录。
+
 ## 保护规则的证据
 
 - linked 工作树使用自己的 Git index；主检出 `index.lock` 不阻断其他 linked 工作树。

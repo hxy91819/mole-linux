@@ -525,6 +525,15 @@ def check_native(c, _, runs, __):
             c.issue(9, name + ':deferred', '候选无 deferred', row, task_cmd('native', latest))
         if any(type(row.get(k)) is not int for k in ('candidate_count', 'candidate_bytes')):
             c.issue(9, name + ':unmeasured', '候选数量和字节实测可用', row, task_cmd('native', latest))
+    upgrades = report.get('upgrade_retention', {})
+    if upgrades.get('mode') != 'execute':
+        c.issue(9, 'upgrade-retention:report', '有 BB 升级备份保留报告',
+                upgrades.get('error', '缺少 BB 升级备份执行报告'), task_cmd('native', latest))
+    for row in upgrades.get('items', []):
+        if row.get('result') == 'deferred':
+            path = row['path']
+            c.issue(9, 'upgrade-retention:' + path, '旧 BB 备份或程序包已收尾',
+                    f"{path}：{row['reason']}", task_cmd('native', latest))
 
 
 def check_fs(c, data):
