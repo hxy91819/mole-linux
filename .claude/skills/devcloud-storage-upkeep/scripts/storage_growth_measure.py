@@ -148,7 +148,51 @@ def clone_owner(path):
     return None
 
 
+@lru_cache(maxsize=None)
+def linked_common_owner(path):
+    """Return the owner of a linked worktree from Git's common directory.
+
+    A linked checkout can live anywhere (including a shared `/data/code/.worktrees`
+    bucket), so its filesystem parent is not an ownership boundary. Git's
+    `--git-common-dir` is the authoritative link back to the primary checkout.
+    """
+    marker = Path(path) / '.git'
+    if not marker.is_file() or marker.is_symlink() or Path(path).is_symlink():
+        return None
+    try:
+        common = subprocess.run(
+            ['git', '-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            capture_output=True, text=True, check=True, timeout=2).stdout.strip()
+        common_path = Path(common).resolve(strict=True)
+        if common_path.name != '.git' or not common_path.is_dir():
+            return None
+        primary = str(common_path.parent)
+        return project_source_owner(primary) or clone_owner(primary)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def linked_bucket_owner(path):
+    """Attribute a `.worktrees` bucket when its children are linked checkouts."""
+    bucket = Path(path)
+    if bucket.name != '.worktrees' or not bucket.is_dir() or bucket.is_symlink():
+        return None
+    owners = set()
+    try:
+        for child in bucket.iterdir():
+            if child.is_dir() and not child.is_symlink():
+                value = linked_common_owner(str(child))
+                if value:
+                    owners.add(value)
+    except OSError:
+        return None
+    return owners.pop() if len(owners) == 1 else None
+
+
 def code_checkout_owner(root):
+    linked = linked_common_owner(root) or linked_bucket_owner(root)
+    if linked:
+        return linked + ' 的 linked worktrees'
     path = Path(root)
     parent = path.parent if path.name == '.worktrees' else path
     if str(parent.parent) != CODE_ROOT:

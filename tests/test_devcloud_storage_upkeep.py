@@ -4036,3 +4036,22 @@ def test_growth_discovers_clone_worktrees_and_sanitizes_remote(tmp_path, monkeyp
     assert g.owner(str(child), []) == 'git clone example.org/team/repo 的 linked worktrees'
     assert str(child) in g.split_targets(str(tmp_path), [])
     assert g.owner(str(clone / 'unrelated'), []) == 'unknown'
+
+
+def test_growth_attributes_external_linked_bucket_by_git_common_dir(tmp_path, monkeypatch):
+    g = load_upkeep('storage_growth_measure')
+    monkeypatch.setattr(g, 'CODE_ROOT', str(tmp_path))
+    primary = tmp_path / 'bb-codex-home-package'
+    subprocess.run(['git', 'init', '-q', str(primary)], check=True)
+    (primary / 'README').write_text('fixture')
+    subprocess.run(['git', '-C', str(primary), 'add', 'README'], check=True)
+    subprocess.run(['git', '-C', str(primary), '-c', 'user.email=a@b', '-c', 'user.name=test',
+                    'commit', '-qm', 'initial'], check=True)
+    bucket = tmp_path / '.worktrees'
+    bucket.mkdir()
+    worktree = bucket / 'agy-142'
+    subprocess.run(['git', '-C', str(primary), 'worktree', 'add', '-q', str(worktree)], check=True)
+    monkeypatch.setattr(g, 'project_source_owner',
+                        lambda path: 'BB project bb fork source' if path == str(primary) else None)
+    assert g.owner(str(bucket), []) == 'BB project bb fork source 的 linked worktrees'
+    assert g.owner(str(worktree), []) == 'BB project bb fork source 的 linked worktrees'
