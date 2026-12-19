@@ -156,10 +156,10 @@ def linked_common_owner(path):
     bucket), so its filesystem parent is not an ownership boundary. Git's
     `--git-common-dir` is the authoritative link back to the primary checkout.
     """
-    marker = Path(path) / '.git'
-    if not marker.is_file() or marker.is_symlink() or Path(path).is_symlink():
-        return None
     try:
+        marker = Path(path) / '.git'
+        if not marker.is_file() or marker.is_symlink() or Path(path).is_symlink():
+            return None
         common = subprocess.run(
             ['git', '-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
             capture_output=True, text=True, check=True, timeout=2).stdout.strip()
