@@ -4482,7 +4482,8 @@ def test_tmp_history_less_tree_keeps_young_credential_live_and_outside_trees(cas
     for target in (young, secret, outside, live):
         age(target)
     assert plan(c, secret)['reason'] == 'credential in plain directory; tree retained'
-    assert 'plain' not in plan(c, outside) and plan(c, outside)['reason'].startswith('check unknown')
+    outside_row = plan(c, outside)  # outside tmp: ordinary Git checks keep it (reason depends on any parent repo)
+    assert 'plain' not in outside_row and outside_row['action'] == 'keep', outside_row
     row = plan(c, live)
     assert row['action'] == 'archive+remove'
     monkeypatch.setattr(c.m, 'live_snapshot', lambda paths: {
