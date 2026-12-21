@@ -14,6 +14,8 @@ NOTIFY_DROP = 20 * GIB
 RECOVERY = 160 * GIB
 UNKNOWN = 'unknown (查询失败，跳过)'
 PROJECT = 'proj_8d3wrcajxn'
+# Inspection reports go to the DSH report-only thread (user 2026-12-21).
+REPORT_THREAD = 'thr_fzszc4xf2h'
 STATE = Path(os.environ.get('MOLE_WATERMARK_STATE', '/var/lib/devcloud-storage-upkeep/watermark.json'))
 TASKS = {
     '/data': [('docker', 'auto_1ih1erjpbqo'),
@@ -148,7 +150,7 @@ def main(argv=None):
         message = ('[水位预演] ' if args.dry_run else '[水位刹车] ') + '；'.join(reports)
         print(message, flush=True)
         if not args.dry_run:
-            bb('thread', 'tell', 'thr_tikzbd34dg', message)
+            bb('thread', 'tell', REPORT_THREAD, message)
             for disk, avail in notified.items():
                 state[disk]['last_notified_available_bytes'] = avail
                 state[disk].pop('warning_baseline_bytes', None)

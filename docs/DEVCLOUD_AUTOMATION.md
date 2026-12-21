@@ -9,7 +9,7 @@
 
 ## 1. 现行任务
 
-水位刹车使用快照 `fd3a8b7c1edf9476`（上一版 `42c1721ef578ea6c`），增长计量使用快照 `ef96a93047b40901`：
+水位刹车使用快照 `bba6e3ec55e7cd64`（上一版 `fd3a8b7c1edf9476`、`42c1721ef578ea6c`），增长计量使用快照 `ef96a93047b40901`：
 
 | 任务 | ID | cron（Asia/Shanghai） | 命令 | 超时 |
 |---|---|---|---|---|
@@ -158,9 +158,9 @@ SDK 升级时先用隔离 SQLite 副本核对删除边界，再更新运行时�
 清理且命令没有失败时保持安静”，BB 把它记为 `skipped`；`skipped` 不是失败。
 
 每日检查 `auto_5gacevqssoe` 在每天 07:30（Asia/Shanghai）从独立不可变快照
-`c27a7cc937ae2498` 运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
+`64d2c759c3754a41`（上一版 `c27a7cc937ae2498`）运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
 先用 `--preview` 验证只读采集并回放历史证据，再更新保存脚本、读回模式、启用状态、时间、工作目录和入口。
-全符合或只剩重复异常时保持空输出；新增或明显恶化的异常合并通知协调线程。原 prompt 同步脚本与 pre-commit 的 BB 检查已下线。
+全符合或只剩重复异常时保持空输出；新增或明显恶化的异常合并通知 DSH 报告线程 `thr_fzszc4xf2h`（只报告、不处理；用户 2026-12-21 起替代协调线程）。原 prompt 同步脚本与 pre-commit 的 BB 检查已下线。
 
 另有一次性提醒 `auto_5oawixqha0u`（2026-11-19）：BB 0.49 稳定且未回滚后，删除
 `/data/bb-data/thread-storage/thr_2j6ff75sxy/upgrade-049`（cutover-backup 约 11.5 GiB）。
@@ -424,7 +424,7 @@ df -B1 / /data
 readlink -f /root/.cache/go-build /root/.cache/golangci-lint
 ```
 
-每日 DSH 的判定逻辑就是第 1 节表格和 prompt 文件；改任务、改阈值、改协调线程时，三处
+每日 DSH 的判定逻辑就是第 1 节表格和 prompt 文件；改任务、改阈值、改报告线程时，三处
 （BB 任务、prompt 文件、本文）必须同步。
 
 ## 9. 历史

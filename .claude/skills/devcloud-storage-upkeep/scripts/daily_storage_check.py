@@ -17,7 +17,8 @@ import sys
 LOCAL = timezone(timedelta(hours=8))
 GIB = 2**30
 PROJECT = 'proj_8d3wrcajxn'
-COORDINATOR = 'thr_tikzbd34dg'
+# Inspection reports go to the DSH report-only thread (user 2026-12-21).
+REPORT_THREAD = 'thr_fzszc4xf2h'
 REPO = Path('/data/code/mole-linux')
 RELEASES = Path('/data/tools/devcloud-storage-upkeep/releases')
 STATE = Path.home() / '.local/state/devcloud-storage-upkeep'
@@ -979,7 +980,7 @@ def publish(directory, now, issues, summary):
     if notices:
         message = render(now, notices)
         try:
-            subprocess.run(['bb', 'thread', 'tell', COORDINATOR, '--message-file', '-'],
+            subprocess.run(['bb', 'thread', 'tell', REPORT_THREAD, '--message-file', '-'],
                            input=message, capture_output=True, text=True, timeout=30, check=True)
         except (OSError, subprocess.SubprocessError) as exc:
             print(f'日检通知未送达：{exc}', file=sys.stderr)

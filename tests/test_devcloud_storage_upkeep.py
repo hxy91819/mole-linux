@@ -2402,7 +2402,7 @@ def test_watermark_selects_only_low_disk_and_prints_trigger_summary(watermark_ca
     output = capsys.readouterr().out
     assert len(output.splitlines()) == 1 and f'{disk} warning' in output
     assert invoked == expected
-    assert len(calls) == 1 and calls[0][:3] == ('thread', 'tell', 'thr_tikzbd34dg')
+    assert len(calls) == 1 and calls[0][:3] == ('thread', 'tell', 'thr_fzszc4xf2h')
 
 
 def test_watermark_healthy_is_silent_and_does_not_create_state(watermark_case, capsys):

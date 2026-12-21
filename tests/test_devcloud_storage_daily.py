@@ -104,7 +104,7 @@ def test_live_silent_tick_and_push_once(monkeypatch, tmp_path, capsys, is_bad):
             c.issue(5, '/data', '≥150 GiB', '149 GiB', 'df /data')
         return c
     def mock_notify(args, **kw):
-        assert args == ['bb', 'thread', 'tell', daily.COORDINATOR, '--message-file', '-']
+        assert args == ['bb', 'thread', 'tell', daily.REPORT_THREAD, '--message-file', '-']
         messages.append(kw['input'])
         return subprocess.CompletedProcess(args, 0)
     monkeypatch.setattr(daily, 'collect', lambda _: {})
