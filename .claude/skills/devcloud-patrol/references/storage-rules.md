@@ -78,6 +78,16 @@ BB 原生库存优先用于盘点；只有能把删除范围绑定到已核实�
   引用与恢复命令。仓库副本用专用 refs 固定对象，并由 sweep 保留；删除原树前复核该副本。
   无法证明全部覆盖时按原流程打包，`/data/system-tmp` 测试仓不因来源而排除。
 
+- **用户 2026-12-21 批准（仅 `/data/system-tmp` 下的 clone，不含根本身）**：
+  - 脏树和空仓的归档闲置门槛为 14 天，与规则 A 一致；干净但未推送的 clone 以及其他位置仍为 30 天。
+  - 未填充的子模块指针（gitlink 没有 checkout，也没有 `.git/modules`）随快照提交按原 commit ID 保存。已填充的子模块仍保留整树。
+  - 没有任何提交的空仓：用固定日期做一个无父的根提交，保存暂存区和工作区，同时保存仓里已有的 refs。恢复后是原来的未出生分支、暂存 index 和工作文件。
+  - 用 `git clone --shared` 借用稳定仓库对象的 clone：被借仓库须不在 tmp、自身没有 alternates、不是浅仓、没有 promisor。bundle 只打包该仓库没有的对象；作为前置的提交用 `refs/devcloud-retained/bundle/<key>/prereq-*` 固定在该仓库。验证仓只借用该仓库的对象。回执的恢复命令先从该仓库取固定 refs，再取 bundle。
+  - Git 不认的 `.git` 目录（缺 HEAD 或 config），以及 gitdir 已丢失的 gitfile，没有历史可保留，按普通目录处理。须同时满足：整树（含 `.git`）闲置 14 天，没有凭据名文件，没有 socket、FIFO 或设备文件，没有嵌套仓库。工作区文件（不含原 `.git`）打包到归档根下的 `plain-<key>/`，包含 `worktree.tar.gz`、带逐文件 SHA-256 的 manifest 和 receipt；回读逐项核对后才删除。没有文件的树直接删除。
+  - 删除前：所有候选共用一次 BB 项目源、未销毁环境、进程和挂载快照，每 60 秒刷新；每一项再逐个复核元数据摘要、目录身份和 Git 标记。
+  - 不变：含凭据改动的树保留，凭据不写入归档；活进程和未销毁 BB 环境的底线不变；归档永不自动删除。
+  - 本地归档和恢复验证逐项进行；每项开始前，归档盘可用空间须容纳该项恢复大小（du）加 20 GiB，否则顺延；试恢复目录验证完立即删除（用户 2026-12-21 追加）。
+
 ## 本机可再生残留的长期授权
 
 - **owner 2026-11-03**：「所有不是近期在用、可恢复的东西都能清理。」按本机现有年龄及引用判据，
@@ -166,9 +176,9 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
     BB环境/cwd/登记/HEAD/24h活动在每项网络IO后、Git remove前复核，未知保留。名称引用、项目兜底、嵌套、alternates、HOME/XDG、配置/容器等全盘clone保护不用于linked；Git对ignored条目和子模块按自身remove语义处理。理由：linked的所有权和状态由主仓库登记及上述实时证据决定，不让clone的通用范围保护阻止Git管理自己的副本。
     每个主仓库随后执行 `git worktree prune --verbose`（预演加 `--dry-run`），仅由Git清理失效的登记；不直接删除残缺gitfile目录。无法解析的Git路径列为unresolved_mains/保留，主仓库自身仍走下面原clone保护。首次人工执行绑定专用完整预演 `--reviewed-preview`，报告schema_version=3、policy=linked。
   - **2026-11-25 owner 批准的脏副本归档（linked/clone）**：有未提交改动、未跟踪文件或 stash，
-    且工作区、HEAD、index、reflog 的最新 mtime 距今至少 30 天，才可走本例外；原有活跃保护照常适用。
+    且工作区、HEAD、index、reflog 的最新 mtime 距今至少 30 天（`/data/system-tmp` 下 14 天），才可走本例外；原有活跃保护照常适用。
     锁、进行中的 Git 操作、凭据、嵌套仓库、
-    子模块（含残留的独立对象存储）、挂载、活进程、未销毁 BB 环境及 BB 项目源仍保留。原 index 不改；临时 index 保存暂存树
+    子模块（含残留的独立对象存储；`/data/system-tmp` 下未填充的子模块指针除外）、挂载、活进程、未销毁 BB 环境及 BB 项目源仍保留。原 index 不改；临时 index 保存暂存树
     和当前工作树（含未跟踪、排除 ignored），所有 stash 保留原 SHA；不能无损归档时保留。
     只推仓库自己的同一私有 origin（现场配置声明的内部 Git 主机，fetch/push 必须是同一仓库），
     mono2 不推 GitHub。推 `refs/archive/devcloud/<host>/<日期>/<路径哈希>` 下的唯一 ref，
@@ -180,7 +190,7 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
   - **发现**：物理遍历 `/` 和 `/data`，每根 `-xdev`，按 device/inode 去重，不跟随软链，
     跳过 `/proc /sys /dev /run`；没有深度、隐藏目录、项目路径或 BB thread-storage 排除。
     `.git` 为目录是独立 clone，为文件是 linked/gitfile；发现仓库后仍扫描其后代，包含 ignored 下的仓库。
-    bare 仓库只作为引用来源。损坏 gitfile、gitdir 丢失、未登记 gitfile（含 submodule）均列出保留。
+    bare 仓库只作为引用来源。损坏 gitfile、gitdir 丢失、未登记 gitfile（含 submodule）均列出保留；`/data/system-tmp` 下 Git 不认的 `.git` 目录和 gitdir 丢失的 gitfile 例外，按「Git 本地 bundle 归档」中的普通目录规则处理。
   - **仅排除 owner 存储**：Docker 实时 data root、containerd、Nix/Guix store、npm `_cacache`、
     pnpm store、pip/uv 缓存、Cargo registry/git、Go module/VCS 与 Go/lint build 缓存；解析迁移软链的真实根。
     依赖容器 `node_modules/vendor/.venv/venv/__pypackages__` 仅在 package.json、Go/Composer/Bundler/Cargo 元数据、pyvenv.cfg 或 PEP 582 布局等 owner 证据存在时裁剪，pnpm 按版本/files 布局确认；仅同名目录仍遍历。
@@ -506,8 +516,8 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
   包装器加 `--dry-run` 即预览，不接受其他路径。
   `systemd-private-*`（及已有 `systemd-*`）始终跳过。普通项保留期 3 天。
   **用户 2026-12-21 批准（规则 A）**：仅 `/data/system-tmp`，整树（含目录、链接）最新 mtime 超过 14 天、且无活进程/挂载/inotify 引用时，“database or SQL data”“credential or backup”两条文件名拦截不再保留该项（实测其中真正的 SQLite/`.bak` 只有 0.36 GiB，其余是 `.env.example`、补丁、迁移 SQL 与测试密钥）；Git 状态仍交 Git 清扫，`/var/tmp` 与 3 天保留期不变，Mole 保护照旧。唯一执行器为固定部署版
-  `/data/tools/devcloud-maintenance/releases/2825c1d66d4a55f2/bin/devcloud.py`；上一版
-  `64a16a707b7a1da1`、`cbb5caf329a61b57` 及旧版 `7ca528d7c5f3f004`、`df3e2b353d8e1c72`（仅 /tmp）、
+  `/data/tools/devcloud-maintenance/releases/2c5c10d280dc648f/bin/devcloud.py`；上一版
+  `2825c1d66d4a55f2`、`64a16a707b7a1da1`、`cbb5caf329a61b57` 及旧版 `7ca528d7c5f3f004`、`df3e2b353d8e1c72`（仅 /tmp）、
   `f1e330c325c73fd0`、`1c2d71d3ab21cc79` 保留作回滚。后续升级先验收新快照，再同步 cron、
   水位入口与每日 DSH 检查，不执行共享工作区。
 - **systemd-tmpfiles 自 2026-11-04 起不再按年龄清理 `/tmp`**：`/etc/tmpfiles.d/tmp.conf` 为
@@ -521,7 +531,7 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
   与 `::test_policy_shard_refusal_discards_the_whole_candidate_set`。
 - 2026-11-04 的分片吞吐验证、容量统计口径修正和旧快照升级过程只用于解读历史报告，
   已移到设计文档「决策记录」和「经验教训」；现行预算、分片和容量规则见本节和
-  `/data/tools/devcloud-maintenance/releases/2825c1d66d4a55f2/` 的部署清单。
+  `/data/tools/devcloud-maintenance/releases/2c5c10d280dc648f/` 的部署清单。
 - 容量统计固定用 statvfs：总量 `f_blocks`、物理空闲 `f_bfree`、普通可用 `f_bavail`，
   保留差额为 `f_bfree - f_bavail`；同时输出物理已用与含保留块的占用百分比，不能混用分母。
   零、负或不一致容量拒绝；`used_percent` 兼容字段明确表示物理已用。

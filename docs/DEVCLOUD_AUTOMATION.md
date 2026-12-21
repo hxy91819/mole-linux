@@ -9,7 +9,7 @@
 
 ## 1. 现行任务
 
-水位刹车使用快照 `42c1721ef578ea6c`，增长计量使用快照 `ef96a93047b40901`：
+水位刹车使用快照 `fd3a8b7c1edf9476`（上一版 `42c1721ef578ea6c`），增长计量使用快照 `ef96a93047b40901`：
 
 | 任务 | ID | cron（Asia/Shanghai） | 命令 | 超时 |
 |---|---|---|---|---|
@@ -204,9 +204,22 @@ Clone 执行先处理普通候选，再处理本地 bundle；bundle 内优先处
 `timings.execution_steps_seconds` 单列 bundle 准备 refs、打包、验证、回执和删除耗时，
 其中 bundle 总耗时包含这些子项。
 
+`/data/system-tmp` 下的 clone 按 storage-rules「Git 本地 bundle 归档」的 2026-12-21 规则处理：
+- 脏树闲置 14 天即可归档。
+- 未填充子模块指针随快照保存。
+- 空仓先做根提交（报告 `head_ref`）。
+- 借用稳定仓库对象的 clone，回执 `prerequisites` 记录前置仓库、refs 和固定 refs；恢复命令先取固定 refs。
+- Git 不认的 `.git` 目录、gitdir 丢失的 gitfile 按普通目录处理：预演行带 `plain`（marker、entries、files、bytes、digest），执行后 `plain_archive` 记录 `plain-<key>/` 下的 tar、manifest、回执和实际占用 `archive_bytes`。用 receipt 的 `restore` 解到空目录即可恢复。
+
+普通目录候选在普通候选和 bundle 之后执行，按字节从大到小排，共用每 60 秒刷新一次的 BB/进程/挂载快照（`live_snapshot` 计时）。单项仍受 120 秒复核上限约束，超出预算的项下一轮继续。
+
+本地归档（bundle、raw tar、普通目录 tar）一次只做一项：
+- 每项开始前，`space_guard` 要求归档盘可用空间不少于该项 du 字节加 20 GiB，否则记 `deferred=space` 并留到下一轮。行上的 `space_check` 记录这次检查的可用字节和所需字节。
+- 每项的验证仓和试恢复目录在该项验证结束后立即删除，不跨项累积。
+
 ## 2. 不可变快照与发布
 
-仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `faf88c379d958ca7`），包含
+仓库改动不会自动进入任务。Git 使用独立快照 `<git-snap>`（本轮 `2e8dfd4e3d50de3a`，上一版 `faf88c379d958ca7`），包含
 `git_tree_sweep_bb_cli.py`、`bb_environment_sweep.py`、`git_tree_sweep.py`、`git_tree_sweep_run.sh`、
 `git_tree_sweep_worker.sh`、`worktree_sweep.py`、`tmp_clone_sweep.py`、
 `daily_git_cleanup_check.py`、`bb_storage_maintenance.py` 九个脚本和 `manifest.json`。上一版七脚本性能快照为 `3c35f7ad513b5140`。
@@ -293,8 +306,8 @@ linked 删除恢复时从报告 urls/object/归档 ref `git fetch <url> <ref>` �
 只更新使用改动入口的任务，用短名称 bash `--script-file`，回读命令、时区、cron、enabled。已知坏目录
 `8f4acd16bb88facd` 不保留；`916428875da4edee` 保留作回滚；其他旧快照按引用情况维护。
 
-`clean-tmp` 执行器快照为 `/data/tools/devcloud-maintenance/releases/2825c1d66d4a55f2/`，
-由包装器的 `EXECUTOR` 引用。上一版 `64a16a707b7a1da1`、`cbb5caf329a61b57` 和旧版 `7ca528d7c5f3f004`、
+`clean-tmp` 执行器快照为 `/data/tools/devcloud-maintenance/releases/2c5c10d280dc648f/`（规则 A；除 `bin/devcloud_tmp.py` 外与上一版逐字节相同），
+由包装器快照 `a38c93296e3a4c37` 的 `EXECUTOR` 引用。上一版 `2825c1d66d4a55f2`（包装器 `b6bfdb3011449af3`）、`64a16a707b7a1da1`、`cbb5caf329a61b57` 和旧版 `7ca528d7c5f3f004`、
 `df3e2b353d8e1c72`、`f1e330c325c73fd0`、`1c2d71d3ab21cc79` 保留作回滚。升级执行器时按原 manifest
 清单发布只读版本，复算文件哈希、权限和 manifest 目录名，再发布引用它的包装器快照。用新包装器
 `--dry-run` 验收两根后，更新 cron 与水位入口并回读，按需同步每日 DSH 检查。
@@ -305,7 +318,7 @@ linked 删除恢复时从报告 urls/object/归档 ref `git fetch <url> <ref>` �
 
 ```cron
 # devcloud-clean-tmp: ordinary entries 3d; structural caches idle 24h (owner-approved 2026-11-14)
-30 3 * * * PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/timeout --signal=TERM --kill-after=10s 1790 /usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/b6bfdb3011449af3/clean_tmp_runner.py # devcloud-clean-tmp
+30 3 * * * PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/timeout --signal=TERM --kill-after=10s 1790 /usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/a38c93296e3a4c37/clean_tmp_runner.py # devcloud-clean-tmp
 ```
 
 - 先 `/var/tmp`（内部预算 300 秒，timeout 325 秒），再 `/data/system-tmp`（内部预算 1400 秒，

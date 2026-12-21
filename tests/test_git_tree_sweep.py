@@ -43,6 +43,8 @@ def case(tmp_path, monkeypatch):
 
     monkeypatch.setattr(m.os, 'listdir', listdir)
     monkeypatch.setattr(m, 'verify_thread_count', lambda _: None)
+    # CI runners have far less than the production 20 GiB archive headroom.
+    monkeypatch.setattr(m, 'SPACE_HEADROOM', 0)
     repo = tmp_path / 'deep' / '.hidden' / 'a' / 'b' / 'repo'
     bare = tmp_path / 'remote.git'
     shell('git', 'init', '-q', '--bare', '-b', 'main', str(bare))
@@ -4257,3 +4259,275 @@ def test_linked_targeted_refresh_does_not_treat_partial_environment_list_as_abse
     monkeypatch.setattr(c.m, 'bb_list', lambda *_, **__: [{'id': 'env_current', 'status': 'destroyed'}])
     with pytest.raises(c.m.BBInventoryIncomplete, match='inventory shrank'):
         c.m.linked_live_context(str(c.root), {'environment_ids': {'env_current', 'env_missing'}})
+
+
+# --- /data/system-tmp (owner 2026-12-21): 14-day dirty archive, submodule
+# pointers, commit-less repositories and history-less plain directories.
+
+def tmp_case(c, monkeypatch, days):
+    tmp = c.root / 'system-tmp'
+    tmp.mkdir(exist_ok=True)
+    monkeypatch.setattr(c.m, 'TMP_ROOT', str(tmp))
+    monkeypatch.setattr(c.m, 'BUNDLE_ROOT', str(c.root / 'bundle-archive'))
+    monkeypatch.setattr(c.m, 'bundle_copy', lambda *a: None)
+    monkeypatch.setattr(c.m, 'dirty_live_guard', lambda _: None)
+    monkeypatch.setattr(c.m, 'clone_environment_anchors', lambda: {})
+    monkeypatch.setattr(c.m, 'process_anchors', lambda _: {})
+    monkeypatch.setattr(c.m, 'process_mounts', lambda: [])
+    monkeypatch.setattr(c.m, 'live_snapshot', lambda paths: {
+        'sources': [], 'environments': [], 'processes': {}, 'mounts': set()})
+    monkeypatch.setattr(sys.modules[__name__], 'OLD', time.time() - days * 86400)
+    return tmp
+
+
+def tmp_execute(c, row, name='tmp-events.jsonl'):
+    row['bytes'] = 4096
+    c.m.execute([row], inv(c), {}, {}, [str(c.root)], set(), 'fixture', c.root / name)
+    return row
+
+
+def restore(c, record, key='restore_dirty'):
+    recovery = Path(tempfile.mkdtemp(prefix='restore-', dir=c.root))
+    shell('sh', '-c', record[key], cwd=recovery)
+    return recovery / 'recovered'
+
+
+def bundle_receipt(c):
+    receipts = list((c.root / 'bundle-archive').glob('*/receipt.json'))
+    assert len(receipts) == 1, receipts
+    return json.loads(receipts[0].read_text())
+
+
+@pytest.mark.parametrize('where, days, expected', [
+    ('tmp', 13, 'dirty working tree (including untracked)'),
+    ('tmp', 15, None),
+    ('other', 15, 'dirty working tree (including untracked)'),
+    ('other', 31, None),
+])
+def test_tmp_dirty_clone_archive_threshold_is_14_days(case, monkeypatch, where, days, expected):
+    c = case
+    tmp = tmp_case(c, monkeypatch, days)
+    target = (tmp if where == 'tmp' else c.root / 'elsewhere') / 'clone'
+    shell('git', 'clone', '-q', str(c.bare), str(target))
+    shell('git', 'remote', 'remove', 'origin', cwd=target)
+    (target / 'notes.txt').write_text('uncommitted fixture')
+    age(target)
+    row = plan(c, target)
+    if expected:
+        assert row['action'] == 'keep' and row['reason'] == expected, row
+    else:
+        assert row['action'] == 'archive+remove' and row['dirty_archive'], row
+
+
+def gitlink_donor(c):
+    """A stable repository outside tmp whose commits carry unpopulated submodule pointers."""
+    donor = c.root / 'mono'
+    shell('git', 'clone', '-q', str(c.bare), str(donor))
+    for key, value in [('user.name', 'Test'), ('user.email', 'test@example.com')]:
+        shell('git', 'config', key, value, cwd=donor)
+    for n in range(3):
+        (donor / f'history-{n}.txt').write_text('x' * 4096 * (n + 1))
+        shell('git', 'add', '.', cwd=donor)
+        shell('git', 'commit', '-qm', f'history {n}', cwd=donor)
+    pointer = 'b' * 40
+    (donor / '.gitmodules').write_text('[submodule "vendor/lib"]\n\tpath = vendor/lib\n\turl = ../lib.git\n')
+    shell('git', 'update-index', '--add', '--cacheinfo', f'160000,{pointer},vendor/lib', cwd=donor)
+    shell('git', 'add', '.gitmodules', cwd=donor)
+    shell('git', 'commit', '-qm', 'submodule pointer', cwd=donor)
+    return donor, pointer
+
+
+def test_tmp_unpopulated_gitlink_tree_bundles_against_donor_and_restores(case, monkeypatch):
+    c = case
+    tmp = tmp_case(c, monkeypatch, 15)
+    donor, pointer = gitlink_donor(c)
+    target = tmp / 'mono2-fixture-product-1'
+    shell('git', 'clone', '-q', '--shared', str(donor), str(target))
+    for key, value in [('user.name', 'Test'), ('user.email', 'test@example.com')]:
+        shell('git', 'config', key, value, cwd=target)
+    (target / 'history-0.txt').write_text('modified in tmp')
+    (target / 'scratch.txt').write_text('untracked in tmp')
+    head = shell('git', 'rev-parse', 'HEAD', cwd=target)
+    age(target)
+    age(donor)
+    row = plan(c, target)
+    assert row['action'] == 'archive+remove' and 'bundle_objects' in row, row
+    tmp_execute(c, row)
+    assert row.get('result') == 'removed' and not target.exists(), row
+    record = bundle_receipt(c)
+    prereqs = record['prerequisites']
+    assert prereqs['repository'] == str(donor / '.git') and head in prereqs['refs'].values()
+    # The donor keeps the pinned history; the bundle carries only tmp-only objects.
+    assert shell('git', 'for-each-ref', '--format=%(objectname)', *prereqs['pins'], cwd=donor).split() == list(prereqs['pins'].values())
+    header = Path(record['bundle']).read_bytes().split(b'\n\n', 1)[0].decode().splitlines()
+    assert any(line.startswith('-' + head) for line in header), header  # history stays a prerequisite
+    recovered = restore(c, record)
+    assert (recovered / 'history-0.txt').read_text() == 'modified in tmp'
+    assert (recovered / 'scratch.txt').read_text() == 'untracked in tmp'
+    assert shell('git', 'ls-files', '-s', 'vendor/lib', cwd=recovered).startswith(f'160000 {pointer} ')
+    assert shell('git', 'rev-parse', 'HEAD', cwd=recovered) == head
+
+
+def test_tmp_populated_submodule_and_credential_changes_stay_retained(case, monkeypatch):
+    c = case
+    tmp = tmp_case(c, monkeypatch, 15)
+    donor, _ = gitlink_donor(c)
+    populated = tmp / 'populated'
+    shell('git', 'clone', '-q', '--shared', str(donor), str(populated))
+    (populated / 'vendor/lib/file.txt').write_text('checked-out submodule content')
+    (populated / 'scratch.txt').write_text('dirty')
+    credential = tmp / 'credential'
+    shell('git', 'clone', '-q', str(c.bare), str(credential))
+    (credential / 'credentials.json').write_text('{"token": "fixture"}')
+    for target in (populated, credential):
+        age(target)
+    rows = {target: plan(c, target) for target in (populated, credential)}
+    assert rows[populated]['action'] == 'keep'
+    assert rows[populated]['reason'] == 'dirty archive cannot preserve Git submodule history'
+    assert rows[credential]['action'] == 'keep' and 'credential' in rows[credential]['reason']
+
+
+@pytest.mark.parametrize('other_ref', [False, True])
+def test_tmp_commitless_repository_gets_root_snapshot_and_restores(case, monkeypatch, other_ref):
+    c = case
+    tmp = tmp_case(c, monkeypatch, 15)
+    target = tmp / 'empty-repo'
+    shell('git', 'init', '-q', '-b', 'main', str(target))
+    for key, value in [('user.name', 'Test'), ('user.email', 'test@example.com')]:
+        shell('git', 'config', key, value, cwd=target)
+    if other_ref:
+        # Codex plugin clones: a fetched sync ref but no commit on HEAD.
+        sync = shell('git', 'rev-parse', 'HEAD', cwd=c.repo)
+        shell('git', 'fetch', '-q', str(c.bare), f'+refs/heads/main:refs/codex/curated-sync', cwd=target)
+        assert shell('git', 'rev-parse', 'refs/codex/curated-sync', cwd=target) == sync
+    (target / 'staged.txt').write_text('staged content')
+    shell('git', 'add', 'staged.txt', cwd=target)
+    (target / 'untracked.txt').write_text('untracked content')
+    age(target)
+    row = plan(c, target)
+    assert row['action'] == 'archive+remove' and row['head'] is None and row['head_ref'] == 'refs/heads/main', row
+    tmp_execute(c, row)
+    assert row.get('result') == 'removed' and not target.exists(), row
+    recovered = restore(c, bundle_receipt(c))
+    assert shell('git', 'symbolic-ref', 'HEAD', cwd=recovered) == 'refs/heads/main'
+    assert subprocess.run(['git', 'rev-parse', '-q', '--verify', 'HEAD'], cwd=recovered,
+                          capture_output=True).returncode != 0
+    assert shell('git', 'diff', '--cached', '--name-only', cwd=recovered) == 'staged.txt'
+    assert (recovered / 'staged.txt').read_text() == 'staged content'
+    assert (recovered / 'untracked.txt').read_text() == 'untracked content'
+    if other_ref:
+        assert shell('git', 'rev-parse', 'refs/codex/curated-sync', cwd=recovered) == sync
+
+
+def plain_tree(tmp, name, kind):
+    target = tmp / name
+    (target / 'src/empty').mkdir(parents=True)
+    (target / 'src/main.txt').write_text('worktree file')
+    (target / 'src/link').symlink_to('main.txt')
+    if kind == 'clone':
+        (target / '.git/objects').mkdir(parents=True)  # no HEAD, no config
+        (target / '.git/objects/leftover').write_text('broken metadata')
+    else:
+        (target / '.git').write_text(f'gitdir: {tmp}/gone/.git/worktrees/{name}\n')
+    return target
+
+
+@pytest.mark.parametrize('kind', ['clone', 'linked'])
+def test_tmp_history_less_tree_is_tar_archived_verified_then_removed(case, monkeypatch, kind):
+    c = case
+    tmp = tmp_case(c, monkeypatch, 15)
+    target = plain_tree(tmp, f'broken-{kind}', kind)
+    age(target)
+    assert inv(c)['trees'][str(target)] == kind
+    assert c.m.linked_plain(str(target)) == (kind == 'linked')
+    row = plan(c, target, kind)
+    assert row['action'] == 'archive+remove' and row['plain']['files'] == 2, row
+    assert not (c.root / 'bundle-archive').exists()  # preview writes nothing
+    tmp_execute(c, row)
+    assert row.get('result') == 'removed' and not target.exists(), row
+    receipt = json.loads(Path(row['plain_archive']['receipt']).read_text())
+    assert receipt['source']['original_path'] == str(target)
+    restored = c.root / 'restored'
+    restored.mkdir()
+    shell('tar', '-xzpf', receipt['tar'], '-C', str(restored))
+    assert (restored / 'src/main.txt').read_text() == 'worktree file'
+    assert os.readlink(restored / 'src/link') == 'main.txt'
+    assert (restored / 'src/empty').is_dir() and not (restored / '.git').exists()
+
+
+def test_tmp_history_less_tree_without_files_is_removed_without_archive(case, monkeypatch):
+    c = case
+    tmp = tmp_case(c, monkeypatch, 15)
+    target = tmp / 'only-marker'
+    (target / '.git/refs').mkdir(parents=True)
+    age(target)
+    row = plan(c, target)
+    assert row['action'] == 'remove' and row['plain']['files'] == 0, row
+    tmp_execute(c, row)
+    assert row.get('result') == 'removed' and not target.exists()
+    assert not (c.root / 'bundle-archive').exists()
+
+
+def test_tmp_history_less_tree_keeps_young_credential_live_and_outside_trees(case, monkeypatch):
+    c = case
+    tmp = tmp_case(c, monkeypatch, 13)
+    young = plain_tree(tmp, 'young', 'clone')
+    age(young)
+    assert plan(c, young)['reason'] == 'plain directory active within 14d'
+    monkeypatch.setattr(sys.modules[__name__], 'OLD', time.time() - 15 * 86400)
+    secret = plain_tree(tmp, 'secret', 'clone')
+    (secret / 'src/.env').write_text('TOKEN=fixture')
+    outside = plain_tree(c.root / 'elsewhere', 'broken', 'clone')
+    live = plain_tree(tmp, 'live', 'clone')
+    for target in (young, secret, outside, live):
+        age(target)
+    assert plan(c, secret)['reason'] == 'credential in plain directory; tree retained'
+    assert 'plain' not in plan(c, outside) and plan(c, outside)['reason'].startswith('check unknown')
+    row = plan(c, live)
+    assert row['action'] == 'archive+remove'
+    monkeypatch.setattr(c.m, 'live_snapshot', lambda paths: {
+        'sources': [], 'environments': [], 'mounts': set(),
+        'processes': {str(live): 'pid 1 cwd', str(live / 'src'): 'pid 1 cwd'}})
+    tmp_execute(c, row)
+    assert row['result'] == 'kept' and row['reason'] == 'pid 1 cwd' and live.exists()
+    assert not (c.root / 'bundle-archive').exists()
+
+
+def test_tmp_linked_tree_with_live_gitdir_stays_with_linked_stage(case, monkeypatch):
+    c = case
+    tmp_case(c, monkeypatch, 15)
+    monkeypatch.setattr(c.m, 'TMP_ROOT', str(c.root))
+    target = linked(c)
+    age(c.repo)
+    assert not c.m.linked_plain(str(target))  # main() leaves it to the linked stage
+    assert 'plain' not in plan(c, target, 'linked')
+
+
+def test_tmp_archive_waits_for_item_size_plus_20_gib_free(case, monkeypatch):
+    c = case
+    tmp = tmp_case(c, monkeypatch, 15)
+    target = plain_tree(tmp, 'roomless', 'clone')
+    age(target)
+    row = plan(c, target)
+    assert row['action'] == 'archive+remove', row
+    free = os.statvfs(c.root).f_bavail * os.statvfs(c.root).f_frsize
+    monkeypatch.setattr(c.m, 'SPACE_HEADROOM', free + 10 * 2**30)  # stable against concurrent disk activity
+    tmp_execute(c, row)
+    assert row['result'] == 'kept' and row['deferred'] == 'space' and '20 GiB' in row['reason'], row
+    assert target.exists() and not (c.root / 'bundle-archive').exists()
+    assert row['space_check']['required'] > row['space_check']['available']
+    monkeypatch.setattr(c.m, 'SPACE_HEADROOM', 0)
+    row = tmp_execute(c, plan(c, target))
+    assert row['result'] == 'removed', row
+
+
+@pytest.mark.parametrize('days, archived', [(15, False), (31, True)])
+def test_tmp_clean_unpushed_clone_keeps_30_day_bundle_rule(case, monkeypatch, days, archived):
+    c = case
+    tmp = tmp_case(c, monkeypatch, days)
+    target = tmp / 'clean-unpushed'
+    shell('git', 'clone', '-q', str(c.bare), str(target))
+    shell('git', 'remote', 'remove', 'origin', cwd=target)
+    age(target)
+    row = plan(c, target)
+    assert (row['action'] == 'archive+remove' and 'bundle_objects' in row) if archived else row['action'] == 'keep', row

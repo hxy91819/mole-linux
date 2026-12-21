@@ -11,6 +11,7 @@ import ast
 import concurrent.futures as cf
 import contextlib
 import fcntl
+import gzip
 import glob
 import hashlib
 import importlib.util
@@ -2345,6 +2346,59 @@ class NoPrivateArchive(ws.Keep):
     pass
 
 
+# Owner 2026-12-21, /data/system-tmp clones only: dirty, submodule-pointer and
+# commit-less trees are archived after 14 days idle; trees whose Git marker Git
+# itself cannot use are archived as plain directories. Credentials, live
+# processes, BB environments and verify-before-delete are unchanged.
+TMP_ROOT = '/data/system-tmp'
+TMP_DIRTY_IDLE = 14 * 86400
+UNBORN_SNAPSHOT_DATE = '2000-01-01T00:00:00+00:00'
+
+
+def tmp_scope(path):
+    return path != TMP_ROOT and inside(path, TMP_ROOT)
+
+
+def dirty_idle(path):
+    return TMP_DIRTY_IDLE if tmp_scope(path) else DIRTY_IDLE
+
+
+def populated_gitlink(path, rel):
+    """A submodule pointer without a checkout only records a commit ID."""
+    try:
+        info = os.lstat(os.path.join(path, rel))
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        return True
+    with os.scandir(os.path.join(path, rel)) as entries:
+        return next(entries, None) is not None
+
+
+def unborn_head(path):
+    """Return HEAD's branch when the repository has no commit there yet."""
+    env = source_environment()
+    if command(['git', '-C', path, 'rev-parse', '-q', '--verify', 'HEAD^{commit}'], env=env, check=False).returncode == 0:
+        return None
+    ref = command(['git', '-C', path, 'symbolic-ref', '-q', 'HEAD'], env=env, check=False).stdout.strip()
+    if not ref.startswith('refs/heads/'):
+        return None
+    if command(['git', '-C', path, 'show-ref', '--verify', '-q', ref], env=env, check=False).returncode == 0:
+        return None
+    return ref
+
+
+def empty_tree(path):
+    return dirty_git(path, 'hash-object', '-t', 'tree', '/dev/null').strip()
+
+
+def dirty_restore_tail(row, index_commit):
+    if row['head']:
+        return [shlex.join(['git', 'reset', '--soft', row['head']]), shlex.join(['git', 'read-tree', index_commit])]
+    # A commit-less checkout: staged index, unborn branch, working files.
+    return [shlex.join(['git', 'read-tree', index_commit]), shlex.join(['git', 'symbolic-ref', 'HEAD', row['head_ref']])]
+
+
 def dirty_git(path, *args, **env):
     if '-z' in args:
         return command(['git', '-C', path, *args], env=dict(source_environment(), **env),
@@ -2427,10 +2481,7 @@ def raw_dirty_manifest(path, paths):
     return {'files': files, 'deleted': deleted}
 
 
-def raw_dirty_archive(row, git_receipt, log):
-    raw = (row.get('dirty_archive') or {}).get('raw_worktree')
-    if raw is None:
-        return
+def private_archive_root():
     root = Path(BUNDLE_ROOT)
     with physical_parent(str(root), trusted=True, missing_leaf=True) as (fd, name):
         try:
@@ -2441,6 +2492,14 @@ def raw_dirty_archive(row, git_receipt, log):
         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ws.Keep('raw archive directory is not private and physical')
+    return root
+
+
+def raw_dirty_archive(row, git_receipt, log):
+    raw = (row.get('dirty_archive') or {}).get('raw_worktree')
+    if raw is None:
+        return
+    root = private_archive_root()
     record = dict(original_path=row['path'], original_head=row['head'], git=git_receipt, **raw)
     key = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
     dest = root / ('raw-' + key)
@@ -2488,6 +2547,7 @@ def raw_dirty_archive(row, git_receipt, log):
                         out.write(data)
                 with target.open('rb') as stream:
                     observed[rel] = raw_sha(stream)
+        shutil.rmtree(restored)  # verified; do not hold the restored copy while persisting
         if observed != {rel: f['sha256'] for rel, f in raw['files'].items()}:
             raise ws.Keep('raw dirty tar SHA-256 restore verification failed')
         if not exists:
@@ -2505,9 +2565,11 @@ def raw_dirty_archive(row, git_receipt, log):
 
 
 def dirty_state(path, gitdir, latest, changes, stashes):
-    if time.time() - latest < DIRTY_IDLE:
-        raise ws.Keep('stash exists; dirty archive requires 30 days idle' if stashes
-                      else 'dirty working tree (including untracked); archive requires 30 days idle')
+    idle = dirty_idle(path)
+    if time.time() - latest < idle:
+        days = idle // 86400
+        raise ws.Keep(f'stash exists; dirty archive requires {days} days idle' if stashes
+                      else f'dirty working tree (including untracked); archive requires {days} days idle')
     modules = os.path.join(gitdir, 'modules')
     if os.path.lexists(modules):
         if not stat.S_ISDIR(os.lstat(modules).st_mode):
@@ -2516,7 +2578,10 @@ def dirty_state(path, gitdir, latest, changes, stashes):
             if next(entries, None):
                 raise ws.Keep('dirty archive cannot preserve Git submodule storage')
     staged_paths = dirty_git(path, 'ls-files', '--stage', '-z')
-    if any(entry.startswith('160000 ') for entry in staged_paths.split('\0')):
+    gitlinks = [entry.split('\t', 1)[1] for entry in staged_paths.split('\0') if entry.startswith('160000 ')]
+    # The snapshot tree keeps each gitlink's commit ID. Only an unpopulated
+    # submodule (no checkout, no .git/modules storage) has nothing else to lose.
+    if gitlinks and (not tmp_scope(path) or any(populated_gitlink(path, rel) for rel in gitlinks)):
         raise ws.Keep('dirty archive cannot preserve Git submodule history')
     ignored = dirty_git(path, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard')
     if any(credential_path(rel) and not ignored_dependency_file(rel) for rel in ignored.split('\0') if rel):
@@ -2574,15 +2639,14 @@ def dirty_origin(path):
     return push[0]
 
 
-def dirty_live_guard(path):
+def live_snapshot(paths):
+    """BB sources, undestroyed BB environments, processes and mounts for paths."""
     projects = json.loads(command(['bb', 'project', 'list', '--json']).stdout)
     environments, _ = bb_census()
     if not isinstance(projects, list):
         raise ws.Keep('dirty archive BB project inventory unknown')
-    for project in projects:
-        for item in project['sources']:
-            if item.get('path') and inside(canonical(item['path']), path):
-                raise ws.Keep('BB project source; dirty tree retained')
+    sources = [canonical(item['path']) for project in projects for item in project['sources'] if item.get('path')]
+    points = []
     for env in environments:
         if env['status'] == 'destroyed' or (env.get('lifecycle') or {}).get('phase') == 'destroyed':
             continue
@@ -2591,15 +2655,29 @@ def dirty_live_guard(path):
             if env['status'] == 'error' and not env.get('environmentProviderInstanceKey'):
                 continue
             raise ws.Keep('BB environment path unknown')
-        if inside(canonical(point), path):
-            raise ws.Keep('undestroyed BB environment; dirty tree retained')
+        points.append(canonical(point))
     processes = {}
     environments = process_anchors(processes)
-    scope_directories(processes, getattr(environments, 'scopes', {}), {'trees': {path: 'clone'}})
-    if ws.anchored(processes, path):
-        raise ws.Keep(ws.anchored(processes, path))
-    if any(inside(mount, path) for mount in process_mounts()):
-        raise ws.Keep('mounted path inside dirty candidate')
+    scope_directories(processes, getattr(environments, 'scopes', {}), {'trees': dict.fromkeys(paths, 'clone')})
+    return {'sources': sources, 'environments': points, 'processes': processes, 'mounts': process_mounts()}
+
+
+def live_holder(path, live, noun):
+    if any(inside(source, path) for source in live['sources']):
+        return f'BB project source; {noun} tree retained'
+    if any(inside(point, path) for point in live['environments']):
+        return f'undestroyed BB environment; {noun} tree retained'
+    if ws.anchored(live['processes'], path):
+        return ws.anchored(live['processes'], path)
+    if any(inside(mount, path) for mount in live['mounts']):
+        return f'mounted path inside {noun} candidate'
+    return None
+
+
+def dirty_live_guard(path):
+    holder = live_holder(path, live_snapshot([path]), 'dirty')
+    if holder:
+        raise ws.Keep(holder)
 
 
 def dirty_trees(row):
@@ -2643,7 +2721,7 @@ def dirty_trees(row):
         if dirty_tree_paths(path, staged, working, include_deletions=True) - set(tracked + untracked):
             raise ws.Keep('unexpected paths in dirty snapshot')
         for tree in (staged, working):
-            if any(credential_path(rel) for rel in dirty_tree_paths(path, row['head'], tree) if rel):
+            if any(credential_path(rel) for rel in dirty_tree_paths(path, row['head'] or empty_tree(path), tree) if rel):
                 raise ws.Keep('credential in snapshot tree; dirty tree retained')
         return staged, working
 
@@ -2690,13 +2768,15 @@ def dirty_snapshot(row):
     message = 'DevCloud dirty worktree archive'
     author = dict(GIT_AUTHOR_NAME='DevCloud Storage Upkeep', GIT_COMMITTER_NAME='DevCloud Storage Upkeep',
                   GIT_AUTHOR_EMAIL='devcloud-storage@localhost', GIT_COMMITTER_EMAIL='devcloud-storage@localhost')
+    head = row['head']
     if row.get('bundle_objects') is not None:
         # Stable IDs let later rounds reuse the same verified dirty bundle.
-        date = dirty_git(path, 'show', '-s', '--format=%cI', row['head']).strip()
+        date = dirty_git(path, 'show', '-s', '--format=%cI', head).strip() if head else UNBORN_SNAPSHOT_DATE
         author.update(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
-    index_commit = dirty_git(path, 'commit-tree', '--no-gpg-sign', staged, '-p', row['head'],
+    # A commit-less checkout gets the staged index as its root commit.
+    index_commit = dirty_git(path, 'commit-tree', '--no-gpg-sign', staged, *(('-p', head) if head else ()),
                              '-m', message + ' (index)', **author).strip()
-    parents = list(dict.fromkeys([row['head'], index_commit, *stashes]))
+    parents = list(dict.fromkeys([*([head] if head else []), index_commit, *stashes]))
     sha = dirty_git(path, 'commit-tree', '--no-gpg-sign', working,
                     *[arg for parent in parents for arg in ('-p', parent)],
                     '-m', message + '\nStashes newest first: ' + ' '.join(stashes), **author).strip()
@@ -2749,7 +2829,8 @@ def guard_git_operations(common, gitdir):
                 raise ws.Keep(f'git operation in progress: {name}')
 
 
-def local_state(path, kind, inventory, anchors, refs, live_parents=False):
+def tree_guards(path, kind, inventory, anchors, refs, live_parents=False):
+    """Location, ancestor, reference and nesting guards shared by every tree kind."""
     checkpoint()
     if path != canonical(path) or not stat.S_ISDIR(os.lstat(path).st_mode):
         raise ws.Keep('symlink or nonphysical directory')
@@ -2790,6 +2871,10 @@ def local_state(path, kind, inventory, anchors, refs, live_parents=False):
             raise ws.Keep(holder)
     if any(other != path and inside(other, path) for other in [*inventory['trees'], *inventory['bare']]):
         raise ws.Keep('contains nested Git repository')
+
+
+def local_state(path, kind, inventory, anchors, refs, live_parents=False):
+    tree_guards(path, kind, inventory, anchors, refs, live_parents)
     common, gitdir, primary = metadata(path, kind)
     guard_git_operations(common, gitdir)
     if kind == 'clone' and dirty_git(path, 'for-each-ref', '--count=1', '--format=%(refname)', BUNDLE_PIN).strip():
@@ -2848,7 +2933,7 @@ def local_state(path, kind, inventory, anchors, refs, live_parents=False):
     dirty = None
     if changes or stashes:
         latest = dirty_activity(workspace_latest, gitdir)
-        if status and status['work_count'] and time.time() - latest < DIRTY_IDLE and not stashes:
+        if status and status['work_count'] and time.time() - latest < dirty_idle(path) and not stashes:
             raise DirtyClone(status)
         dirty = dirty_state(path, gitdir, latest, changes, stashes)
     if ws.populated_submodule(path):
@@ -2859,14 +2944,20 @@ def local_state(path, kind, inventory, anchors, refs, live_parents=False):
         if (rel and ws.SECRET_NAME.search(rel) and not ws.SECRET_TEMPLATE.search(rel)
                 and not ignored_dependency_file(rel)):
             raise ws.Keep(f'ignored credential: {rel}')
-    head = git(path, 'rev-parse', 'HEAD').stdout.strip()
-    objects = dict(line.split(None, 1) for line in git(path, 'for-each-ref',
-                   '--format=%(refname) %(objectname)', 'refs/heads', 'refs/tags').stdout.splitlines())
-    objects['HEAD'] = head
+    head_ref = unborn_head(path) if kind == 'clone' and tmp_scope(path) else None
+    if head_ref:
+        # No commit on HEAD: every existing ref is evidence to preserve.
+        head, objects = None, git_refs(path)
+    else:
+        head = git(path, 'rev-parse', 'HEAD').stdout.strip()
+        objects = dict(line.split(None, 1) for line in git(path, 'for-each-ref',
+                       '--format=%(refname) %(objectname)', 'refs/heads', 'refs/tags').stdout.splitlines())
+        objects['HEAD'] = head
     info = os.lstat(path)
     if not os.path.samestat(initial, info):
         raise ws.Keep('worktree directory changed')
     return {'head': head, 'objects': objects, 'main': primary, 'gitdir': gitdir,
+            **({'head_ref': head_ref} if head_ref else {}),
             'identity': [info.st_dev, info.st_ino], 'idle_hours': (time.time() - latest) / 3600,
             **({'worktree_status': status} if status and status['class'] != 'clean' else {}),
             **({'dirty_archive': dirty} if dirty else {})}
@@ -3064,13 +3155,74 @@ def copy_restore(copy, heads, fmt, checkout):
     return ' && '.join([f'git init --object-format={fmt} recovered', 'cd recovered', fetch, *updates, checkout])
 
 
+def donor_objects(donor):
+    return canonical(dirty_git(donor, 'rev-parse', '--path-format=absolute', '--git-path', 'objects').rstrip('\n'))
+
+
+def prerequisite_donor(path):
+    """A stable repository outside tmp whose object store this clone borrows."""
+    try:
+        pending = [canonical(dirty_git(path, 'rev-parse', '--path-format=absolute', '--git-path', 'objects').rstrip('\n'))]
+    except Exception:
+        return None
+    seen = []
+    while pending:
+        current = pending.pop(0)
+        info = Path(current, 'info', 'alternates')
+        if not info.is_file() or info.is_symlink():
+            continue
+        for line in info.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith('#'):
+                target = canonical(line if os.path.isabs(line) else os.path.join(current, line))
+                if target not in seen:
+                    seen.append(target)
+                    pending.append(target)
+    for objects in seen:
+        repo = os.path.dirname(objects)
+        if (tmp_scope(objects) or inside(objects, path) or inside(objects, BUNDLE_ROOT)
+                or os.path.basename(objects) != 'objects'
+                or any(os.path.lexists(os.path.join(objects, 'info', name)) for name in ('alternates', 'http-alternates'))
+                or list(Path(objects, 'pack').glob('*.promisor'))):
+            continue
+        try:
+            if (donor_objects(repo) == objects
+                    and dirty_git(repo, 'rev-parse', '--is-shallow-repository').strip() == 'false'):
+                return repo
+        except Exception:
+            continue
+    return None
+
+
+def donor_prerequisites(donor, heads):
+    """Refs whose commits, with their full history, already live in the donor."""
+    env = source_environment()
+    present = {ref: sha for ref, sha in heads.items()
+               if command(['git', '-C', donor, 'cat-file', '-t', sha], env=env, check=False).stdout.strip() == 'commit'}
+    if not present:
+        return {}
+    walk = command(['git', '-C', donor, 'rev-list', '--objects', '--missing=print', '--no-object-names',
+                    *sorted(set(present.values()))], env=env, check=False, timeout=60)
+    if walk.returncode or any(line.startswith('?') for line in walk.stdout.splitlines()):
+        return {}
+    return present
+
+
+def pin_prerequisites(donor, pins, run):
+    # Pins keep the prerequisites alive through branch changes and GC.
+    common = dirty_git(donor, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()
+    with physical_parent(common, trusted=True):
+        run(donor, 'update-ref', '--stdin', input_text=''.join(f'update {ref} {sha}\n' for ref, sha in pins.items()))
+
+
 def archive_bundle(row, log):
     path = row['path']
     bundle_scope_guard(path)
     dirty_live_guard(path)
     refs = dict(row['bundle_objects'])
     # Always record the exact original checkout, including detached HEAD.
-    refs['HEAD'] = row['head']
+    if row['head']:
+        refs['HEAD'] = row['head']
     heads = {ref if ref != 'HEAD' else 'refs/devcloud-bundle/head': sha for ref, sha in refs.items()}
     if 'refs/devcloud-bundle/head' in refs or 'refs/devcloud-bundle/dirty' in refs:
         raise ws.Keep('reserved bundle ref collision')
@@ -3093,14 +3245,31 @@ def archive_bundle(row, log):
     destination = root / key
     bundle = destination / 'checkout.bundle'
     receipt = destination / 'receipt.json'
-    fetch = shlex.join(['git', 'fetch', '--', str(bundle), *[r + ':' + r for r in heads]])
-    checkout = shlex.join(['git', 'checkout', '--detach', dirty.get('snapshot', row['head'])])
-    record = dict(original_path=path, original_head=row['head'], refs=heads, bundle=str(bundle),
-                  restore=f'git init --object-format={fmt} recovered && cd recovered && {fetch} && {checkout}', **dirty)
+    # A tmp clone borrowing a stable repository's object store (git clone
+    # --shared) bundles only what that repository lacks; the rest stays pinned
+    # there as prerequisites, so history is never packed twice.
+    donor = prerequisite_donor(path) if tmp_scope(path) else None
+    prereqs = donor_prerequisites(donor, heads) if donor else {}
+    bundled = {ref: sha for ref, sha in heads.items() if ref not in prereqs}
+    if not bundled:
+        prereqs, bundled = {}, heads
+    pins = {f'{BUNDLE_PIN}{key}/prereq-{i}': sha for i, sha in enumerate(sorted(set(prereqs.values())))}
+    if donor:
+        row['bundle_repository_candidates'] = [*row.get('bundle_repository_candidates', []), donor]
+    target_sha = dirty.get('snapshot', row['head'])
+    checkout = (shlex.join(['git', 'checkout', '--detach', target_sha]) if target_sha
+                else shlex.join(['git', 'symbolic-ref', 'HEAD', row['head_ref']]))
+    steps = [f'git init --object-format={fmt} recovered', 'cd recovered']
+    if pins:
+        steps.append(shlex.join(['git', 'fetch', '--', donor, *[f'{pin}:{pin}' for pin in pins]]))
+    steps.append(shlex.join(['git', 'fetch', '--', str(bundle), *[r + ':' + r for r in bundled]]))
+    steps += [shlex.join(['git', 'update-ref', ref, sha]) for ref, sha in prereqs.items()]
+    record = dict(original_path=path, original_head=row['head'], refs=bundled, bundle=str(bundle),
+                  restore=' && '.join([*steps, checkout]), **dirty)
+    if pins:
+        record['prerequisites'] = dict(repository=donor, refs=prereqs, pins=pins)
     if dirty:
-        record['restore_dirty'] = (record['restore'] + ' && ' +
-                                   shlex.join(['git', 'reset', '--soft', row['head']]) + ' && ' +
-                                   shlex.join(['git', 'read-tree', dirty['index_commit']]))
+        record['restore_dirty'] = ' && '.join([record['restore'], *dirty_restore_tail(row, dirty['index_commit'])])
     with physical_parent(str(root), trusted=True, missing_leaf=True) as (fd, name):
         try:
             os.mkdir(name, 0o700, dir_fd=fd)
@@ -3138,10 +3307,10 @@ def archive_bundle(row, log):
                     record.pop('bundle')
                     record['existing_copy'] = copy
                     record['restore'] = copy_restore(copy, heads, fmt, checkout)
+                    record.pop('prerequisites', None)
+                    record['refs'] = heads
                     if dirty:
-                        record['restore_dirty'] = (record['restore'] + ' && ' +
-                                                   shlex.join(['git', 'reset', '--soft', row['head']]) + ' && ' +
-                                                   shlex.join(['git', 'read-tree', dirty['index_commit']]))
+                        record['restore_dirty'] = ' && '.join([record['restore'], *dirty_restore_tail(row, dirty['index_commit'])])
                     receipt = root / (key + '.reuse.json')
                     with execution_step('bundle_receipt'):
                         temp = stage / 'reuse.json'
@@ -3162,15 +3331,23 @@ def archive_bundle(row, log):
                 payload.mkdir(mode=0o700)
                 target = payload / bundle.name
                 (source / 'objects/info/alternates').write_text(objects + '\n')
+                if pins:
+                    pin_prerequisites(donor, pins, run)
                 with execution_step('bundle_prepare_refs'):
                     run(source, 'update-ref', '--stdin', input_text=''.join(
-                        f'update {ref} {sha}\n' for ref, sha in heads.items()))
+                        f'update {ref} {sha}\n' for ref, sha in bundled.items()))
                 with execution_step('bundle_create'):
-                    run(source, 'bundle', 'create', target, *heads)
-            # No alternates here: verify prerequisites, then read the pack and
-            # compare all advertised tips in an otherwise empty repository.
+                    run(source, 'bundle', 'create', target, *bundled, *('^' + sha for sha in sorted(set(pins.values()))))
+            # Without prerequisites the verify repository is empty: read the
+            # pack and compare all advertised tips with nothing else present.
             with execution_step('bundle_verify'):
-                verified_bundle_repo(target, heads, verify, run)
+                if pins:
+                    if not git_refs(donor).items() >= pins.items():
+                        raise ws.Keep('bundle prerequisite pins missing in donor repository')
+                    # The verify repository sees only the donor's objects: the
+                    # bundle plus the pinned prerequisites must rebuild every tip.
+                    (verify / 'objects/info/alternates').write_text(donor_objects(donor) + '\n')
+                verified_bundle_repo(target, bundled, verify, run)
             with execution_step('bundle_receipt'):
                 if not existing:
                     (payload / receipt.name).write_text(json.dumps(record, ensure_ascii=True, indent=2) + '\n')
@@ -3187,7 +3364,7 @@ def archive_bundle(row, log):
     return trees
 
 
-def recovery_state(path, objects, archive_url=None, *, idle_hours=0, dirty_bundle=False):
+def recovery_state(path, objects, archive_url=None, *, idle_hours=0, dirty_bundle=False, tmp_owner_rule=False):
     item = {'objects': objects}
     repo = LiveRepo(path, set(ws.DEFAULT_LOGINS))
     # A remote inside this tree vanishes with it. External local remotes
@@ -3219,7 +3396,9 @@ def recovery_state(path, objects, archive_url=None, *, idle_hours=0, dirty_bundl
         # Network/authentication failure does not prove refs are absent.
         cache = ' [AgentFlow knowledge-cache]' if inside(path, str(Path.home() / '.agentflow/knowledge-cache')) else ''
         raise ws.Keep(f'{repo.remote_errors[first]}: {failures}{cache}')
-    bundle_eligible = idle_hours >= DIRTY_IDLE / 3600
+    # The 2026-12-21 tmp threshold covers dirty and commit-less trees only;
+    # clean unpushed clones keep the 30-day local bundle rule everywhere.
+    bundle_eligible = idle_hours >= (dirty_idle(path) if tmp_owner_rule else DIRTY_IDLE) / 3600
     if not repo.live and not missing_local and not bundle_eligible:
         raise ws.Keep('no independently recoverable remote')
     item['remote_proofs'] = {ref: (repo.by_sha.get(sha) if ref.startswith('refs/tags/') else repo.proof(sha))
@@ -3249,9 +3428,292 @@ def recovery_state(path, objects, archive_url=None, *, idle_hours=0, dirty_bundl
     return item
 
 
+PLAIN_LIVE_SECONDS = 60
+
+
+def linked_plain(path):
+    try:
+        return bool(plain_marker(path, 'linked'))
+    except OSError:
+        return False
+
+
+def plain_marker(path, kind):
+    """Why a /data/system-tmp tree's Git marker carries no history, else None."""
+    if not tmp_scope(path):
+        return None
+    marker = os.path.join(path, '.git')
+    try:
+        info = os.lstat(marker)
+    except FileNotFoundError:
+        return None
+    if kind == 'clone' and stat.S_ISDIR(info.st_mode):
+        if all(os.path.isfile(os.path.join(marker, name)) for name in ('HEAD', 'config')):
+            return None
+        probe = command(['git', '--git-dir', marker, 'rev-parse', '--git-dir'],
+                        env=source_environment(), check=False)
+        return None if probe.returncode == 0 else 'invalid .git directory (no HEAD or config)'
+    if kind == 'linked' and stat.S_ISREG(info.st_mode) and info.st_size <= 4096:
+        match = re.fullmatch(r'gitdir: (.+?)\n?', Path(marker).read_text(errors='replace'))
+        if not match:
+            return None
+        target = os.path.join(path, match[1])
+        return None if os.path.lexists(target) else 'gitfile target missing'
+    return None
+
+
+def plain_scan(path, visit=None):
+    """Stable metadata digest of the whole tree; visit() sees each archived entry.
+
+    The root .git marker carries no usable history: it counts toward activity
+    and the digest but is never archived.
+    """
+    digest = hashlib.sha256()
+    root = os.lstat(path)
+    newest = root.st_mtime
+    summary = {'entries': 0, 'files': 0, 'bytes': 0}
+    digest.update(json.dumps(['.', root.st_mode, root.st_mtime_ns, root.st_ctime_ns, root.st_ino]).encode())
+    def failed(exc):
+        raise exc
+    for parent, dirs, files in os.walk(path, followlinks=False, onerror=failed):
+        checkpoint()
+        dirs.sort()
+        base = os.path.relpath(parent, path)
+        for index, name in enumerate(dirs + sorted(files)):
+            if index % 128 == 0:
+                checkpoint()
+            rel = name if base == '.' else base + '/' + name
+            full = os.path.join(parent, name)
+            info = os.lstat(full)
+            archived = rel != '.git' and not rel.startswith('.git/')
+            mode = info.st_mode
+            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                raise ws.Keep('plain directory holds sockets, FIFOs or devices')
+            if archived and '.git' in rel.split('/'):
+                raise ws.Keep('contains nested Git repository')
+            if archived and credential_path(rel) and not ignored_dependency_file(rel):
+                raise ws.Keep('credential in plain directory; tree retained')
+            target = os.readlink(full) if stat.S_ISLNK(mode) else None
+            digest.update(json.dumps([rel, mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                                      info.st_ino, target]).encode() + b'\n')
+            newest = max(newest, info.st_mtime)
+            if archived:
+                summary['entries'] += 1
+                if not stat.S_ISDIR(mode):
+                    summary['files'] += 1
+                if stat.S_ISREG(mode):
+                    summary['bytes'] += info.st_size
+                if visit:
+                    visit(rel, full, info, target)
+    return dict(summary, digest=digest.hexdigest()), newest, root
+
+
+def plain_state(path, kind, inventory, anchors, refs, live_parents, marker):
+    tree_guards(path, kind, inventory, anchors, refs, live_parents)
+    bundle_scope_guard(path)
+    summary, newest, root = plain_scan(path)
+    if time.time() - newest < TMP_DIRTY_IDLE:
+        raise ws.Keep('plain directory active within 14d')
+    return {'head': None, 'objects': {}, 'main': None, 'gitdir': None,
+            'identity': [root.st_dev, root.st_ino], 'idle_hours': (time.time() - newest) / 3600,
+            'plain': dict(summary, marker=marker)}
+
+
+class HashingReader:
+    def __init__(self, stream):
+        self.stream, self.sha = stream, hashlib.sha256()
+
+    def read(self, size=-1):
+        checkpoint()
+        data = self.stream.read(size)
+        self.sha.update(data)
+        return data
+
+
+def plain_verify(payload, manifest):
+    """Read the archive back and compare every member with the manifest."""
+    seen = set()
+    with tarfile.open(payload, 'r:gz') as tar:
+        for member in tar:
+            checkpoint()
+            rel = member.name
+            expected = manifest.get(rel)
+            if expected is None or rel in seen or rel.startswith('/') or '..' in rel.split('/'):
+                raise ws.Keep('unexpected member in plain directory archive')
+            seen.add(rel)
+            kind, mode, size, value = expected
+            if member.mode != mode or kind != ('d' if member.isdir() else 'l' if member.issym() else
+                                               'f' if member.isreg() else '?'):
+                raise ws.Keep('plain archive metadata verification failed')
+            if kind == 'l' and member.linkname != value:
+                raise ws.Keep('plain archive symlink verification failed')
+            if kind == 'f':
+                with tar.extractfile(member) as incoming:
+                    if member.size != size or raw_sha(incoming) != value:
+                        raise ws.Keep('plain archive SHA-256 restore verification failed')
+    if seen != set(manifest):
+        raise ws.Keep('plain archive is missing entries')
+
+
+def plain_archive(row, log):
+    """Tar the working files of a history-less tree, read it back, then record it."""
+    state = row['plain']
+    root = private_archive_root()
+    source = {'original_path': row['path'], 'identity': row['identity'], 'marker': state['marker'],
+              'digest': state['digest'], 'entries': state['entries'], 'files': state['files'],
+              'bytes': state['bytes']}
+    dest = root / ('plain-' + hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest())
+    payload, listing, receipt = dest / 'worktree.tar.gz', dest / 'manifest.json.gz', dest / 'receipt.json'
+    if os.path.lexists(dest):
+        if (dest.is_symlink() or any(not f.is_file() or f.is_symlink() for f in (payload, listing, receipt))
+                or json.loads(receipt.read_text())['source'] != source):
+            raise ws.Keep('existing plain directory archive disagrees with receipt')
+        with gzip.open(listing, 'rt') as handle:
+            plain_verify(payload, json.load(handle))
+    else:
+        with tempfile.TemporaryDirectory(prefix='.plain-', dir=root) as scratch:
+            stage = Path(scratch) / 'payload'
+            stage.mkdir(mode=0o700)
+            manifest = {}
+            with tarfile.open(stage / payload.name, 'w:gz', compresslevel=1, format=tarfile.PAX_FORMAT) as tar:
+                def visit(rel, full, info, target):
+                    member = tarfile.TarInfo(rel)
+                    member.mode, member.mtime = stat.S_IMODE(info.st_mode), info.st_mtime
+                    if stat.S_ISDIR(info.st_mode):
+                        member.type = tarfile.DIRTYPE
+                        manifest[rel] = ['d', member.mode, 0, None]
+                        tar.addfile(member)
+                    elif stat.S_ISLNK(info.st_mode):
+                        member.type, member.linkname = tarfile.SYMTYPE, target
+                        manifest[rel] = ['l', member.mode, 0, target]
+                        tar.addfile(member)
+                    else:
+                        with os.fdopen(os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+                            opened = os.fstat(stream.fileno())
+                            if (opened.st_dev, opened.st_ino, opened.st_size) != (info.st_dev, info.st_ino, info.st_size):
+                                raise ws.Keep('plain directory changed during archive')
+                            member.size = info.st_size
+                            reader = HashingReader(stream)
+                            tar.addfile(member, reader)
+                            manifest[rel] = ['f', member.mode, info.st_size, reader.sha.hexdigest()]
+                again, _, _ = plain_scan(row['path'], visit)
+            if {k: again[k] for k in ('digest', 'entries', 'files', 'bytes')} != {k: state[k] for k in ('digest', 'entries', 'files', 'bytes')}:
+                raise ws.Keep('plain directory changed during archive')
+            with gzip.open(stage / listing.name, 'wt') as handle:
+                json.dump(manifest, handle, ensure_ascii=True, sort_keys=True)
+            plain_verify(stage / payload.name, manifest)
+            with open(stage / payload.name, 'rb') as stream:
+                tar_sha = raw_sha(stream)
+            record = {'source': source, 'tar': str(payload), 'tar_sha256': tar_sha, 'manifest': str(listing),
+                      'restore': shlex.join(['tar', '-xzpf', str(payload), '-C']) + ' <empty destination>',
+                      'note': 'The original .git marker carried no usable Git history and is not archived.'}
+            (stage / receipt.name).write_text(json.dumps(record, ensure_ascii=True, indent=2) + '\n')
+            for f in (stage / payload.name, stage / listing.name, stage / receipt.name):
+                f.chmod(0o400)
+                sync_file(f)
+            sync_directory(stage)
+            checkpoint()
+            stage.rename(dest)
+            sync_directory(root)
+    row['plain_archive'] = dict(json.loads(receipt.read_text()), receipt=str(receipt),
+                                archive_bytes=sum(f.stat().st_size for f in (payload, listing, receipt)),
+                                identities=[copy_identity(f) for f in (payload, listing, receipt)])
+    persist(log, dict(row, event='plain_tar_verified'))
+
+
+def plain_recheck(row, inventory, anchors, refs, live):
+    path = row['path']
+    if plain_marker(path, row['type']) != row['plain']['marker']:
+        raise ws.Keep('Git marker changed after plan')
+    with execution_step('local_state'):
+        fresh = plain_state(path, row['type'], inventory, anchors, refs, True, row['plain']['marker'])
+    if fresh['identity'] != row['identity'] or fresh['plain'] != row['plain']:
+        raise ws.Keep('plain directory changed after plan')
+    holder = live_holder(path, live, 'plain')
+    if holder:
+        raise ws.Keep(holder)
+
+
+def plain_remove(row, inventory, anchors, refs, live):
+    path = row['path']
+    plain_recheck(row, inventory, anchors, refs, live)
+    if row['plain']['files']:
+        archive = row.get('plain_archive') or {}
+        files = [Path(archive.get(key) or '/nonexistent') for key in ('tar', 'manifest', 'receipt')]
+        if not archive or [copy_identity(f) for f in files] != archive['identities']:
+            raise ws.Keep('plain directory archive not verified')
+    checkpoint()
+    with physical_parent(path) as (fd, name):
+        current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if [current.st_dev, current.st_ino] != row['identity']:
+            raise ws.Keep('directory identity changed')
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise ws.Keep('fd-based deletion unavailable')
+        checkpoint()
+        with execution_step('delete'):
+            shutil.rmtree(name, dir_fd=fd)
+    row['result'] = 'removed'
+
+
+def plain_execute(rows, inventory, anchors, refs, log, execution_end):
+    """History-less tmp trees share one live snapshot per PLAIN_LIVE_SECONDS."""
+    global DEADLINE
+    round_deadline = DEADLINE
+    live, live_at = None, 0.0
+    paths = [row['path'] for row in rows]
+    for row in sorted(rows, key=lambda r: (-(r.get('bytes') or 0), r['path'])):
+        started = time.monotonic()
+        if started >= execution_end:
+            row.update(result='kept', deferred='execution', reason='clone execution budget deferred; retry next round')
+            continue
+        DEADLINE = min(execution_end, started + CLONE_RECHECK_SECONDS)
+        EXECUTION.row = row
+        row['execution_started_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        row['global_inventory_at'] = inventory.get('snapshot_at')
+        persist(log, dict(row, event='candidate_started'))
+        try:
+            if row.get('bytes') is None:
+                raise ws.Keep('size measurement incomplete')
+            if live is None or time.monotonic() - live_at > PLAIN_LIVE_SECONDS:
+                live = None
+                with execution_step('live_snapshot'):
+                    live, live_at = live_snapshot(paths), time.monotonic()
+            plain_recheck(row, inventory, anchors, refs, live)
+            if row['plain']['files']:
+                space_guard(row)
+                with execution_step('archive'):
+                    plain_archive(row, log)
+            persist(log, dict(row, event='remove_intent'))
+            plain_remove(row, inventory, anchors, refs, live)
+        except SpaceDeferred as exc:
+            row.update(result='kept', deferred='space', reason=str(exc))
+        except Exception as exc:
+            detail = ws.failure_text(exc)
+            if time.monotonic() >= DEADLINE:
+                limit = 'candidate' if DEADLINE < execution_end else 'round'
+                row['recheck_timeout'] = limit
+                prefix = (f'clone recheck exceeded {CLONE_RECHECK_SECONDS}s' if limit == 'candidate'
+                          else 'clone round budget exhausted')
+                detail = f'{prefix}; retry next round: {detail}'
+            row.update(result='kept', reason=detail)
+        finally:
+            row.setdefault('execution_timings', {})['total'] = round(time.monotonic() - started, 6)
+            DEADLINE = round_deadline
+            EXECUTION.row = None
+        persist(log, row)
+
+
 def plan(path, kind, inventory, anchors, refs, error=None, *, live_parents=False):
     item = {'path': path, 'type': kind, 'action': 'keep', 'archives': []}
     try:
+        marker = plain_marker(path, kind)
+        if marker:
+            with execution_step('local_state'):
+                item.update(plain_state(path, kind, inventory, anchors, refs, live_parents, marker))
+            if error:
+                raise ws.Keep(error)
+            item['action'] = 'archive+remove' if item['plain']['files'] else 'remove'
+            return item
         with execution_step('local_state'):
             item.update(local_state(path, kind, inventory, anchors, refs, live_parents))
         if error:
@@ -3259,13 +3721,17 @@ def plan(path, kind, inventory, anchors, refs, error=None, *, live_parents=False
         with execution_step('remote_proof'):
             url, dirty_bundle = None, False
             if item.get('dirty_archive'):
-                try:
-                    url = dirty_origin(path)
-                except NoPrivateArchive:
-                    dirty_bundle = True
+                if item['head'] is None:
+                    dirty_bundle = True  # a commit-less tree only has the local bundle route
+                else:
+                    try:
+                        url = dirty_origin(path)
+                    except NoPrivateArchive:
+                        dirty_bundle = True
                 dirty_live_guard(path)
             item.update(recovery_state(path, item['objects'], url, idle_hours=item['idle_hours'],
-                                       dirty_bundle=dirty_bundle))
+                                       dirty_bundle=dirty_bundle,
+                                       tmp_owner_rule=bool(item.get('dirty_archive') or item.get('head_ref'))))
             if url:
                 item['archive_url'] = url
         item['action'] = 'archive+remove' if item['archive_objects'] or item.get('dirty_archive') or 'bundle_objects' in item else 'remove'
@@ -3336,7 +3802,8 @@ def verify_clone_recovery(item):
         if not item.get('bundle_archive'):
             raise ws.Keep('local bundle not verified')
         current = recovery_state(item['path'], item['objects'], idle_hours=item['idle_hours'],
-                                 dirty_bundle=bool(item.get('dirty_archive')))
+                                 dirty_bundle=bool(item.get('dirty_archive')),
+                                 tmp_owner_rule=bool(item.get('dirty_archive') or item.get('head_ref')))
         if (current.get('bundle_objects') != item['bundle_objects'] or
                 current.get('bundle_ref_snapshot') != item['bundle_ref_snapshot']):
             raise ws.Keep('bundle refs or remote evidence changed after archiving')
@@ -3432,6 +3899,26 @@ class BundleDeferred(ws.Keep):
     pass
 
 
+class SpaceDeferred(ws.Keep):
+    pass
+
+
+# Archiving and restore verification run one item at a time; each needs room
+# for that item's restore size (its du bytes) plus fixed headroom on /data.
+SPACE_HEADROOM = 20 * 2**30
+
+
+def space_guard(row):
+    probe = Path(BUNDLE_ROOT)
+    while not probe.exists():
+        probe = probe.parent
+    info = os.statvfs(probe)
+    available, required = info.f_bavail * info.f_frsize, (row.get('bytes') or 0) + SPACE_HEADROOM
+    row['space_check'] = {'available': available, 'required': required}
+    if available < required:
+        raise SpaceDeferred(f'archive space {available} B < item {row.get("bytes") or 0} B + 20 GiB; retry next round')
+
+
 def run_clone_bundle(row, log, budget_end):
     global DEADLINE
     prior = DEADLINE
@@ -3475,7 +3962,7 @@ def execute(rows, inventory, anchors, refs, roots, excluded, stamp, log):
     def order(row):
         return (previous.get(row['path'], 3) if 'bundle_objects' in row else 0)
     for row in sorted(rows, key=order):
-        if row['action'] == 'keep':
+        if row['action'] == 'keep' or 'plain' in row:
             continue
         started = time.monotonic()
         if 'bundle_objects' in row and bundle_end is None:
@@ -3507,6 +3994,7 @@ def execute(rows, inventory, anchors, refs, roots, excluded, stamp, log):
                     (fresh.get('dirty_archive') and fresh.get('archive_url') != row.get('archive_url'))):
                 raise ws.Keep('dirty worktree or archive destination changed after preview')
             if 'bundle_objects' in fresh:
+                space_guard(row)
                 row['bundle_repository_candidates'] = [
                     other['path'] for other in rows if other['action'] == 'keep' and
                     other.get('reason', '').startswith(('BB project source', 'main repository has linked worktrees'))
@@ -3549,6 +4037,8 @@ def execute(rows, inventory, anchors, refs, roots, excluded, stamp, log):
             remove(row, inventory, anchors, refs, live=True)
         except BundleDeferred as exc:
             row.update(result='kept', deferred='bundle', reason=str(exc))
+        except SpaceDeferred as exc:
+            row.update(result='kept', deferred='space', reason=str(exc))
         except Exception as exc:
             if isinstance(exc, DirtyClone):
                 row['worktree_status'] = exc.evidence
@@ -3565,6 +4055,8 @@ def execute(rows, inventory, anchors, refs, roots, excluded, stamp, log):
             DEADLINE = round_deadline
             EXECUTION.row = None
         persist(log, row)
+    plain_execute([row for row in rows if row['action'] != 'keep' and 'plain' in row],
+                  inventory, anchors, refs, log, execution_end)
 
 
 def summarize(rows):
@@ -3679,6 +4171,8 @@ def reviewed_comparison(rows, preview_path):
         base = (item['path'], item['type'])
         if 'bundle_objects' in item:
             base += ('bundle', item['head'], tuple(sorted(item['bundle_objects'].items())))
+        if 'plain' in item:
+            base += ('plain', tuple(item['identity']), item['plain']['digest'])
         if not item.get('dirty_archive'):
             return base
         state = item['dirty_archive']
@@ -4622,8 +5116,10 @@ def main(argv=None):
                            if state == 'invalid'}
         # Diagnostic markers are not Git trees. Never charge a container's
         # entire footprint to its invalid marker or send it to a deletion plan.
+        # A tmp linked tree whose gitdir is gone has no Git owner left: the
+        # clone stage handles it as a plain directory.
         paths = sorted(path for path, kind in inventory['trees'].items()
-                       if kind != 'linked' and path not in invalid_parents)
+                       if path not in invalid_parents and (kind != 'linked' or linked_plain(path)))
         # Capture processes before starting our own du workers: their argv/fds
         # must not become long-lived business anchors in this round snapshot.
         process_started = time.monotonic()
