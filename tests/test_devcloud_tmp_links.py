@@ -116,3 +116,63 @@ class TempLinkTests(unittest.TestCase):
         sink.assert_not_called()
         self.assertEqual(item.read_text(), 'fixture')
         self.assertFalse(list(self.state.iterdir()))
+
+
+@unittest.skipUnless(fixtures.sys.platform.startswith('linux'), 'Linux temporary cleaner')
+class IdleNameGuardTests(unittest.TestCase):
+    """Rule A: /data/system-tmp trees idle >14 days are not retained by names alone."""
+    setUp = fixtures.CleanupTests.setUp
+    plan = fixtures.CleanupTests.plan
+    execute_fixture = TempLinkTests.execute_fixture
+
+    def build(self, days, extra=()):
+        path = self.root / 'fixture'
+        for rel in ('.env', 'state.db', 'notes/change.patch', *extra):
+            target = path / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('fixture')
+        stamp = time.time() - days * 86400
+        for parent, dirs, names in os.walk(path, topdown=False):
+            for name in dirs + names:
+                os.utime(Path(parent, name), (stamp, stamp), follow_symlinks=False)
+            os.utime(parent, (stamp, stamp))
+        return path
+
+    def test_tree_idle_over_14_days_drops_name_guards(self):
+        self.build(15)
+        plan, skipped = self.plan()
+        self.assertEqual([r['name'] for r in plan], ['fixture'], skipped)
+        self.assertIn('database or credential names idle 14d', plan[0]['relaxed_rules'])
+        self.execute_fixture(plan[0])
+        self.assertFalse((self.root / 'fixture').exists())
+
+    def test_14_day_boundary_uses_the_newest_entry_of_the_whole_tree(self):
+        path = self.build(15)
+        newer = time.time() - 13 * 86400
+        os.utime(path / 'notes/change.patch', (newer, newer))
+        plan, skipped = self.plan()
+        self.assertFalse(plan)
+        self.assertEqual({k: v for k, v in skipped.items() if v}, {'credential or backup': 1})
+        self.build(13)
+        self.assertEqual({k: v for k, v in self.plan()[1].items() if v}, {'credential or backup': 1})
+
+    def test_var_tmp_keeps_name_guards(self):
+        self.build(30)
+        with mock.patch.object(m, 'TMP_ROOT', self.base / 'other'), \
+                mock.patch.object(m, 'VAR_TMP_ROOT', self.root, create=True):
+            plan, skipped = self.plan()
+        self.assertFalse(plan)
+        self.assertEqual({k: v for k, v in skipped.items() if v}, {'credential or backup': 1})
+
+    def test_git_state_and_inotify_still_retain_idle_trees(self):
+        path = self.build(30, extra=('repo/.git/HEAD',))
+        self.assertEqual({k: v for k, v in self.plan()[1].items() if v}, {'Git state': 1})
+        for rel in ('repo/.git/HEAD', 'repo/.git', 'repo'):
+            os.unlink(path / rel) if rel.endswith('HEAD') else os.rmdir(path / rel)
+        stamp = time.time() - 30 * 86400
+        os.utime(path, (stamp, stamp))
+        watched = path / 'state.db'
+        info = watched.stat()
+        key = (os.major(info.st_dev) << 20 | os.minor(info.st_dev), info.st_ino)
+        self.live['watches'] = {key}
+        self.assertEqual({k: v for k, v in self.plan()[1].items() if v}, {'inotify reference': 1})

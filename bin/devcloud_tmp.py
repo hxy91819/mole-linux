@@ -56,6 +56,10 @@ CACHE_SECONDS = 60
 BATCH_SIZE = 128
 DELETE_WORKERS = 8
 CACHE_AGE_SECONDS = 86400
+# /data/system-tmp only: once the whole tree has been idle this long, file names
+# alone (database/credential/backup) no longer retain it. Live process, mount,
+# inotify and Git evidence still do.
+NAME_GUARD_IDLE_SECONDS = 14 * 86400
 CANCELLED = threading.Event()
 GO_README = b"This directory holds cached build artifacts from the Go build system.\n"
 # Mole 策略阶段逐个候选调用 validate_path_for_deletion（约 25ms）与
@@ -555,9 +559,15 @@ def installed_public_ca(path):
     return False
 
 
-def tree_snapshot(path, cutoff, watches, deadline, cache_type=None, sockets=None):
+def name_guard_cutoff(root):
+    """Newest mtime that lets an idle /data/system-tmp tree pass the name guards."""
+    return time.time() - NAME_GUARD_IDLE_SECONDS if root == TMP_ROOT else None
+
+
+def tree_snapshot(path, cutoff, watches, deadline, cache_type=None, sockets=None, names_idle_before=None):
     digest, size, entries, latest = hashlib.sha256(), 0, 0, 0.0
     relaxed, hardlinks = set(), {}
+    held, newest = None, 0.0
     device = path.lstat().st_dev
     stack = [path]
     while stack:
@@ -581,11 +591,18 @@ def tree_snapshot(path, cutoff, watches, deadline, cache_type=None, sockets=None
         if item.name == '.git':
             raise CandidateSkipped('Git state')
         name = item.name.lower()
+        guard = None
         if ((name in PERSISTENT_NAMES or name.startswith('.env.') or name.endswith(PERSISTENT_SUFFIXES))
                 and not (is_reg and name == 'cacert.pem' and installed_public_ca(item))):
-            raise CandidateSkipped('credential or backup')
-        if DATABASE_NAME.search(name) and not owner_database:
-            raise CandidateSkipped('database or SQL data')
+            guard = 'credential or backup'
+        elif DATABASE_NAME.search(name) and not owner_database:
+            guard = 'database or SQL data'
+        if guard:
+            if names_idle_before is None or cache_type:
+                raise CandidateSkipped(guard)
+            # Decided after the walk: every entry must be idle past the cutoff.
+            held = held or guard
+        newest = max(newest, s.st_mtime)
         if is_reg:
             latest = max(latest, s.st_mtime)
         if s.st_mtime > cutoff and (not cache_type or is_reg):
@@ -623,6 +640,10 @@ def tree_snapshot(path, cutoff, watches, deadline, cache_type=None, sockets=None
             if {'HEAD', 'objects', 'refs'}.issubset(members):
                 raise CandidateSkipped('Git state')
             stack.extend(item / member for member in members)
+    if held:
+        if newest > names_idle_before:
+            raise CandidateSkipped(held)
+        relaxed.add('database or credential names idle 14d')
     size += sum(blocks for seen, total, blocks in hardlinks.values() if seen == total)
     result = {'fingerprint': digest.hexdigest(), 'bytes': size, 'entries': entries,
               'relaxed_rules': sorted(relaxed)}
@@ -648,7 +669,8 @@ def build_plan(root, cutoff, deadline):
             kind = cache_kind(root / name)
             snapshot = tree_snapshot(root / name, time.time() - CACHE_AGE_SECONDS if kind else cutoff,
                                      live['watches'], min(deadline, time.monotonic() +
-                                                         (CACHE_SECONDS if kind else ITEM_SECONDS)), kind, sockets)
+                                                         (CACHE_SECONDS if kind else ITEM_SECONDS)), kind, sockets,
+                                     name_guard_cutoff(root))
             return {'name': name, **snapshot}, None
         except Refused as error:
             return None, str(error)
@@ -773,7 +795,8 @@ def final_guard(receipt):
     kind = record.get('cache_type')
     if kind and cache_kind(item) != kind:
         raise CandidateSkipped('staged cache layout changed')
-    snapshot = tree_snapshot(item, record['cutoff'], live['watches'], deadline, kind)
+    snapshot = tree_snapshot(item, record['cutoff'], live['watches'], deadline, kind,
+                             names_idle_before=name_guard_cutoff(root))
     if snapshot['fingerprint'] != record['fingerprint']:
         raise CandidateSkipped('staged contents changed')
 
@@ -848,7 +871,7 @@ def execute_item(root, candidate, cutoff, deadline, batch_live=None):
     try:
         current = tree_snapshot(root / name, cutoff, live['watches'],
                                 min(deadline, time.monotonic() + (CACHE_SECONDS if kind else ITEM_RECHECK_SECONDS)),
-                                kind, live.get('sockets'))
+                                kind, live.get('sockets'), name_guard_cutoff(root))
     except TimeoutError as error:
         checkpoint(deadline)
         # Nothing was moved; a slow item does not invalidate the rest of a complete plan.

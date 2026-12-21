@@ -504,7 +504,8 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
   先 `/var/tmp`（内部预算 300 秒、timeout 325 秒），再 `/data/system-tmp`（内部预算 1400 秒、timeout 1435 秒），
   均 kill-after 10 秒，外层仍为 1790 秒。
   包装器加 `--dry-run` 即预览，不接受其他路径。
-  `systemd-private-*`（及已有 `systemd-*`）始终跳过。普通项保留期 3 天。唯一执行器为固定部署版
+  `systemd-private-*`（及已有 `systemd-*`）始终跳过。普通项保留期 3 天。
+  **用户 2026-12-21 批准（规则 A）**：仅 `/data/system-tmp`，整树（含目录、链接）最新 mtime 超过 14 天、且无活进程/挂载/inotify 引用时，“database or SQL data”“credential or backup”两条文件名拦截不再保留该项（实测其中真正的 SQLite/`.bak` 只有 0.36 GiB，其余是 `.env.example`、补丁、迁移 SQL 与测试密钥）；Git 状态仍交 Git 清扫，`/var/tmp` 与 3 天保留期不变，Mole 保护照旧。唯一执行器为固定部署版
   `/data/tools/devcloud-maintenance/releases/2825c1d66d4a55f2/bin/devcloud.py`；上一版
   `64a16a707b7a1da1`、`cbb5caf329a61b57` 及旧版 `7ca528d7c5f3f004`、`df3e2b353d8e1c72`（仅 /tmp）、
   `f1e330c325c73fd0`、`1c2d71d3ab21cc79` 保留作回滚。后续升级先验收新快照，再同步 cron、
