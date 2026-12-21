@@ -27,6 +27,7 @@ BB_DATA = '/data/bb-data'
 BB_STORAGE = BB_DATA + '/thread-storage'
 GO_CACHE = '/root/.cache/go-build'
 LINT_CACHE = '/root/.cache/golangci-lint'
+BB_CI_CACHE = '/root/.cache/bb-ci'
 BB_ROOTS = (BB_DATA, BB_STORAGE, 'bb:threads', 'bb:non-thread')
 MONO2 = '/data/code/mono2'
 MONO2_WORKTREES = MONO2 + '/.worktrees'
@@ -57,6 +58,8 @@ def alert_exclusion(root):
         return 'Docker image retention is checked after cleanup'
     if root in (GO_CACHE, LINT_CACHE):
         return 'shared Go cache; daily check 2 owns size and age limits'
+    if root == BB_CI_CACHE:
+        return 'owner self-limited CI cache; daily check 6 owns size and workspace age limits'
     return None
 
 

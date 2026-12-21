@@ -42,6 +42,11 @@ STAGES = {'bb-environments': ('bb-environment-sweep', 1, 5),
           'clones': ('git-tree-sweep', 2, 53)}
 ROOTS = ('/data/system-tmp', '/var/tmp')
 CACHE = ('/root/.cache/go-build', '/root/.cache/golangci-lint')
+# BB fork local CI cache; its owner (ci-docker.mjs) prunes turbo/pnpm-store/24h workspaces.
+BB_CI = '/root/.cache/bb-ci'
+BB_CI_WORKSPACES = BB_CI + '/workspaces'
+BB_CI_LIMIT = 30 * GIB
+BB_CI_STALE_MINUTES = 48 * 60
 DOCKER_ROWS = ('docker:images', 'docker:containers', 'docker:volumes', 'docker:build-cache')
 FEATURED = (*CACHE, 'bb:threads', 'bb:non-thread', '/data/code/opencraft',
             '/data/opencraft-cd', '/data/bb-archives', '/data/code/opencraft-wt',
@@ -141,6 +146,18 @@ def cache_probe(path):
     return {'physical': True, 'bytes': int(command(['du', '-sx', '-B1', str(path)], 240).split()[0]),
             'old': command(['find', str(path), '-mindepth', '2', '-maxdepth', '2', '-type', 'f',
                             '-name', '*-[ad]', '-mmin', '+1520', '-print', '-quit'], 120)}
+
+
+def bb_ci_find(workspaces=BB_CI_WORKSPACES):
+    return ['find', str(workspaces), '-mindepth', '1', '-maxdepth', '1',
+            '-mmin', f'+{BB_CI_STALE_MINUTES}', '-print', '-quit']
+
+
+def bb_ci_probe(workspaces=BB_CI_WORKSPACES):
+    path = Path(workspaces)
+    if not path.is_dir() or path.is_symlink():
+        return {'stale': ''}
+    return {'stale': command(bb_ci_find(path), 120)}
 
 
 def slot(now, hour, minute):
@@ -307,7 +324,7 @@ def collect(now):
                   'tmpfiles': lambda: {'conf': Path('/etc/tmpfiles.d/tmp.conf').read_text(),
                                        'result': command(['systemctl', 'show', 'systemd-tmpfiles-clean.service',
                                                           '-p', 'Result', '--value'])},
-                  'retention': lambda: bb_json('storage', 'retention')['policy'],
+                  'retention': lambda: bb_json('storage', 'retention')['policy'], 'bb-ci': bb_ci_probe,
                   'cursor_state': lambda: read(METRICS / 'cursor-sessions/latest.json'),
                   'cursor_update_state': lambda: read(Path.home() / '.local/state/agent-cli-updates/cursor.json')}
         probes.update({f'disk:{p}': lambda p=p: disk_probe(p) for p in ('/data', '/')})
@@ -651,6 +668,22 @@ def check_growth(c, data, now):
                 alert, cmd, severity)
 
 
+def check_bb_ci(c, data):
+    """The owner self-limits this cache; only alert when its limits are evidently not holding."""
+    sample = data.get('growth')
+    row = next((r for r in sample.get('rows', []) if r['root'] == BB_CI), {}) if isinstance(sample, dict) else {}
+    if row.get('status') == 'ok' and type(row.get('bytes')) is int:
+        c.notes['bb-ci:bytes'] = row['bytes']
+        if row['bytes'] > BB_CI_LIMIT:
+            c.issue(6, f'bb-ci:{BB_CI}:size', 'BB fork CI 缓存合计 ≤30 GiB（owner 自限 turbo 4 GiB、pnpm-store 20 GiB）',
+                    info_size(row['bytes']), f'cat {METRICS}/metrics/latest.json', row['bytes'])
+    find = shlex.join(bb_ci_find())
+    probe = c.value(data, 'bb-ci', 6, find)
+    if probe is not None and probe['stale']:
+        c.issue(6, f'bb-ci:{BB_CI_WORKSPACES}:stale', 'workspaces 无超过 48 小时的条目（owner 每次运行删 24 小时以上）',
+                probe['stale'], find)
+
+
 def git_retention_label(reason):
     labels = (
         (r'^嵌套于 ', '由所属项目保留'), (r'^BB project source', 'BB 项目源'),
@@ -802,6 +835,7 @@ def assess(data, now):
     for item, name, fn in ((1, 'automation', lambda: check_tasks(c, data, now)),
                            (2, 'filesystem', lambda: check_fs(c, data)),
                            (6, 'metrics', lambda: check_growth(c, data, now)),
+                           (6, 'bb-ci', lambda: check_bb_ci(c, data)),
                            (8, 'git', lambda: check_git(c, data, now))):
         c.guarded(item, name, name, fn)
     return c

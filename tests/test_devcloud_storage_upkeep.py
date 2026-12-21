@@ -3463,7 +3463,7 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
         '/data/root-migrated': ['agent-state/cursor/projects/mono2/sdk-agent-store/a/agents',
                                 'agent-state/bb-deployment-checkpoints'],
         '/data/bb-data': ['thread-storage'],
-        '/root/.cache': ['go-build', 'golangci-lint'],
+        '/root/.cache': ['go-build', 'golangci-lint', 'bb-ci'],
     }
 
     def probe(root, command, deadline):
@@ -4055,3 +4055,17 @@ def test_growth_attributes_external_linked_bucket_by_git_common_dir(tmp_path, mo
                         lambda path: 'BB project bb fork source' if path == str(primary) else None)
     assert g.owner(str(bucket), []) == 'BB project bb fork source 的 linked worktrees'
     assert g.owner(str(worktree), []) == 'BB project bb fork source 的 linked worktrees'
+
+
+def test_bb_ci_cache_is_attributed_and_excluded_from_growth_alerts():
+    g = load_upkeep('storage_growth_measure')
+    root = '/root/.cache/bb-ci'
+    assert g.owner(root, g.fingerprints()) == 'BB fork 本地 CI 缓存（owner 自限）'
+    row = dict(root=root, status='ok', bytes=15 * g.GIB, owner=g.owner(root, g.fingerprints()),
+               alert_excluded=g.alert_exclusion(root))
+    history = [dict(ts=2 * 86400, rows=[dict(row, bytes=10 * g.GIB)]),
+               dict(ts=86400, rows=[dict(row, bytes=4 * g.GIB)])]
+    g.assess_growth([row], history)
+    assert row['growth_status'] == 'excluded'
+    compared, top = g.compare([row], history[0], 3 * 86400)
+    assert top[0]['root'] == root and not g.is_alert(compared[0])

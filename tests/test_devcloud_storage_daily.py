@@ -201,3 +201,41 @@ def test_notice_renders_docker_run_and_growth_as_short_chinese_lines():
     assert 'Docker 清理｜实测：1 轮异常：12-12 07:07 失败，退出码 1，容量 prune 失败' in text
     assert '/data/code/project｜实测：三样本累计增长 4.00 GiB，归属：未归属' in text
     assert 'internal-' not in text and 'unused_raw_field' not in text
+
+
+@pytest.mark.parametrize('gib, stale, expected', [
+    (14.8, '', set()),
+    (30, '', set()),
+    (31, '', {'6:bb-ci:/root/.cache/bb-ci:size'}),
+    (14.8, '/root/.cache/bb-ci/workspaces/old', {'6:bb-ci:/root/.cache/bb-ci/workspaces:stale'}),
+])
+def test_bb_ci_cache_only_alerts_when_owner_limits_do_not_hold(gib, stale, expected):
+    size = int(gib * daily.GIB)
+    growth = dict(schema_version=3, ts=NOW.timestamp(), fingerprint_coverage={},
+                  rows=[dict(root=daily.BB_CI, status='ok', bytes=size)],
+                  alerts=[dict(root=daily.BB_CI, baseline='measured', owner='BB fork 本地 CI 缓存（owner 自限）',
+                               alert_excluded='owner self-limited CI cache', history_samples=3,
+                               growth_total_bytes=11 * daily.GIB, daily_bytes=25 * daily.GIB,
+                               growth_status='excluded')])
+    c = daily.Check()
+    daily.check_growth(c, {'growth': growth}, NOW)
+    daily.check_bb_ci(c, {'growth': growth, 'bb-ci': {'stale': stale}})
+    assert {k for k in c.issues if 'bb-ci' in k} == expected
+    if expected:
+        line = daily.render(NOW, c.issues).splitlines()[1]
+        assert line.startswith('- 第 6 项 增长计量｜/root/.cache/bb-ci')
+        assert '{' not in line
+
+
+def test_bb_ci_probe_reports_only_workspace_entries_older_than_48_hours(tmp_path):
+    import os
+    assert daily.bb_ci_probe(tmp_path / 'missing') == {'stale': ''}
+    fresh, old = tmp_path / 'fresh', tmp_path / 'old'
+    fresh.mkdir()
+    (fresh / 'nested').mkdir()
+    os.utime(fresh / 'nested', (0, 0))
+    assert daily.bb_ci_probe(tmp_path) == {'stale': ''}
+    old.mkdir()
+    stamp = datetime.now().timestamp() - 49 * 3600
+    os.utime(old, (stamp, stamp))
+    assert daily.bb_ci_probe(tmp_path) == {'stale': str(old)}

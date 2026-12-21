@@ -36,6 +36,7 @@ danger 的每次派发、派发或运行查询失败、或较该盘上次通知�
 |---|---|---|
 | `/root/.cache/go-build` | shared Go build cache | 不参与；每日检查第2项核大小与年龄 |
 | `/root/.cache/golangci-lint` | shared golangci-lint cache | 不参与；每日检查第2项核大小与年龄 |
+| `/root/.cache/bb-ci` | BB fork 本地 CI 缓存（owner 自限） | 不参与；每日检查第6项核合计 ≤30 GiB 与 workspaces 无 >48h 条目 |
 | `bb:threads` | BB thread directories，`thr_*` 真实目录合计 | >20 GiB/天 |
 | `bb:non-thread` | thread-storage 的其余空间，含目录元数据 | >20 GiB/天 |
 

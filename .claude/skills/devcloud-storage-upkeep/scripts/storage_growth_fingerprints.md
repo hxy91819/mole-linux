@@ -17,6 +17,7 @@
 | `/data/codex` | Codex sessions |
 | `/root/.cache/go-build` | shared Go build cache |
 | `/root/.cache/golangci-lint` | shared golangci-lint cache |
+| `/root/.cache/bb-ci` | BB fork 本地 CI 缓存（owner 自限） |
 | `bb:threads` | BB thread directories |
 | `bb:non-thread` | BB root non-thread entries |
 | `docker:images` | Docker images |

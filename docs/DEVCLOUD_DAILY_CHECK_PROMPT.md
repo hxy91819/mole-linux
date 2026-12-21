@@ -27,6 +27,7 @@
    - Cursor CLI 旧版本由 Personal 的 `auto_bgngb9bbyqk`（04:22）更新后清理；核对该任务的最新 schedule 记录及 `~/.local/state/agent-cli-updates/cursor.json`。版本校验失败或清理错误算不符合；有活进程引用的版本保留。
    - 单列 `/data/root-storage-20260912/root/.local/share/cursor-agent/versions` 和 `/data/root-storage-20260912/root/.local/share/pnpm/store` 的 bytes、日增、owner 与清理任务；迁移父根和中间节点只观察。两个已登记子项也适用下述三次持续增长规则。
    - 单列 `/data/code/opencraft`：owner=opencraft，清理方=owner `maintenance:local-runtime`，由 `auto_-vwoibpctju` 每天 06:20 调度；展示 bytes、可用日增和保留原因。按 #670 契约，Compose 保留 current/previous、回收符合条件的更旧 releases；工作台只回收确认可重建的依赖和构建产物，或 `.opencraft-disposable.json` 明确登记的整目录验收产物，按第 1 项的两个闲置门槛。工作簿元数据、凭据、恢复状态及容器引用继续保留。若仍增长，报告 owner 的候选/保留原因；不改 opencraft 或绕过 owner 工具递归删除。
+   - `/root/.cache/bb-ci`（owner=BB fork 本地 CI 缓存，由 `ci-docker.mjs` 每次运行自限：turbo ≤4 GiB、pnpm-store ≤20 GiB 且删 30 天以上、workspaces 删 24 小时以上）不按增长告警、不纳入本仓清理。只在计量 bytes >32212254720（30 GiB），或 `find /root/.cache/bb-ci/workspaces -mindepth 1 -maxdepth 1 -mmin +2880 -print -quit` 有输出（owner 清理未运行）时算不符合。
    - 单列 `/data/opencraft-cd`（owner=opencraft Vela 复刻演练环境；会话与演练状态仅计量）。
    - 单列 `/data/bb-archives`（owner=devcloud 存储维护的本地 git bundle 归档；父根同时包含历史归档）。
    - 单列 `/data/code/opencraft-wt`（owner=opencraft linked worktrees，清理方=linked/clone sweep）；如果 linked 因 `index.lock` 保留，核对锁是否属于该工作树自己的 Git index。
