@@ -6,6 +6,7 @@
 - **Check the destination.** `origin` is the public fork at `https://github.com/hxy91819/mole-linux.git`; use HTTPS with the GitHub CLI credential helper. A checkout that retains the private predecessor has a `private` remote for read-only reference. Push only the verified branch to `origin`; never use `--mirror`, `--all`, or `--tags` from a checkout that also keeps private history.
 - **Include upstream changes to the fork before pushing.** Run `git fetch origin` and `git merge --ff-only --no-autostash origin/main` to pick up any bot commits, then run `git push origin main`.
 - Do not add AI attribution trailers to commits.
+- **Fork CI is deliberately minimal** (owner, 2026-12-22). After a push, check only `DevCloud Python` and `Security checks`. The other upstream workflows are disabled in GitHub's settings, and their files stay so upstream merges do not conflict. Do not re-enable them or add macOS jobs unasked; test Mole's shell and Go changes locally.
 
 ## Issues, pull requests, and discussions
 

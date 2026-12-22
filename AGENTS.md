@@ -3,6 +3,7 @@
 Linux DevCloud 存储维护先读 [设计与教训](docs/DEVCLOUD_STORAGE_DESIGN.md)，查现行任务、命令、部署和复现读 [自动化手册](docs/DEVCLOUD_AUTOMATION.md)。
 分类或清理具体目标前读唯一规则源 [storage-rules](.claude/skills/devcloud-patrol/references/storage-rules.md)，全机巡检走 [devcloud-patrol](.claude/skills/devcloud-patrol/SKILL.md)。
 调查结束记账或晋升长期规则时读 [本机账本与晋升条件](docs/DEVCLOUD_STORAGE_DESIGN.md#linux-devcloud-audit-ledger)。
+存储清理工作由当前会话自己完成，不转派子线程；改清理规则前先给 owner 看流程图，确认后再实现（owner 2026-12-22）。磁盘占用由本仓自动化兜底，不以其他项目改流程为前提。
 
 This guide and the references it routes to form the shared project contract for all agents. Put machine-specific or personal overrides in gitignored `AGENTS.local.md` or `CLAUDE.local.md`.
 
