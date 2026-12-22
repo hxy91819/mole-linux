@@ -475,6 +475,20 @@ def contents(path, state):
     state['work'] = scratch_tree(path, state, state['index'], add=True)
 
 
+def beyond_head(path, state):
+    """Paths whose index or working-tree content differs from HEAD (secrets aside), without writing
+    anything: `git status` on a scratch copy of the index with no cached stat data or flags, so every
+    file is compared by content (an edit hidden by assume-unchanged or a kept mtime still shows)."""
+    with tempfile.TemporaryDirectory(prefix='devcloud-sweep-') as scratch:
+        env = {'GIT_INDEX_FILE': os.path.join(scratch, 'index')}
+        git(path, 'read-tree', state['index'], env=env)
+        out = git(path, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none',
+                  env=env).stdout
+    secrets = set(state['secrets'])
+    return [rel for code, rel in porcelain(out) if rel not in secrets
+            or (code[0] not in ' ?!' and not staged_secret(path, state, rel))]
+
+
 def index_tree(path, gitdir):
     """Tree of the index as it stands (staged content included), or None when Git cannot write it."""
     with tempfile.TemporaryDirectory(prefix='devcloud-sweep-') as scratch:
@@ -636,7 +650,6 @@ def merged(path, state):
     """Nothing beyond HEAD (index and working tree equal HEAD, secrets aside; no stash), and every local
     tip is in origin's default branch, checked live. Sets state['remote_default'] whenever origin answers:
     it bounds the scan of what an archive push would upload."""
-    contents(path, state)
     state['remote_default'], unreachable = None, False
     if state['origin']:
         try:
@@ -645,7 +658,7 @@ def merged(path, state):
                 state['remote_default'] = default
         except subprocess.SubprocessError:
             unreachable = True
-    if state['stashes'] or state['staged'] != state['head_tree'] or state['work'] != state['head_tree']:
+    if state['stashes'] or beyond_head(path, state):
         return False, 'uncommitted changes'
     tips = sorted(set(state['branches']) | ({state['head']} if state['head'] else set()))
     if not tips:
@@ -906,6 +919,9 @@ def execute(rows, trees, day, log):
             ok, why = merged(row['path'], state)
             if (row['action'] == 'delete') != ok:
                 raise Keep('state changed after plan: ' + why)
+            contents(row['path'], state)
+            if row['action'] == 'delete' and not state['staged'] == state['work'] == state['head_tree']:
+                raise Keep('state changed after plan: content beyond HEAD')
             state['print'] = fingerprint(row['path'], state)  # what is saved below; checked again before deleting
             if state['secrets']:
                 row['secrets_saved'] = save_secrets(row, state, day)

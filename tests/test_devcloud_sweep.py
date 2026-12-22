@@ -658,6 +658,15 @@ def test_another_staged_version_of_a_secret_file_is_archived_not_lost(m, tmp_pat
     assert state['staged'] == state['head_tree'] and m.archive_commit(str(work), state) == state['head']
 
 
+def test_planning_writes_no_objects_into_the_tree(m, tmp_path):
+    """A preview must not store a dirty tree's files as Git objects (only execute archives them)."""
+    work, _, main = with_main(tmp_path)
+    (work / 'untracked.bin').write_text('only on disk\n')
+    blob = git(work, 'hash-object', 'untracked.bin')
+    assert decide(m, work, main)[0] == ('archive', 'uncommitted changes')
+    assert subprocess.run(['git', 'cat-file', '-e', blob], cwd=work).returncode != 0
+
+
 def test_an_edit_git_status_does_not_show_is_still_content(m, tmp_path):
     work, _, main = with_main(tmp_path)
     git(work, 'update-index', '--assume-unchanged', 'a.txt')

@@ -179,7 +179,7 @@ flowchart TD
 
 ### 3.5 远程已合并（决定 1：进了远程默认分支才算）
 
-- 先要求没有 HEAD 以外的内容：暂存区和工作区按内容逐个文件重新计算，都与 HEAD 相同（不依赖 `git status` 的缓存，也不受 assume-unchanged、skip-worktree 标记影响；密钥文件按 HEAD 的版本算）；独立 clone 还要求没有 stash。
+- 先要求没有 HEAD 以外的内容：暂存区和工作区按内容逐个文件比较，都与 HEAD 相同（不依赖 `git status` 的缓存，也不受 assume-unchanged、skip-worktree 标记影响；密钥文件按 HEAD 的版本算）；独立 clone 还要求没有 stash。计划阶段只比较、不写对象，执行时才把要归档的内容写成提交。
 - 没有提交也没有改动的空仓算已合并，直接删。
 - 实时查询 origin（`ls-remote`），只拉默认分支的对象，不改引用。
 - 本地每个分支头（linked worktree 只看 HEAD；clone 看 HEAD 和全部本地分支）都是远程默认分支的祖先，才算已合并。补丁等价但提交不同（rebase、cherry-pick 合入）不算，走归档。
