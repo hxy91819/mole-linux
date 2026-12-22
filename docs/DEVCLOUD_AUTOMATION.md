@@ -181,7 +181,7 @@ Git 树清理 `auto_hukidoavox0` 每天 06:30（Asia/Shanghai），BB 超时 120
 `exec /bin/bash /data/tools/devcloud-storage-upkeep/releases/<hash>/devcloud_sweep_run.sh --execute`。
 launcher 先用 `git_tree_sweep_bb_cli.py` 解析 `BB_CLI`（BB 注入优先，缺省由运行中 bb-dev-server 推导，不用 PATH 的 bb），
 解析不到就不带 `BB_CLI`，清理照常只按文件和进程判断；再以 `systemd-run --unit=devcloud-sweep.service` 启动
-`/usr/bin/python3 -I devcloud_sweep.py --execute`（`WorkingDirectory=/`、`RuntimeMaxSec=10800`，带 `HOME` 和 `PATH`：`gh` 和 Git 的 HTTPS 凭据要用 `HOME`，systemd 默认不设）；单元仍在运行时本次跳过。
+`/usr/bin/python3 -I devcloud_sweep.py --execute`（`WorkingDirectory=/`、`RuntimeMaxSec=10800`、`MemoryMax=16G`、`OOMPolicy=continue`，带 `HOME` 和 `PATH`：`gh` 和 Git 的 HTTPS 凭据要用 `HOME`，systemd 默认不设）；单元仍在运行时本次跳过。
 BB 的 succeeded 只表示已启动。密钥认定用 PATH 上的 `gitleaks`（本机 `/usr/local/bin/gitleaks` 8.18.2，与官方发布包一致）；
 找不到时整轮中止、不删任何东西。
 规则见 [storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)，

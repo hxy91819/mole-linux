@@ -534,12 +534,13 @@ def test_a_bundle_file_as_origin_counts_as_no_origin(m, tmp_path):
     assert decide(m, clone, source)[0] == ('archive', 'no origin')
 
 
-def test_a_dirty_tree_still_learns_origin_s_default_branch_for_the_upload_scan(m, tmp_path):
-    work, origin, _ = with_main(tmp_path)
-    (work / 'a.txt').write_text('edit')
-    state = state_of(m, work)
-    assert m.merged(m.canonical(str(work)), state) == (False, 'uncommitted changes')
-    assert state['remote_default'] == git(origin, 'rev-parse', 'main')
+def test_a_clone_as_origin_is_asked_for_its_own_head(m, tmp_path):
+    """Such an origin also lists refs/remotes/origin/HEAD, which is not its default branch."""
+    _, _, main = with_main(tmp_path)
+    git(main, 'remote', 'set-head', 'origin', 'main')
+    clone = tmp_path / 'from-main'
+    git(tmp_path, 'clone', '-q', str(main), str(clone))
+    assert decide(m, clone, main)[0] == ('delete', 'merged: in origin default branch')
 
 
 def test_a_main_workspace_is_only_needed_without_a_remote_or_for_secrets(m, tmp_path):
@@ -799,10 +800,9 @@ def test_linked_tree_does_not_carry_its_repository_s_stashes_or_branches(m, tmp_
 
 def test_upload_scan_reads_stashes_and_other_parents(m, tmp_path):
     work, _ = repo(tmp_path)
-    base = git(work, 'rev-parse', 'HEAD')
     (work / 'clean.txt').write_text('nothing\n')
     clean = m.archive_commit(str(work), state_of(m, work))
-    assert m.upload_findings(str(work), clean, base) == []
+    assert m.upload_findings(str(work), clean) == []
     (work / 'leak.txt').write_text('GITHUB_TOKEN=' + token() + '\n')
     git(work, 'add', 'leak.txt')
     tree = git(work, 'write-tree')
@@ -812,7 +812,23 @@ def test_upload_scan_reads_stashes_and_other_parents(m, tmp_path):
     wip = git(work, 'commit-tree', tree, '-p', 'HEAD', '-p', index, '-m', 'WIP on main')
     git(work, 'update-ref', '--create-reflog', '-m', 'WIP on main', 'refs/stash', wip)
     sha = m.archive_commit(str(work), state_of(m, work))
-    assert {f['File'] for f in m.upload_findings(str(work), sha, base)} == {'leak.txt'}
+    assert {f['File'] for f in m.upload_findings(str(work), sha)} == {'leak.txt'}
+
+
+def test_upload_scan_leaves_out_what_any_branch_of_origin_holds(m, tmp_path):
+    work, _ = repo(tmp_path)
+    git(work, 'checkout', '-q', '-b', 'topic')
+    (work / 'old.txt').write_text('GITHUB_TOKEN=' + token() + '\n')
+    git(work, 'add', 'old.txt')
+    git(work, 'commit', '-qm', 'on origin already')
+    git(work, 'push', '-q', 'origin', 'topic')
+    assert m.upload_findings(str(work), git(work, 'rev-parse', 'HEAD')) == []
+    (work / 'new.txt').write_text('GITHUB_TOKEN=' + token() + '\n')
+    sha = m.archive_commit(str(work), state_of(m, work))
+    assert {f['File'] for f in m.upload_findings(str(work), sha)} <= {'new.txt'}  # new.txt itself is saved apart
+    git(work, 'add', 'new.txt')
+    git(work, 'commit', '-qm', 'not on origin')
+    assert {f['File'] for f in m.upload_findings(str(work), git(work, 'rev-parse', 'HEAD'))} == {'new.txt'}
 
 
 # --- archive branches -------------------------------------------------------

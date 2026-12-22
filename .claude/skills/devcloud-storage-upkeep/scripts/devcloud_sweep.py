@@ -722,10 +722,13 @@ def origin_default(path):
     out = git(path, 'ls-remote', '--symref', 'origin', 'HEAD', timeout=120).stdout
     ref = sha = None
     for line in out.splitlines():
-        if line.startswith('ref: '):
-            ref = line.split()[1]
-        elif line.endswith('\tHEAD'):
-            sha = line.split('\t')[0]
+        value, _, name = line.partition('\t')
+        if name != 'HEAD':  # a clone as origin also answers with its own refs/remotes/*/HEAD
+            continue
+        if value.startswith('ref: '):
+            ref = value.removeprefix('ref: ')
+        else:
+            sha = value
     if sha:
         git(path, '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'fetch', '-q', '--no-tags',
             '--no-write-fetch-head', '--refmap=', 'origin', ref or 'HEAD', check=False, timeout=600)
@@ -734,17 +737,8 @@ def origin_default(path):
 
 def merged(path, state):
     """Nothing beyond HEAD (index and working tree equal HEAD, secrets aside; no stash), and every local
-    tip is in origin's default branch, checked live. Sets state['remote_default'] whenever origin answers:
-    it bounds the scan of what an archive push would upload. A HEAD that names no branch is no default
-    branch: nothing counts as merged into it."""
-    state['remote_default'], unreachable, named = None, False, False
-    if state['origin']:
-        try:
-            default, named = origin_default(path)
-            if default and not git(path, 'cat-file', '-e', default + '^{commit}', check=False).returncode:
-                state['remote_default'] = default
-        except subprocess.SubprocessError:
-            unreachable = True
+    tip is in origin's default branch, checked live. A HEAD that names no branch is no default branch:
+    nothing counts as merged into it."""
     if state['stashes'] or beyond_head(path, state):
         return False, 'uncommitted changes'
     tips = sorted(set(state['branches']) | ({state['head']} if state['head'] else set()))
@@ -752,10 +746,11 @@ def merged(path, state):
         return True, 'no commits and no changes'
     if not state['origin']:
         return False, 'no origin'
-    if unreachable:
+    try:
+        default, named = origin_default(path)
+    except subprocess.SubprocessError:
         return False, 'origin unreachable'
-    default = state['remote_default']
-    if not default or not named:
+    if not named or git(path, 'cat-file', '-e', default + '^{commit}', check=False).returncode:
         return False, 'origin default branch unknown'
     if any(git(path, 'merge-base', '--is-ancestor', tip, default, check=False).returncode for tip in tips):
         return False, 'commits not in origin default branch'
@@ -1024,11 +1019,22 @@ def archive_commit(path, state):
                '-m', 'devcloud-sweep archive of ' + path, env=ARCHIVE_ENV).stdout.strip()
 
 
-def upload_findings(path, sha, base):
-    """gitleaks findings in the commits pushing sha would upload: everything not in base (origin's
-    default branch; all history when origin did not answer). -m makes gitleaks read merge commits
-    (stashes, the archive commit) too."""
-    return gitleaks('--source', path, '--log-opts', f'-m {sha}' + (f' --not {base}' if base else ''))
+def upload_findings(path, sha):
+    """gitleaks findings in the commits pushing sha would upload: those on no branch or tag of origin.
+    Whole histories are not scanned: a gigabyte of diff takes gitleaks tens of gigabytes of memory."""
+    there = {line.split('\t')[0] for line in
+             git(path, 'ls-remote', '--heads', '--tags', 'origin', timeout=120).stdout.splitlines()}
+    known = git(path, 'cat-file', '--batch-check=%(objectname) %(objecttype)', input='\n'.join(there) + '\n').stdout
+    have = [line.split()[0] for line in known.splitlines() if line.endswith((' commit', ' tag'))]
+    revs = git(path, 'rev-list', '--boundary', '--stdin', input='\n'.join([sha, *('^' + tip for tip in have)]) + '\n')
+    listed = revs.stdout.split()
+    if all(rev.startswith('-') for rev in listed):
+        return []
+    # Leaving out what the boundary reaches gives the same commits, in one short argument.
+    edge = [rev[1:] for rev in listed if rev.startswith('-')]
+    # Merge commits (stashes, the archive commit) are read against their first parent; what another parent
+    # brings is on origin or read as a commit of its own.
+    return gitleaks('--source', path, '--log-opts', ' '.join(['--diff-merges=first-parent', sha, *(['--not', *edge] if edge else [])]))
 
 
 ARCHIVE_REFS = 'refs/heads/devcloud-archive/*'
@@ -1177,7 +1183,7 @@ def store(item, state, day):
     path, sha, stored = item['path'], item['sha'], item['stored']
     why = 'no remote'
     try:
-        if state['origin'] and upload_findings(path, sha, state['remote_default']):
+        if state['origin'] and upload_findings(path, sha):
             why = 'gitleaks found secrets in the commits to upload'
         elif state['origin']:
             targets = push_urls(path)
@@ -1194,8 +1200,10 @@ def store(item, state, day):
                         raise
                     why = item['push_error'] = said(exc)
     except subprocess.SubprocessError as exc:
-        item['push_error'] = said(exc)
-        raise Keep('push failed, next round tries again: ' + item['push_error']) from exc
+        why = said(exc)
+        if not REFUSED.search(getattr(exc, 'stderr', None) or ''):
+            item['push_error'] = why
+            raise Keep('push failed, next round tries again: ' + why) from exc
     item['push_error'] = why
     item['branch'], where = local_archive(item, state, sha, day)
     stored.append({'local': where, 'branch': item['branch']})
