@@ -6,7 +6,7 @@ active thread):
   not Git                                   -> delete in tmp (/tmp, /var/tmp), leave alone elsewhere
   Git, in origin's default branch (checked live) -> delete
   Git, anything else -> commit everything to devcloud-archive/<day>/<dir>, then delete once it is stored in
-    origin, else (no permission) the owner's GitHub fork,
+    origin, else (no permission, or an organization in FORK_ONLY) the owner's GitHub fork,
     else (no remote, or gitleaks finds secrets in it) a branch of the main workspace,
     else in tmp delete anyway, elsewhere keep and report for the owner.
     A failure that may pass (network, full disk) keeps it for the next round.
@@ -55,6 +55,8 @@ SECRETS_DIR = '.local/devcloud-secrets'
 STATE = Path('/root/.local/state/devcloud-storage-upkeep')
 BB_PAGE = 500
 FORK_WAIT = 12  # times 5 s
+# GitHub organizations that never get an archive branch, permission or not: the owner's fork does.
+FORK_ONLY = {'openclaw'}
 TOP = 20
 
 
@@ -1070,13 +1072,24 @@ def push_urls(path):
     return [url for url in git(path, 'remote', 'get-url', '--push', '--all', 'origin').stdout.split('\n') if url]
 
 
+def github_repo(url):
+    """(owner, name) of a GitHub URL, or None."""
+    match = re.search(r'github\.com(?::\d+)?[:/]+([^/]+)/([^/]+?)(?:\.git)?/?$', url, re.I)
+    return match and match.groups()
+
+
+def fork_only(url):
+    repo = github_repo(url)
+    return bool(repo) and repo[0].lower() in FORK_ONLY
+
+
 def fork_urls(path, origin):
     """The owner's fork of a GitHub origin, made when there is none ([] where that is not possible).
     GitHub answers with the existing fork; a new one takes a moment to be ready."""
-    match = re.search(r'github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$', origin)
-    if not match:
+    repo = github_repo(origin)
+    if not repo:
         return []
-    out = run(['gh', 'api', '-X', 'POST', f'repos/{match[1]}/{match[2]}/forks', '-F', 'default_branch_only=true'],
+    out = run(['gh', 'api', '-X', 'POST', f'repos/{repo[0]}/{repo[1]}/forks', '-F', 'default_branch_only=true'],
               check=False, timeout=120)
     if out.returncode:
         if re.search(r'HTTP 4(03|04|22)', out.stderr) and 'rate limit' not in out.stderr:
@@ -1158,7 +1171,10 @@ def store(item, state, day):
         if state['origin'] and upload_findings(path, sha, state['remote_default']):
             why = 'gitleaks found secrets in the commits to upload'
         elif state['origin']:
-            for place, urls in (('origin', push_urls), ('fork', lambda path: fork_urls(path, state['origin']))):
+            targets = push_urls(path)
+            shared = next((url for url in (state['origin'], *targets) if fork_only(url)), None)
+            for place, urls in (('origin', lambda path: [] if shared else targets),
+                                ('fork', lambda path: fork_urls(path, shared or state['origin']))):
                 try:
                     found = urls(path)
                     if found:
@@ -1314,6 +1330,11 @@ def redact(text):
     return re.sub(r'(://)[^@/\s]*@', r'\1', text)
 
 
+def planned(url):
+    """Where a preview expects the archive of a tree with this origin."""
+    return ('fork of ' if fork_only(url) else '') + destination(url)
+
+
 def destination(url):
     """host/owner/repo of a remote URL, without scheme, credentials or .git."""
     url = url.strip()
@@ -1334,7 +1355,7 @@ def destinations(rows):
                 target = ', '.join('local branch in ' + place['local'] if 'local' in place else destination(place.get('origin') or place['fork'])
                                    for place in item['stored'])
             elif own(item) == 'archive' and row['action'] in ('delete', 'archive') and row.get('result') is None:
-                target = destination(item['origin']) if item.get('origin') else 'local branch in ' + item['main']
+                target = planned(item['origin']) if item.get('origin') else 'local branch in ' + item['main']
             else:
                 continue
             bucket = out.setdefault(target, {'items': 0, 'bytes': 0})

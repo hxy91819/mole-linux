@@ -905,6 +905,23 @@ def test_a_remote_that_refuses_is_replaced_by_the_owner_s_fork(m, tmp_path, monk
     assert ' repos/upstream/proj/forks ' in (tmp_path / 'gh-args').read_text()
 
 
+@pytest.mark.parametrize('origin, push', [
+    ('git@github.com:openclaw/proj.git', None), ('https://github.com/OpenClaw/proj', None),
+    ('ssh://git@github.com:22/openclaw/proj.git', None), ('https://example.com/a/b.git', 'https://github.com/openclaw/proj.git')])
+def test_nothing_is_pushed_into_the_openclaw_organization_even_with_permission(m, tmp_path, monkeypatch, origin, push):
+    work, bare, main = with_main(tmp_path)  # its origin would take the push
+    fork = tmp_path / 'fork.git'
+    git(tmp_path, 'clone', '-q', '--bare', str(bare), str(fork))
+    fake_gh(tmp_path, monkeypatch, f"""echo '{{"clone_url": "{fork}", "ssh_url": "{fork}"}}'""")
+    item, state = to_store(m, work, main, origin)
+    if push:
+        monkeypatch.setattr(m, 'push_urls', lambda path: [str(bare), push])
+    m.store(item, state, '20261222')
+    assert item['stored'] == [{'fork': str(fork), 'branch': item['branch']}]
+    assert git(bare, 'for-each-ref', 'refs/heads/devcloud-archive') == ''
+    assert ' repos/openclaw/proj/forks ' in (tmp_path / 'gh-args').read_text().lower()
+
+
 @pytest.mark.parametrize('stderr, stays', [('gh: Forking is disabled (HTTP 403)', False),
                                            ('gh: API rate limit exceeded (HTTP 403)', True),
                                            ('error connecting to api.github.com', True)])
