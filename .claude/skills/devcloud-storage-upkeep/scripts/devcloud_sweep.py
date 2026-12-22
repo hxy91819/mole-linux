@@ -1103,16 +1103,22 @@ def fork_urls(path, origin):
     raise Keep('the new fork is not ready, next round tries again: ' + url)
 
 
+def push(path, url, sha, ref):
+    """Push without touching the tree's own refs, which would look like a change made today: newer Git
+    updates the tracking refs of any remote with this URL, so its remotes are hidden from it."""
+    hide = [arg for name in git(path, 'remote').stdout.split() for arg in ('-c', f'remote.{name}.url=')]
+    git(path, *hide, 'push', '--no-verify', '-q', url, f'{sha}:{ref}', timeout=900)
+
+
 def push_archive(path, sha, day, urls, stored, place='origin'):
     """Push sha as devcloud-archive/<day>/<dir> to every URL, skipping one that holds it already, and read
     it back from each. Each URL that holds it is appended to stored as it is confirmed, so a later failure
-    still reports it. Pushing to URLs (not to the remote name) leaves the tree's own refs untouched.
-    Returns the branch."""
+    still reports it. Returns the branch."""
     held = [remote_refs(path, url, ARCHIVE_REFS) for url in urls]
     name = branch_name(path, day, held, sha)
     for url, refs in zip(urls, held):
         if refs.get(name) != sha:
-            git(path, 'push', '--no-verify', '-q', url, f'{sha}:{name}', timeout=900)
+            push(path, url, sha, name)
         if remote_refs(path, url, name).get(name) != sha:
             raise Keep('pushed archive branch does not read back the same SHA')
         stored.append({place: redact(url), 'branch': name})
@@ -1132,7 +1138,7 @@ def local_archive(row, state, sha, day):
         if shared:
             git(target, 'update-ref', name, sha, '')
         else:
-            git(row['path'], 'push', '--no-verify', '-q', target, f'{sha}:{name}', timeout=900)
+            push(row['path'], target, sha, name)
     if git(target, 'rev-parse', '-q', '--verify', name + '^{commit}', check=False).stdout.strip() != sha:
         raise Keep('local archive branch does not read back the same SHA')
     return name, target
