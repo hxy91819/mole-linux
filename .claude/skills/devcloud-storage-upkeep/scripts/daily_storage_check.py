@@ -169,12 +169,8 @@ def sweep_probe(task, now):
         report = read(path)
         if report.get('mode') == 'execute':
             latest = {'path': str(path), **{k: report.get(k) for k in
-                      ('started', 'complete', 'error', 'summary', 'archived', 'decide', 'tmp', 'bb',
+                      ('started', 'complete', 'error', 'summary', 'archived', 'decide', 'bb',
                        'available_before', 'available_after')}}
-            if isinstance(latest['tmp'], dict):  # the full tmp list stays in the report at latest['path']
-                listed = sorted(row.get('path', '') for row in latest['tmp'].get('list') or [])
-                latest['tmp'] = {k: v for k, v in latest['tmp'].items() if k != 'list'}
-                latest['tmp']['digest'] = hashlib.sha256('\n'.join(listed).encode()).hexdigest()[:12]
             break
     return {'snapshot': str(snap), 'latest': latest,
             'contract': 'devcloud_sweep_run.sh --execute' in task['show']['execution']['script']}
@@ -599,8 +595,8 @@ def check_git(c, data, now):
         c.issue(8, 'git:stale', '26 小时内有执行报告', latest['started'], f'cat {latest["path"]}')
     elif not latest['complete']:
         c.issue(8, 'git:incomplete', '整轮完成（/proc 与发现可读）', latest['error'], f'cat {latest["path"]}')
-        return
-    # Both lists wait for the owner; any change to a list (paths, or a tree's reason) is a new notice.
+    # The list waits for the owner (a stopped round still has what it planned). Only a change to it (paths,
+    # or a tree's reason) is a new notice: no size, so a growing total alone does not renotify.
     decide = latest.get('decide') or []
     if decide:
         total = sum(row.get('bytes') or 0 for row in decide)
@@ -608,13 +604,7 @@ def check_git(c, data, now):
         digest = hashlib.sha256('\n'.join(sorted(f"{row['path']}\t{row['reason']}" for row in decide)).encode()).hexdigest()[:12]
         c.issue(8, f'git:decide:{digest}', '没有等你决定的 Git 仓库',
                 f'{len(decide)} 个，共 {info_size(total)}；完整清单：{latest["path"]} 的 decide 字段；最大 5 个：{top}',
-                f'cat {latest["path"]}', total)
-    tmp = latest.get('tmp') or {}
-    if tmp.get('items'):
-        top = '；'.join(f"{row['path']}（{info_size(row['bytes'])}，{row['modified']}）" for row in tmp['top'][:5])
-        c.issue(8, f"git:tmp:{tmp.get('digest', '')}", 'tmp 里非 Git 的东西只列出、不清理，等你决定',
-                f"{tmp['items']} 项，共 {info_size(tmp['bytes'])}；完整清单：{latest['path']} 的 tmp.list 字段；最大 5 项：{top}",
-                f'cat {latest["path"]}', tmp['bytes'])
+                f'cat {latest["path"]}')
 
 
 def assess(data, now):
@@ -699,7 +689,7 @@ def notice_details(key, row):
     if name == 'git:daily-coverage':
         stages = '；'.join(notice_value(stage) for stage in actual['stages'])
         return target, f'执行编号 {actual["invocation"]}，{stages}'
-    if name.startswith(('git:decide:', 'git:tmp:')):
+    if name.startswith('git:decide:'):
         return target, ' '.join(str(actual).split())  # the report path and all five entries, untruncated
     if name.startswith('opencraft:execution:'):
         return target, notice_value(actual) + '；工作台：' + notice_value(actual.get('workspace'))

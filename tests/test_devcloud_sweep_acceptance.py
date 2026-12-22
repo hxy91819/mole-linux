@@ -197,6 +197,20 @@ def sandbox(tmp_path_factory):
     (work / 'elsewhere').mkdir()
     (t['main'] / '.git' / 'worktrees' / 'foreign-registration' / 'gitdir').write_text(
         str(work / 'elsewhere' / '.git') + '\n')
+    # A merged clone another clone borrows objects from (alternates): deleting it would break the borrower.
+    t['lender'] = clone('lender')
+    t['borrower'] = work / 'borrower'
+    git(root, 'clone', '-q', '--shared', str(t['lender']), str(t['borrower']))
+    git(t['borrower'], 'remote', 'set-url', 'origin', str(remote))
+    # A merged clone whose linked worktree Git lists as prunable (its record names another directory):
+    # the worktree's .git still leads into the clone.
+    t['host'] = clone('host')
+    t['host-linked'] = work / 'host-linked'
+    git(t['host'], 'worktree', 'add', '-q', '--detach', str(t['host-linked']))
+    (t['host-linked'] / 'wip.txt').write_text('unsaved\n')
+    (t['host'] / '.git' / 'worktrees' / 'host-linked' / 'gitdir').write_text(str(work / 'gone' / '.git') + '\n')
+    t['systemd'] = tmp / 'systemd-private-x-y.service-z'
+    t['systemd'].mkdir()
     (tmp / 'idle-dir').mkdir()
     (tmp / 'idle-dir/data.bin').write_bytes(b'x' * 4096)
     age(disk)
@@ -260,12 +274,14 @@ def test_round_completes_with_bb_as_one_source(sandbox):
     ('busy', 'in use: process'),
     ('recent', 'in use: modified within 14 days'),
     ('main', 'main workspace: top-level repository of '),
-    ('project-main', 'main workspace: BB project source proj_x'),
+    ('systemd', 'tmp: systemd removes it with its service'),
     ('linked-locked', 'git refused: fatal: cannot remove a locked working tree'),
     ('lonely', 'no main workspace found'),
     ('orphan', 'Git cannot read this tree'),
     ('foreign-registration', 'worktree registration names another directory'),
-    ('with-submodule', 'contains another Git tree'),
+    ('lender', 'another Git tree uses its objects: '),
+    ('host', 'main workspace: has linked worktrees'),
+    ('host-linked', 'worktree registration names another directory'),
 ])
 def test_kept_items_stay_with_their_reason(sandbox, key, reason):
     r = row(sandbox, key)
@@ -275,11 +291,21 @@ def test_kept_items_stay_with_their_reason(sandbox, key, reason):
 
 def test_trees_without_a_main_workspace_are_listed_for_the_owner(sandbox):
     listed = {d['path'] for d in sandbox['report']['decide']}
-    assert listed == {sandbox['canonical'](str(sandbox[k])) for k in ('lonely', 'orphan', 'foreign-registration')}
+    assert listed == {sandbox['canonical'](str(sandbox[k])) for k in ('lonely', 'orphan', 'foreign-registration',
+                                                                       'host-linked', 'lender')}
+
+
+def test_a_tree_that_needs_another_one_still_works_after_the_round(sandbox):
+    """The borrower is deleted (merged), the lender it needed stays; the kept linked tree keeps its Git data."""
+    assert not sandbox['borrower'].exists() and row(sandbox, 'borrower')['result'] == 'removed'
+    for key in ('lender', 'host-linked'):
+        assert subprocess.run(['git', 'status', '--porcelain'], cwd=sandbox[key], capture_output=True).returncode == 0
 
 
 @pytest.mark.parametrize('key, reason', [
     ('merged-clean', 'merged: in origin default branch'),
+    ('project-main', 'merged: in origin default branch'),  # a BB project source is a clone like any other
+    ('with-submodule', 'commits not in origin default branch'),
     ('merged-reachable', 'merged: in origin default branch'),
     ('merged-cherry', 'commits not in origin default branch'),  # a rebased copy is not the default branch's commit
     ('thread-idle', 'uncommitted changes'),
@@ -297,7 +323,7 @@ def test_unmerged_tree_is_pushed_read_back_then_deleted_and_its_secret_moved(san
     r = row(sandbox, 'unmerged')
     assert r['result'] == 'removed' and not sandbox['unmerged'].exists(), r
     assert r['branch'] == f'refs/heads/devcloud-archive/{sandbox["day"]}/unmerged'
-    assert branches(sandbox['remote'])[r['branch']] == r['sha'] and r['stored'].startswith('origin ')
+    assert branches(sandbox['remote'])[r['branch']] == r['sha'] and r['stored'] == [{'origin': str(sandbox['remote']), 'branch': r['branch']}]
     assert show(sandbox['remote'], r['sha'] + ':a.txt') == 'uncommitted edit\n'
     assert show(sandbox['remote'], r['sha'] + ':notes.txt') == 'untracked note\n'
     assert show(sandbox['remote'], r['sha'] + ':feature.txt') == 'feature\n'
@@ -312,7 +338,7 @@ def test_push_failure_goes_to_a_local_branch_of_the_main_workspace(sandbox):
     r = row(sandbox, 'push-fails')
     assert r['result'] == 'removed' and not sandbox['push-fails'].exists(), r
     assert not branches(sandbox['hostile']) and 'remote is read-only' in r['push_error']
-    assert r['stored'] == 'local ' + sandbox['canonical'](str(sandbox['main']))
+    assert r['stored'] == [{'local': sandbox['canonical'](str(sandbox['main'])), 'branch': r['branch']}]
     assert branches(sandbox['main'])[r['branch']] == r['sha']
     assert show(sandbox['main'], r['sha'] + ':b.txt') == 'unpushed\n'
 
@@ -325,20 +351,20 @@ def test_no_origin_goes_to_a_local_branch_of_the_main_workspace(sandbox):
 
 def test_vanished_origin_goes_to_a_local_branch_not_straight_to_deletion(sandbox):
     r = row(sandbox, 'stale-origin')
-    assert r['result'] == 'removed' and r['stored'] == 'local ' + sandbox['canonical'](str(sandbox['main'])), r
+    assert r['result'] == 'removed' and r['stored'] == [{'local': sandbox['canonical'](str(sandbox['main'])), 'branch': r['branch']}], r
     assert branches(sandbox['main'])[r['branch']] == r['sha']
 
 
 def test_content_only_in_the_index_is_kept_in_the_archive(sandbox):
     r = row(sandbox, 'staged-only')
-    assert r['result'] == 'removed' and r['stored'].startswith('origin '), r
+    assert r['result'] == 'removed' and r['stored'] == [{'origin': str(sandbox['remote']), 'branch': r['branch']}], r
     assert show(sandbox['remote'], r['sha'] + '^2:staged.txt') == 'only in the index\n'
 
 
 def test_a_stash_with_a_secret_is_never_uploaded(sandbox):
     r = row(sandbox, 'stash-secret')
     assert r['result'] == 'removed' and 'gitleaks found secrets' in r['push_error'], r
-    assert r['stored'] == 'local ' + sandbox['canonical'](str(sandbox['main']))
+    assert r['stored'] == [{'local': sandbox['canonical'](str(sandbox['main'])), 'branch': r['branch']}]
     assert r['branch'] not in branches(sandbox['remote'])
     assert branches(sandbox['main'])[r['branch']] == r['sha']
 
@@ -352,7 +378,7 @@ def test_secrets_are_moved_before_deletion(sandbox):
     assert 'branch' not in row(sandbox, 'secret')  # merged: deleted without a branch
     # Its commit is only on another origin branch, not the default one: archived first.
     r = row(sandbox, 'secret-ignored')
-    assert r['reason'] == 'commits not in origin default branch' and r['stored'].startswith('origin ')
+    assert r['reason'] == 'commits not in origin default branch' and r['stored'] == [{'origin': str(sandbox['remote']), 'branch': r['branch']}]
     assert 'conf' not in show(sandbox['remote'], r['sha'] + ':')
     assert git(sandbox['main'], 'status', '--porcelain', '--untracked-files=all') == ''  # .local stays out of Git
 
@@ -368,18 +394,18 @@ def test_dirty_linked_worktree_is_archived_then_removed_through_git(sandbox):
 
 def test_only_branches_this_round_created_exist(sandbox):
     remote = set(branches(sandbox['remote']))
-    assert remote == {row(sandbox, k)['branch'] for k in ('unmerged', 'linked-dirty', 'thread-idle', 'staged-only',
-                                                         'secret-ignored', 'merged-cherry')}
+    [core] = row(sandbox, 'with-submodule')['subs']
+    assert show(sandbox['remote'], core['sha'] + ':wip.txt') == 'only in the submodule\n'
+    assert remote == {core['branch']} | {row(sandbox, k)['branch'] for k in (
+        'unmerged', 'linked-dirty', 'thread-idle', 'staged-only', 'secret-ignored', 'merged-cherry', 'with-submodule')}
     local = set(branches(sandbox['main']))
     assert local == {row(sandbox, k)['branch'] for k in ('push-fails', 'no-origin', 'stale-origin', 'stash-secret')}
 
 
-def test_tmp_entries_are_reported_not_deleted(sandbox):
-    idle = sandbox['tmp'] / 'idle-dir'
-    assert idle.exists()
-    listed = {entry['path'] for entry in sandbox['report']['tmp']['list']}
-    assert sandbox['canonical'](str(idle)) in listed
-    assert all(r['kind'] != 'tmp' for r in sandbox['report']['items'])
+def test_idle_tmp_entries_are_deleted(sandbox):
+    assert not (sandbox['tmp'] / 'idle-dir').exists()
+    tmp = sandbox['report']['tmp']
+    assert (tmp['items'], tmp['delete_items'], tmp['lost']) == (2, 1, [])
 
 
 def test_host_without_bb_still_runs_on_files_and_processes(tmp_path, monkeypatch):

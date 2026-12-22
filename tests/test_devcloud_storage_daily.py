@@ -204,37 +204,37 @@ def test_bb_ci_probe_reports_only_workspace_entries_older_than_48_hours(tmp_path
     assert daily.bb_ci_probe(tmp_path) == {'stale': str(old)}
 
 
-def test_daily_sweep_check_lists_trees_for_the_owner_and_tmp_size(tmp_path, monkeypatch):
+def test_daily_sweep_check_lists_the_trees_that_wait_for_the_owner(tmp_path, monkeypatch):
     stamp = (NOW - timedelta(hours=1)).astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     decide = [{'path': f'/data/system-tmp/lonely-{i}', 'bytes': (9 - i) * daily.GIB,
                'reason': 'no main workspace found (same origin or shared root commit)'} for i in range(7)]
-    listed = [{'path': f'/data/system-tmp/big-{i}', 'bytes': (9 - i) * daily.GIB, 'modified': '2026-12-01'}
-              for i in range(7)]
     monkeypatch.setattr(daily, 'STATE', tmp_path)
     monkeypatch.setattr(daily, 'immutable_script', lambda *_: tmp_path / 'devcloud_sweep_run.sh')
     task = {'show': {'execution': {'script': 'devcloud_sweep_run.sh --execute'}}}
 
-    def check(decide, listed):
+    def check(decide, complete=True):
         report = tmp_path / f'devcloud-sweep-{stamp}.json'
-        report.write_text(json.dumps({'mode': 'execute', 'started': stamp, 'complete': True, 'summary': {},
-                                      'archived': [], 'decide': decide, 'tmp': {
-                                          'items': len(listed), 'bytes': sum(r['bytes'] for r in listed),
-                                          'top': listed[:5], 'list': listed}}))
+        report.write_text(json.dumps({'mode': 'execute', 'started': stamp, 'complete': complete, 'summary': {},
+                                      **({} if complete else {'error': '/proc unreadable'}),
+                                      'archived': [], 'decide': decide, 'tmp': {'items': 9, 'lost': []}}))
         probe = daily.sweep_probe(task, NOW)
-        assert 'list' not in probe['latest']['tmp']  # the full list stays in the report file
         c = daily.Check()
         daily.check_git(c, {'git': probe}, NOW)
         return c.issues
-    issues = check(decide, listed)
+    issues = check(decide)
     [owner] = [k for k in issues if k.startswith('8:git:decide:')]
-    [tmp] = [k for k in issues if k.startswith('8:git:tmp:')]
+    assert not [k for k in issues if k.startswith('8:git:tmp:')]  # tmp is cleaned, not listed
     message = daily.render(NOW, issues)
-    for i in range(5):  # the five largest of each list, untruncated, with the report file
-        assert f'/data/system-tmp/lonely-{i}' in message and f'/data/system-tmp/big-{i}' in message
-    assert '/data/system-tmp/lonely-5' not in message and message.count(str(tmp_path / f'devcloud-sweep-{stamp}.json')) >= 2
-    assert '7 个' in issues[owner]['actual'] and '7 项' in issues[tmp]['actual']
-    # Any change to a list is a new notice: another path, a changed reason, a replaced tmp entry.
-    renamed = listed[:-1] + [{**listed[-1], 'path': '/data/system-tmp/other'}]
-    changed = check(decide[:-1] + [{**decide[-1], 'reason': 'Git cannot read this tree'}], renamed)
-    assert owner not in changed and tmp not in changed
-    assert set(check(decide, listed)) == set(issues)
+    for i in range(5):  # the five largest, untruncated, with the report file
+        assert f'/data/system-tmp/lonely-{i}' in message
+    assert '/data/system-tmp/lonely-5' not in message and str(tmp_path / f'devcloud-sweep-{stamp}.json') in message
+    assert '7 个' in issues[owner]['actual']
+    # A changed list is a new notice, the same list grown by 20 GiB is not.
+    assert owner not in check(decide[:-1] + [{**decide[-1], 'reason': 'Git cannot read this tree'}])
+    assert set(check(decide)) == set(issues)
+    grown = check([{**row, 'bytes': row['bytes'] + 20 * daily.GIB} for row in decide])
+    _, prior = daily.select_notices(issues, {})
+    assert daily.select_notices(grown, prior)[0] == {}
+    # A round that stopped part way still lists what it planned, next to the stop itself.
+    stopped = check(decide, complete=False)
+    assert owner in stopped and '8:git:incomplete' in stopped

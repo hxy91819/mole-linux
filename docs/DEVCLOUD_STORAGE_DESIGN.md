@@ -324,6 +324,8 @@ Git 仓库（clone 与 linked worktree）由 `devcloud_sweep.py` 按 owner 2026-
 | 删 worktree 可能丢唯一 `.env` | `git status` 不显示 ignored 文件 | gitleaks 认出、尚未进 Git 历史（新增、修改或被忽略）的密钥文件先复制到主工作区 `.local/devcloud-secrets/`，不进任何分支；要上传的提交里扫出密钥就只存本地分支 | storage-rules「Git 树清理」 |
 | 删 worktree 后 BB 子线程无法继续对话 | BB 子线程绑定 worktree 目录；目录删除后 resume 请求全部失败 | 线程 14 天内有活动的工作目录即在用，不删；14 天没动静的，找不到主工作区的进日报，已合并的删，其余推归档分支（推不上就存主工作区本地分支）后删 | storage-rules「Git 树清理」 |
 | 首版清理差点删错树、丢暂存内容 | 删除目标取自 gitdir 反向登记而未核对；归档用 `git add -A` 覆盖了暂存区；本地远程跟踪引用过期仍判已合并 | 删除前核对登记指回自身、内容与保存时一致；暂存区作父提交保存；已合并只认实时 origin 默认分支；容器挂载的树算在用 | [Git 树清理 Spec](DEVCLOUD_GIT_SWEEP_SPEC.md) |
+| 单棵树核对都过了，删掉它仍会弄坏另一棵被保留的树 | 主仓的 worktree 登记被标为 prunable（反向登记指向别处），可那棵 worktree 还在；另一个 clone 通过 alternates 借用它的对象库 | 主仓按磁盘上 worktree 自己的 `.git` 认；被借用对象库的 clone 不动，借用方处理掉后再判 | [Git 树清理 Spec](DEVCLOUD_GIT_SWEEP_SPEC.md) 5.2 |
+| 稀疏检出被当成几万个未提交删除 | 按内容比较用的临时 index 没有 skip-worktree 标记 | 不在磁盘上的 skip-worktree 项保留标记；稀疏范围外新写的文件用 `git add --sparse` 照样归档 | [Git 树清理 Spec](DEVCLOUD_GIT_SWEEP_SPEC.md) 5.2 |
 | Codex 沙箱写不了 `~/.cache/go-build` | 可写根不含缓存目录（只有工作区、TMPDIR、Git 目录和 thread-storage） | 为当前 Codex home 配置标准缓存路径的 `writable_roots` | 本文件 3.1；`go_cache_trim.py`；BB `runtimeWorkspaceWriteRoots` |
 | 当前 pnpm 清不到旧版本 store | v3/v10/v11 是不同格式 | 按版本用 pnpm 9/10/12；显式共同根；版本不可得跳过 | storage-rules「pnpm store 每周日 05:30 owner prune」；`pnpm_store_prune.py` |
 | `npm exec vite` 被当成包安装阻塞 | 它不是 pnpm store 写入命令 | 只拦 pnpm 写 store 子命令；npm/npx/vite/pnpm run 不拦 | `pnpm_store_prune.py`；`test_pnpm_only_store_writers_block` |
