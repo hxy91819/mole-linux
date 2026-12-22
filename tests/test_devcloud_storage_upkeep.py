@@ -1178,8 +1178,8 @@ def test_watermark_thresholds(gib, expected):
 
 
 @pytest.mark.parametrize('disk,expected', [
-    ('/', ['auto_vad6yvkpdeq', 'auto_hukidoavox0']),
-    ('/data', ['auto_1ih1erjpbqo', 'auto_hukidoavox0', 'auto_yfr5p14dvnc']),
+    ('/', ['auto_vad6yvkpdeq']),
+    ('/data', ['auto_1ih1erjpbqo', 'auto_yfr5p14dvnc']),
 ])
 def test_watermark_selects_only_low_disk_and_prints_trigger_summary(watermark_case, monkeypatch, capsys, disk, expected):
     w, calls = watermark_case
@@ -1210,16 +1210,16 @@ def test_watermark_cooldown_silent_and_expiry_retriggers(watermark_case, monkeyp
     assert w.main([]) == 0
     capsys.readouterr()
     snapshot = w.STATE.read_bytes()
-    for minutes in (15, 30, 60, 119):
+    for minutes in (15, 60, 120, 719):
         now[0] = 100000 + minutes * 60
         assert w.main([]) == 0
         assert capsys.readouterr().out == ''
         assert w.STATE.read_bytes() == snapshot
-    assert len(calls) == 1 and len(fired) == 4  # the sweep runs once for both disks
-    now[0] = 100000 + 7200
+    assert len(calls) == 1 and len(fired) == 3
+    now[0] = 100000 + 12 * 3600
     assert w.main([]) == 0
     assert capsys.readouterr().out == ''
-    assert len(calls) == 1 and len(fired) == 8
+    assert len(calls) == 1 and len(fired) == 6
     assert json.loads(w.STATE.read_text())['/data']['ts'] == now[0]
 
 
@@ -1478,11 +1478,11 @@ def test_watermark_notification_failure_preserves_cooldown(watermark_case, monke
     monkeypatch.setattr(w, 'bb', mock.Mock(side_effect=subprocess.TimeoutExpired('notification-stub', 8)))
     with pytest.raises(subprocess.TimeoutExpired):
         w.main([])
-    assert w.STATE.exists() and len(fired) == 4
+    assert w.STATE.exists() and len(fired) == 3
     capsys.readouterr()
     snapshot = w.STATE.read_bytes()
     assert w.main([]) == 0
-    assert capsys.readouterr().out == '' and len(fired) == 4
+    assert capsys.readouterr().out == '' and len(fired) == 3
     assert w.STATE.read_bytes() == snapshot and w.bb.call_count == 1
 
 

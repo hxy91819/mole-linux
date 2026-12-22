@@ -9,7 +9,7 @@ import sys
 import time
 
 GIB = 1024 ** 3
-COOLDOWN = 7200
+COOLDOWN = 12 * 3600
 NOTIFY_DROP = 20 * GIB
 RECOVERY = 160 * GIB
 UNKNOWN = 'unknown (查询失败，跳过)'
@@ -17,10 +17,10 @@ PROJECT = 'proj_8d3wrcajxn'
 # Inspection reports go to the DSH report-only thread (user 2026-12-21).
 REPORT_THREAD = 'thr_fzszc4xf2h'
 STATE = Path(os.environ.get('MOLE_WATERMARK_STATE', '/var/lib/devcloud-storage-upkeep/watermark.json'))
-# devcloud_sweep (auto_hukidoavox0) covers Git trees and tmp on both disks.
+# Git trees and tmp are left to the nightly sweep (user 2026-12-22).
 TASKS = {
-    '/data': [('docker', 'auto_1ih1erjpbqo'), ('sweep', 'auto_hukidoavox0'), ('pnpm', 'auto_yfr5p14dvnc')],
-    '/': [('go', 'auto_vad6yvkpdeq'), ('sweep', 'auto_hukidoavox0')],
+    '/data': [('docker', 'auto_1ih1erjpbqo'), ('pnpm', 'auto_yfr5p14dvnc')],
+    '/': [('go', 'auto_vad6yvkpdeq')],
 }
 
 

@@ -75,7 +75,7 @@ BB 数据与自动化形态。它不覆盖 Mole 产品自身的清理逻辑，�
 | `/data/artifacts`、`/data/backups`、`/data/bb-backups`、`/data/bb-archives` | 产物与备份 | 数据类，可能含唯一副本 | 不自动删；owner 决策 |
 | `/data/root-storage-20260912` | 2026-09-12 迁到数据盘的 13 个目录的剩余部分 | 早期系统盘只有 100 GiB 时的迁移目标 | 现存 `.acpx/sessions`、`.cursor`、`.local` 等会话/状态；不按日期清 |
 | `/data/root-migrated` | Cursor/BB 部署检查点等 | 同上 | 增长计量拆为 Cursor provider sessions 与 deployment checkpoints；Cursor SDK 会话按 14 天策略清理，BB 部署检查点按部署保留策略处理 |
-| `/data/system-tmp` | `/tmp` 的物理目录 | 数据盘承接临时写入 | 每天 06:30 按「Git 树清理」处理；见 3.5 |
+| `/data/system-tmp` | `/tmp` 的物理目录 | 数据盘承接临时写入 | 每天 03:00 按「Git 树清理」处理；见 3.5 |
 | `/data/ops`、`/data/output`、`/data/metrics`、`/data/tools` | 运维产物、任务输出、账本、不可变快照 | 运行证据与部署物 | 各自保留策略；不是通用缓存 |
 | `/data/itfs` | ITFS FUSE 缓存与运行数据 | 长期服务，承载 Codex CLI 与凭据 | 全部保留；见 storage-rules「已知来源指纹」 |
 | `/data/swapfile` | 停用的 16 GiB 数据盘 swap | 历史遗留，`swapoff` 会拖慢关机 | 待 owner 决策；当前不自动删 |
@@ -167,7 +167,7 @@ BB 数据与自动化形态。它不覆盖 Mole 产品自身的清理逻辑，�
   `q /tmp 0700 root root -`（age 列为 `-`）。原来的按文件 3 天删除曾把闲置 worktree 里
   已跟踪的文件删掉（32 个 `/tmp` worktree 中 7 个受损），遇到孤立 FIFO 还会卡死，
   导致 tmpfiles 清理停过 4 天 20 小时。
-- `/data/system-tmp` 与 `/var/tmp` 不存长期的东西：每天 06:30 的 `devcloud_sweep.py` 按顶层项删除 14 天没改动的，里面的 Git 仓库先归档；
+- `/data/system-tmp` 与 `/var/tmp` 不存长期的东西：每天 03:00 的 `devcloud_sweep.py` 按顶层项删除 14 天没改动的，里面的 Git 仓库先归档；
   不看进程，只留 `systemd-private-*`（owner 2026-12-22）。按整项判断，不会像逐文件清理那样弄坏还在改的 worktree。要长期保留的东西不要放 tmp。
 
 ### 3.3 Docker

@@ -20,7 +20,7 @@ description: 本机（Linux DevCloud）数据盘的长期存储维护：查清�
 | 类别 | 例子 | 处置 |
 |---|---|---|
 | 可重建缓存 | go-build、golangci-lint、npm `_cacache`、pnpm 各版本 store、Docker 悬空/旧标签镜像和 BuildKit、无主匿名测试 DB 卷 | Go build 与 golangci-lint 每小时只删 24 小时以上没用过的哈希普通文件（2026-11-14 owner 批准由 2 小时改为 24 小时）；npm 不自动清；pnpm 每周日 05:30 仅在无 pnpm store 写入子命令且探针完整时用 `scripts/pnpm_store_prune.py` 对 v3/v10/v11 分别用实测匹配的 pnpm 9/10/12 调 owner 命令，显式指定同一根。Docker 残留由 `scripts/docker_leftovers.py` 每小时清：2026-11-28 owner 修订为提交/版本 tag 只保留仓库最新整批及固定别名，旧批 Created >24h 且无容器引用才删；owner 保护标签保留；BuildKit 在 72h prune 外限总量 10GB，执行后超限/未测必须报警，锁忙最多重试 60 秒后明确报告跳过，完整判据见 storage-rules 的 owner 策略节 |
-| Git 树与 tmp | 两盘所有 clone / linked worktree；tmp 里 14 天没改动的顶层项 | 每天 06:30 由 `scripts/devcloud_sweep.py` 处理，规则见 storage-rules「Git 树清理」 |
+| Git 树与 tmp | 两盘所有 clone / linked worktree；tmp 里 14 天没改动的顶层项 | 每天 03:00 由 `scripts/devcloud_sweep.py` 处理，规则见 storage-rules「Git 树清理」 |
 | 数据 | 会话（`/data/codex`、`/data/bb-data`）、凭据、在用数据库、命名卷、备份与迁移副本 | 不自动删；列出大小和归属，交 owner 决定 |
 
 ## 1. 找增长源
@@ -58,7 +58,7 @@ python3 -I <本技能根>/scripts/go_cache_trim.py               # 预演；确�
 python3 -I <本技能根>/scripts/pnpm_store_prune.py             # 发现的各 store 大小；可回收量只有 prune 后才能知道
 ```
 
-- Git 树与 tmp 按 storage-rules「Git 树清理」处理。预演看报告 `summary`；提前执行用 launcher `scripts/devcloud_sweep_run.sh --execute`（与 06:30 定时相同）。
+- Git 树与 tmp 按 storage-rules「Git 树清理」处理。预演看报告 `summary`；提前执行用 launcher `scripts/devcloud_sweep_run.sh --execute`（与 03:00 定时相同）。
 - 删 worktree 之后再跑一次 `docker_leftovers.py --execute`，只清没人用的 Docker 残留。pnpm 按 storage-rules「pnpm store 每周日 05:30 owner prune」发现各根，再逐个存在版本调用 `--store-dir <共同根> store prune`；实测选择 pnpm 9→v3、10→v10、12→v11，当前版本匹配用现有 pnpm，否则通过 `npx --yes pnpm@<major>` 获取。先核 major 与显式根下的 store path 精确匹配，不可得或未知版本则跳过记原因；不能用当前 pnpm 去冒充旧格式。仅可能写 store 的 pnpm 子命令阻塞（含 ci/install-test、create/pipeline、pnpx/pnx 及别名；recursive/multi/m/pm 按内层命令判断，消费 pnpm/Node 前置选项与 `--`），npm/npx/yarn/Vite 及 pnpm run/exec/start/脚本不阻塞；`/proc` unknown 仍跳过。默认预演，执行在命令边界再查一次进程，JSONL 逐版本记录前后占用；真实 prune 失败记账并继续其余版本，最终非零。预演不能推算 pnpm 未引用对象大小，不把整个 store 大小报成可回收量。逐个目录 `du` 的合计会明显大于实际能腾出的空间，回收量以执行前后的 `df` 为准。
 - 保留下来的项都写有原因：`in use: ...` 下一轮自然处理；`report` 类（找不到主工作区、Git 读不了、登记指向别处）列进每日报告由 owner 决定。
 

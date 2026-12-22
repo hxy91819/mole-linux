@@ -10,7 +10,7 @@
 
 owner 2026-12-22 确认的流程，原文与决策见 [Git 树清理 Spec](../../../../docs/DEVCLOUD_GIT_SWEEP_SPEC.md)。tmp 按 14 天硬清；tmp 之外只治理 Git 仓库（clone 和 linked worktree，连同检出的 submodule），不是 Git 仓库的目录一律不删。
 
-执行器：`devcloud_sweep.py`（`devcloud-storage-upkeep/scripts/`），由 `devcloud_sweep_run.sh --execute` 经 systemd `devcloud-sweep.service` 运行；每天 06:30 定时（auto_hukidoavox0），水位刹车对 `/` 和 `/data` 都触发同一任务。不带 `--execute` 为预演。报告：`~/.local/state/devcloud-storage-upkeep/devcloud-sweep-<UTC>.json(l)`。
+执行器：`devcloud_sweep.py`（`devcloud-storage-upkeep/scripts/`），由 `devcloud_sweep_run.sh --execute` 经 systemd `devcloud-sweep.service` 运行；每天 03:00 定时（auto_hukidoavox0），水位刹车不触发它。不带 `--execute` 为预演。报告：`~/.local/state/devcloud-storage-upkeep/devcloud-sweep-<UTC>.json(l)`。
 
 **范围**：`/` 与 `/data` 上找到的所有 Git 仓库（含 `/data/system-tmp` 和 BB worktree 目录 `/root/.bb/plugins/environment-git-worktree/host-data/worktrees`），逐个判断；tmp 见本节末尾。其他工具的存储和数据（会话、记忆、服务、其他用户）不归这里清，整棵不进入：
 - 系统与服务：`/proc /sys /dev /run`、`/var/lib`、`/data/docker`、`/data/opencraft-cd`（只计量）
@@ -193,7 +193,7 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
 冷却避免同一波写入反复触发重扫，升到危险水位则及时重试。跳过运行中、查询结果未知和锁忙的任务，
 防止定时任务与水位同时清理同一批对象。
 
-每 15 分钟读取 `/` 与 `/data` 的 `statvfs` 可用字节；低于 150 GiB 预警、低于 50 GiB 危险。首次越线、warning→danger 升级或两小时冷却结束后照常派发。每盘仅在首次预警、danger 的每次派发、触发或运行查询失败、可用空间较上次成功通知又降低至少 20 GiB 时通知 DSH 报告线程 `thr_fzszc4xf2h`（只报告不处理，用户 2026-12-21 起替代协调线程；每日检查同此收件人）；其余 warning 派发无输出、退出 0。运行中或查询未知的任务仍跳过；恢复到 160 GiB 或以上才清除该盘状态；150 GiB 至不足 160 GiB 保留状态，不派发、不通知。派发任务：`/data` → Docker 残留 `auto_1ih1erjpbqo`、Git 树清理 `auto_hukidoavox0`、pnpm `auto_yfr5p14dvnc`；`/` → Go/Bazel 缓存 `auto_vad6yvkpdeq`、Git 树清理 `auto_hukidoavox0`（两盘同轮越线只派发一次）。派发后先保存冷却，通知成功后记可用字节；旧状态缺采样时以下次静默派发的值作为临时基线。通知失败仍非零退出。`--dry-run` 仅打印计划，不写状态、不调用 BB。有通知时 stdout 输出一行摘要，正常/冷却完全静默。每日07:00以全轮最多8并发、ionice空闲级计量，优先安排已登记的拆分子项；单根最多780秒、全轮840秒，BB超时900秒，须在07:30检查前结束。/data/docker不du，改Docker system df分类数值比较（镜像、容器、卷、构建缓存）；/data顶层未测根单列data_top_unknown。超时/失败/缺类不当0比较，历史保留30天。
+每 15 分钟读取 `/` 与 `/data` 的 `statvfs` 可用字节；低于 150 GiB 预警、低于 50 GiB 危险。首次越线、warning→danger 升级或 12 小时冷却结束后照常派发。每盘仅在首次预警、danger 的每次派发、触发或运行查询失败、可用空间较上次成功通知又降低至少 20 GiB 时通知 DSH 报告线程 `thr_fzszc4xf2h`（只报告不处理，用户 2026-12-21 起替代协调线程；每日检查同此收件人）；其余 warning 派发无输出、退出 0。运行中或查询未知的任务仍跳过；恢复到 160 GiB 或以上才清除该盘状态；150 GiB 至不足 160 GiB 保留状态，不派发、不通知。派发任务：`/data` → Docker 残留 `auto_1ih1erjpbqo`、pnpm `auto_yfr5p14dvnc`；`/` → Go/Bazel 缓存 `auto_vad6yvkpdeq`。Git 树清理只在每天凌晨跑，刹车不再触发它（用户 2026-12-22）。派发后先保存冷却，通知成功后记可用字节；旧状态缺采样时以下次静默派发的值作为临时基线。通知失败仍非零退出。`--dry-run` 仅打印计划，不写状态、不调用 BB。有通知时 stdout 输出一行摘要，正常/冷却完全静默。每日07:00以全轮最多8并发、ionice空闲级计量，优先安排已登记的拆分子项；单根最多780秒、全轮840秒，BB超时900秒，须在07:30检查前结束。/data/docker不du，改Docker system df分类数值比较（镜像、容器、卷、构建缓存）；/data顶层未测根单列data_top_unknown。超时/失败/缺类不当0比较，历史保留30天。
 
 thread-storage由一次物理du遍历拆成共享go-build、共享golangci-lint、thr_*真实目录合计（bb:threads）、非线程条目合计（bb:non-thread）；后者排除两共享Go缓存，包含共享缓存其他项与目录元数据。各项按下表登记归属。/data/bb-data、thread-storage、/data/system-tmp、/data/code与/root/.cache父根只进Top5、不重复报警；/data/code和/data/system-tmp分别计量直接子项，父根汇总不叠加嵌套指纹；失败标为partial，只加已测子项，不参与比较。独立du可能重复计入跨子项硬链接。/root/.cache仍以单次du遍历输出子项；两共享Go缓存也只观察，由每日检查第2项核≤100GiB与无超过1520分钟的哈希条目。`/root/.cache/bb-ci` 是 BB fork 本地 CI（`bb-codex-home-package/scripts/ci-docker.mjs`）的缓存，owner 每次运行自限（turbo≤4GiB、pnpm-store≤20GiB且删30天以上、workspaces删24h以上），不纳入本仓清理、不按增长告警；每日检查第6项仅在合计>30GiB或 workspaces 有超过48h的条目（owner 清理未运行）时报。unknown分项只在本次与前两次三样本有效、严格递增、累计≥3GiB时告警；缺测/缺项中断连续性，不足三样本明示insufficient_samples。已登记分项仍按单日>20GiB告警；Docker 镜像只观察体积，清理成功后的重新盘点发现仍符合旧批删除规则的标签才告警。前次无指标的新子项以0作合成基线进Top5并标baseline=new，告警只用真实历史，不把前次unknown改成0。
 

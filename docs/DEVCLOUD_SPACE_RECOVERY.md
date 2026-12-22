@@ -29,7 +29,7 @@ findmnt -T /tmp -o TARGET,SOURCE,FSTYPE,OPTIONS
 | 2 | 清理已结束测试的专属生成物，再预演 Git 树清理（第 4 节） | 规则见 storage-rules「Git 树清理」 |
 | 3 | 检查 Go、npm、pnpm、Cargo 的专属缓存 | 公共开发缓存不自动清；确需手动清理，只能在确认没有进程在用时进行（见第 6 节） |
 | 4 | 对确认重复 pack 的闲置测试 Git 库做保留对象的压缩 | 历史上曾减少约 34.6 GiB；不会凭目录名删除整个 Git 库，当前未必还有收益 |
-| 5 | 预演 Git 树清理 | 每日 06:30 任务已覆盖执行（见第 8 节）；手动多用于预演 |
+| 5 | 预演 Git 树清理 | 每日 03:00 任务已覆盖执行（见第 8 节）；手动多用于预演 |
 
 执行一个动作后马上重新 `df -h /data`，空间够用就停止扩大范围。不能保证每次都有几十 GiB 到期可回收；满 3 天或运行状态检查不通过时，保留对象，不改成 `--days 0`。
 
@@ -110,7 +110,7 @@ PY
 
 ## 4. Git 树：交给每日清理
 
-clone 与 linked worktree 由每天 06:30 的 `devcloud_sweep.py` 处理，规则见
+clone 与 linked worktree 由每天 03:00 的 `devcloud_sweep.py` 处理，规则见
 [storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)。
 紧急时先跑预演（命令见 [DEVCLOUD_AUTOMATION.md](DEVCLOUD_AUTOMATION.md) 第 1 节），看报告的 `summary`；需要提前执行时用同一 launcher
 `devcloud_sweep_run.sh --execute`，不手工删 Git 树。归档过的树按报告 `archived[].stored` 和 `archived[].branch`
@@ -189,7 +189,7 @@ git -C "${reviewed_test_repo:?}" fsck --connectivity-only --no-dangling
 
 ## 8. 通用 tmp 清理
 
-`/data/system-tmp` 与 `/var/tmp` 由每天 06:30 的 Git 树清理处理：14 天没改动的顶层项直接删，里面的 Git 仓库先归档（owner 2026-12-22）。规则见
+`/data/system-tmp` 与 `/var/tmp` 由每天 03:00 的 Git 树清理处理：14 天没改动的顶层项直接删，里面的 Git 仓库先归档（owner 2026-12-22）。规则见
 [storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)；
 预演命令见 [DEVCLOUD_AUTOMATION.md](DEVCLOUD_AUTOMATION.md) 第 1 节。
 

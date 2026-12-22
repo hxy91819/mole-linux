@@ -9,7 +9,7 @@
 
 ## 1. 现行任务
 
-水位刹车使用快照 `a1ea37f27394de6b`（上一版 `bba6e3ec55e7cd64`），增长计量使用快照 `ef96a93047b40901`：
+水位刹车使用快照 `81a25fd264d23b46`（上一版 `a1ea37f27394de6b`），增长计量使用快照 `ef96a93047b40901`：
 
 | 任务 | ID | cron（Asia/Shanghai） | 命令 | 超时 |
 |---|---|---|---|---|
@@ -18,8 +18,8 @@
 | 增长计量 | `auto_u4kos3to-di` | `0 7 * * *` | `/usr/bin/python3 -I <snap>/storage_growth_measure.py` | 900 秒 |
 
 均用 bash 启动脚本 exec 上述命令；OpenCraft 工作目录为 `/data/code/opencraft`，其余为 `/var/tmp`。水位只调用既有任务：/data 对应
-Docker（`auto_1ih1erjpbqo`）、Git 树清理（`auto_hukidoavox0`）和 pnpm（`auto_yfr5p14dvnc`），/ 对应 Go/Bazel 缓存修剪（`auto_vad6yvkpdeq`）与 Git 树清理；两盘同轮越线时 Git 树清理只派发一次。
-首次越线、warning 升到 danger 或两小时冷却结束仍照常派发。只通知该盘首次预警、
+Docker（`auto_1ih1erjpbqo`）和 pnpm（`auto_yfr5p14dvnc`），/ 对应 Go/Bazel 缓存修剪（`auto_vad6yvkpdeq`）。Git 树清理只在每天凌晨跑，刹车不触发（用户 2026-12-22）。
+首次越线、warning 升到 danger 或 12 小时冷却结束仍照常派发。只通知该盘首次预警、
 danger 的每次派发、派发或运行查询失败、或较该盘上次通知的可用空间再少至少 20 GiB。
 其余 warning 照常派发但无输出、退出 0（BB 记 skipped silent tick）；运行中、锁忙本身不触发通知。
 状态在 `/var/lib/devcloud-storage-upkeep/watermark.json`：派发后先保存冷却，通知成功后记录该盘
@@ -91,7 +91,7 @@ Docker 使用快照 `257c1f9f1f486bc3`，Go/Bazel 缓存修剪使用快照 `714a
 |---|---|---|---|---|---|
 | Docker 残留 | `auto_1ih1erjpbqo` | 每小时第 7 分 | `/var/tmp` | `${PY} -I <snap>/docker_leftovers.py --execute --quiet` | `skipped`，exit 0 |
 | Go/Bazel 缓存修剪 | `auto_vad6yvkpdeq` | 每小时第 37 分 | `/var/tmp` | `${PY} -I <snap>/go_cache_trim.py --execute --quiet` | Go 旧缓存与失效 Bazel output base；`skipped`，exit 0 |
-| Git 树清理 | `auto_hukidoavox0` | 每天 06:30 | `/var/tmp` | `exec /bin/bash <snap>/devcloud_sweep_run.sh --execute` | 输出启动回执；结果以报告为准（见下文） |
+| Git 树清理 | `auto_hukidoavox0` | 每天 03:00 | `/var/tmp` | `exec /bin/bash <snap>/devcloud_sweep_run.sh --execute` | 输出启动回执；结果以报告为准（见下文） |
 | 旧 tmp 独立 clone | `auto_3jiqtmzreq8` | 已停用 | `/var/tmp` | 空操作 | enabled=false |
 | pnpm store prune | `auto_yfr5p14dvnc` | 周日 05:30 | `/data/code/mole-linux` | `${PY} -I <store-snap>/pnpm_store_prune.py --execute --quiet` | `skipped`，exit 0 |
 
@@ -154,7 +154,7 @@ SDK 升级时先用隔离 SQLite 副本核对删除边界，再更新运行时�
 清理且命令没有失败时保持安静”，BB 把它记为 `skipped`；`skipped` 不是失败。
 
 每日检查 `auto_5gacevqssoe` 在每天 07:30（Asia/Shanghai）从独立不可变快照
-`caebc4401cc2c7cf`（上一版 `9ba06381ba9ee788`）运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
+`46c2960d7a71779d`（上一版 `caebc4401cc2c7cf`）运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
 先用 `--preview` 验证只读采集并回放历史证据，再更新保存脚本、读回模式、启用状态、时间、工作目录和入口。
 全符合或只剩重复异常时保持空输出；新增或明显恶化的异常合并通知 DSH 报告线程 `thr_fzszc4xf2h`（只报告、不处理；用户 2026-12-21 起替代协调线程）。原 prompt 同步脚本与 pre-commit 的 BB 检查已下线。
 
@@ -177,7 +177,7 @@ BB owner 盘点任务 `auto_ziaxnfa6kx4` 每天 05:45（Asia/Shanghai），调�
 
 盘点结束后，同一任务执行 `bb_upgrade_retention.py`（最多 75 秒内开始逐项删除）。它按修改时间留最新 BB 升级备份，按运行进程、CLI 和成功 cutover 回执留运行包与回滚包。删前核对 cwd、exe、打开文件、挂载和路径身份；无证据或仍被使用时跳过。去掉 `--execute` 同时预演此步骤；逐项路径、`du` 字节和结果在 `upgrade_retention`，日检第 9 项检查执行报告与跳过原因。
 
-Git 树清理 `auto_hukidoavox0` 每天 06:30（Asia/Shanghai），BB 超时 120000 毫秒，保存脚本为
+Git 树清理 `auto_hukidoavox0` 每天 03:00（Asia/Shanghai），BB 超时 120000 毫秒，保存脚本为
 `exec /bin/bash /data/tools/devcloud-storage-upkeep/releases/<hash>/devcloud_sweep_run.sh --execute`。
 launcher 先用 `git_tree_sweep_bb_cli.py` 解析 `BB_CLI`（BB 注入优先，缺省由运行中 bb-dev-server 推导，不用 PATH 的 bb），
 解析不到就不带 `BB_CLI`，清理照常只按文件和进程判断；再以 `systemd-run --unit=devcloud-sweep.service` 启动
@@ -223,7 +223,7 @@ BB 会话保留策略只读核对 `bb storage retention`：`archiveAfterDays=30`
 1. 各文件记 sha256 与 mode，manifest 稳定 JSON 加换行，目录名取 manifest 哈希前 16 位，文件 0444、目录 0555；
    `python3 -I <snap>/devcloud_sweep.py --help` 成功且无 pycache。
 2. 用快照跑一次预演（第 1 节命令），核对 `complete` 与 `summary`。
-3. 更新 `auto_hukidoavox0` 的保存脚本，读回 enabled、cron=`30 6 * * *`、Asia/Shanghai、timeout=120000 及脚本。
+3. 更新 `auto_hukidoavox0` 的保存脚本，读回 enabled、cron=`0 3 * * *`、Asia/Shanghai、timeout=120000 及脚本。
 4. 同时按第 3 节清理 root crontab 旧条目，并发布水位刹车与每日检查的新快照。
 
 水位快照包含 `storage_watermark_brake.py`，计量快照包含
