@@ -269,13 +269,11 @@ thread-storage由一次物理du遍历拆成共享go-build、共享golangci-lint�
   `docs/LOCAL_DATA_SEED.md`（`operations-worktree-local-seed@5e26812`）：仓库基线 `deploy/local/seed/baseline.json`
   + 应用内置配置 + 0600 私有 overlay `.local-test/seed.private.json`；`bin/dev seed:status|seed:apply`
   做空库回读验证；`bin/dev stop/destroy/gc` 精确删除本环境库，最后一个环境停止后停共享 MySQL。
-- **确定在用、不能停的容器**（用户 2026-12-22）：知识库检索（`kb-vector-qdrant` 和 `kb-vector-service.service`）、`itfs`。同日按用户选择停掉、数据保留：`opencraft-mason-vela-*`、`lighttools-*`、`lighthouse-ailab-mysql`（AI 实验室专区运营后台的本机开发库）。
+- **确定在用、不能停的容器**（用户 2026-12-22）：知识库检索（`kb-vector-qdrant` 和 `kb-vector-service.service`）、`itfs`。OpenCraft（`opencraft-mason-vela-*`）、`lighttools-*` 和 `lighthouse-ailab-mysql` 已于同日按用户决定删除，两个数据卷的压缩备份在 `/data/backups/containers-20261222`；OpenCraft 的宿主机服务和定时器也已停用，不要重新启动。
 - 机器可读登记：`/data/metrics/ai-storage-maintenance/local-data-modes.json`
   （`retained_volumes` + `project_modes`）。`auto_clean.py` / `attribute_sources.py` 必须先读它，
   **retained 优先级高于容器引用与一切启发式**。
-- **当前 retained：`lighthouse-ailab-mysql-data`**（Operations 共享主卷）。2026-09-17 状态：seed 实现已整合
-  到本地主干 `0216358`（记录 `d04cc52`，clean commit 黄金 smoke 通过 build 238663998 / deploy 238665437），
-  但 owner 明确“当前不要提前清理或扩大范围”，故**继续 retained**，解除需 owner 明示。
+- `lighthouse-ailab-mysql-data` 原为 retained，用户 2026-12-22 明示可清，已备份后删除并从登记中移除。
 - **退役登记是保护声明源**：`~/.local-test/operations-template/retired-databases.json`
   （schema `lighthouse-local-database-retirement/v1`）记录 `status: retired-read-only` 与 `delete_after`。
   `delete_after` 之前一律保护——不清理、不建议清理、不扩大范围；到期后也只由 owner 指派的自动化按精确
