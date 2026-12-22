@@ -9,7 +9,7 @@
 
 ## 1. 现行任务
 
-水位刹车使用快照 `81a25fd264d23b46`（上一版 `a1ea37f27394de6b`），增长计量使用快照 `ef96a93047b40901`：
+水位刹车使用快照 `81a25fd264d23b46`（上一版 `a1ea37f27394de6b`），增长计量使用快照 `734b8dc781744ee5`：
 
 | 任务 | ID | cron（Asia/Shanghai） | 命令 | 超时 |
 |---|---|---|---|---|
@@ -85,13 +85,14 @@ python3 -m pytest tests/test_devcloud_storage_upkeep.py -q
 维护脚本任务都属于 project `proj_8d3wrcajxn`，时区 `Asia/Shanghai`。
 它们跑的是 `/data/tools/devcloud-storage-upkeep/releases/<sha16>/` 下的不可变副本，
 不是仓库工作区。`<sha16>` 是 `manifest.json` 规范化内容 sha256 的前 16 位；
-Docker 使用快照 `257c1f9f1f486bc3`，Go/Bazel 缓存修剪使用快照 `714a8d80278f17b8`；pnpm 使用 `4f952f28a61f2c59`。
+Docker 使用快照 `b94259d7993d9d09`，旧产物使用快照 `77b0c7fdec0d9b60`，Go/Bazel 缓存修剪使用快照 `714a8d80278f17b8`；pnpm 使用 `4f952f28a61f2c59`。
 
 | 任务 | ID | 时间 | 工作目录 | 命令 | 无动作时 |
 |---|---|---|---|---|---|
 | Docker 残留 | `auto_1ih1erjpbqo` | 每小时第 7 分 | `/var/tmp` | `${PY} -I <snap>/docker_leftovers.py --execute --quiet` | `skipped`，exit 0 |
 | Go/Bazel 缓存修剪 | `auto_vad6yvkpdeq` | 每小时第 37 分 | `/var/tmp` | `${PY} -I <snap>/go_cache_trim.py --execute --quiet` | Go 旧缓存与失效 Bazel output base；`skipped`，exit 0 |
 | npm 缓存修剪 | `auto__ohu8t7rafm` | 每天 02:30 | `/var/tmp` | `/usr/bin/python3 -I <snap>/npm_cache_trim.py --execute` | 删 14 天没用过的下载内容 |
+| 旧测试产物和旧 DSH 版本 | `auto_wflhafoj6ho` | 每天 02:45 | `/var/tmp` | `/usr/bin/python3 -I <snap>/old_outputs_trim.py --execute` | 无输出，`skipped` |
 | Git 树清理 | `auto_hukidoavox0` | 每天 03:00 | `/var/tmp` | `exec /bin/bash <snap>/devcloud_sweep_run.sh --execute` | 输出启动回执；结果以报告为准（见下文） |
 | 旧 tmp 独立 clone | `auto_3jiqtmzreq8` | 已停用 | `/var/tmp` | 空操作 | enabled=false |
 | pnpm store prune | `auto_yfr5p14dvnc` | 周日 05:30 | `/data/code/mole-linux` | `${PY} -I <store-snap>/pnpm_store_prune.py --execute --quiet` | `skipped`，exit 0 |
@@ -155,7 +156,7 @@ SDK 升级时先用隔离 SQLite 副本核对删除边界，再更新运行时�
 清理且命令没有失败时保持安静”，BB 把它记为 `skipped`；`skipped` 不是失败。
 
 每日检查 `auto_5gacevqssoe` 在每天 07:30（Asia/Shanghai）从独立不可变快照
-`46c2960d7a71779d`（上一版 `caebc4401cc2c7cf`）运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
+`8866a7d7bb7e3e45`（上一版 `46c2960d7a71779d`）运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
 先用 `--preview` 验证只读采集并回放历史证据，再更新保存脚本、读回模式、启用状态、时间、工作目录和入口。
 全符合或只剩重复异常时保持空输出；新增或明显恶化的异常合并通知 DSH 报告线程 `thr_fzszc4xf2h`（只报告、不处理；用户 2026-12-21 起替代协调线程）。原 prompt 同步脚本与 pre-commit 的 BB 检查已下线。
 
@@ -163,7 +164,7 @@ SDK 升级时先用隔离 SQLite 副本核对删除边界，再更新运行时�
 `/data/bb-data/thread-storage/thr_2j6ff75sxy/upgrade-049`（cutover-backup 约 11.5 GiB）。
 它不是周期任务，删除前仍要核实版本、回滚状态和 `who-uses`。
 
-BB owner 盘点任务 `auto_ziaxnfa6kx4` 每天 05:45（Asia/Shanghai），调用独立 BB 原生存储快照 `10816108cb8ec45f` 的
+BB owner 盘点任务 `auto_ziaxnfa6kx4` 每天 05:45（Asia/Shanghai），调用独立 BB 原生存储快照 `d478b33327d3d1e5` 的
 `/usr/bin/python3 -I <native-snap>/bb_storage_maintenance.py --execute`，750 秒任务上限。
 它仅扫描唯一联网的 BB 服务端宿主，最多等 600 秒，拒读过期报告；若 retention 已启用
 “checkout 删除后清理开发数据”，直接拒绝 rescan，避免盘点隐式触发删除。策略本身不修改。
@@ -347,13 +348,13 @@ readlink -f /root/.cache/go-build /root/.cache/golangci-lint
 ### OpenCraft owner prune（2026-11-28）
 
 `auto_-vwoibpctju` 每日 06:20（Asia/Shanghai），工作目录 `/data/code/opencraft`，保存脚本先执行
-`/usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/b2bba1416f821f70/opencraft_local_runtime.py --apply`。
+`/usr/bin/python3 -I /data/tools/devcloud-storage-upkeep/releases/89af7842a031e38e/opencraft_local_runtime.py --apply`。
 owner 阶段限时 700 秒，工作台阶段限时 180 秒，各有 5 秒终止宽限，合计最多 890 秒，BB 超时仍为 900 秒。包装器调用 checkout 当前的 `npm run maintenance:local-runtime -- --apply`，
 然后运行同快照的 `opencraft_workspace_trim.mjs --apply`：自动回收工作台有生态证据、阶段和产物均闲置满 72 小时的生成目录；owner 登记的整目录产物仍按闲置满 7 天处理。其余保护见 storage-rules。两阶段分别输出耗时。工作台用一次挂载表做枚举，在删除前读回实时挂载和 Docker 引用；扫描预算 150 秒，耗尽时输出 `complete=false`、停下的位置、未完成范围和分步耗时，然后正常退出。180 秒外层限时仍作兜底。
 不冻结或重写 opencraft owner 工具；其保留契约见 `docs/operations/local-runtime-retention.md`。
-PR #670 合并后与线上 owner handoff 同步：Node 26.7.0，保留 `.runtime`、`.local/execution-separation` 和 personal-relay 下的恢复配置等 19 个精确路径（完整清单见包装器 `PROTECTED_PATHS` 与 storage-rules）。不再整棵保护 personal-relay；owner 按 current/previous 回收更旧 releases，按 `.opencraft-disposable.json` 回收已登记验收产物。凭据、工作簿/Git、审计、恢复状态、进程、容器 bind mount（含 stopped/created）及检查未知继续保留。
+PR #670 合并后与线上 owner handoff 同步：Node 26.7.0，保留 `.runtime`、`.local/execution-separation`、`.local/devcloud-secrets`（Git 树清理保存的密钥文件）和 personal-relay 下的恢复配置等 20 个精确路径（完整清单见包装器 `PROTECTED_PATHS` 与 storage-rules）。不再整棵保护 personal-relay；owner 按 current/previous 回收更旧 releases，按 `.opencraft-disposable.json` 回收已登记验收产物。凭据、工作簿/Git、审计、恢复状态、进程、容器 bind mount（含 stopped/created）及检查未知继续保留。
 
-增长计量 `auto_u4kos3to-di` 使用快照 `23265668978a1190`；`/data/code` 与 `/data/system-tmp` 的直接子项共享有界计量队列，登记指纹优先，单项 `timeout` 保留路径并将父根标为部分，不计入 unknown owner。`/data/bb-archives` 归属 devcloud 存储维护的本地 git bundle 归档。
+增长计量 `auto_u4kos3to-di` 使用快照 `734b8dc781744ee5`；`/data/code` 与 `/data/system-tmp` 的直接子项共享有界计量队列，登记指纹优先，单项 `timeout` 保留路径并将父根标为部分，不计入 unknown owner。`/data/bb-archives` 归属 devcloud 存储维护的本地 git bundle 归档。
 每日检查通过任务日志验证本轮工作台输出，规则见 [检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
 任务保存命令、enabled、cron、时区、timeout、工作目录须读回一致；人工执行不替代首次 schedule 验收。
 逐项首次清理清单、df/du、PR #286 后新增路径的生产证据只保存在本机账本及
@@ -361,5 +362,5 @@ PR #670 合并后与线上 owner handoff 同步：Node 26.7.0，保留 `.runtime
 
 此次 #670 同步将任务的 inline owner 命令替换为仓库 `scripts/opencraft_local_runtime_run.sh` 的精确副本，
 其中仅有不可变快照入口，不执行维护记录中的可变脚本路径。发布后须比较 BB 读回 `execution.script`
-与该源文件逐字一致、快照包装器与仓库逐字一致，并核 manifest 哈希、0444/0555、19 个精确保护路径、
+与该源文件逐字一致、快照包装器与仓库逐字一致，并核 manifest 哈希、0444/0555、20 个精确保护路径、
 Node 26.7.0、06:20/Asia/Shanghai、cwd 和 timeout。工作台清理和增长计量分别发布并读回。

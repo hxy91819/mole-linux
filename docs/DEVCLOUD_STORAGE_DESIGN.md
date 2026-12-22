@@ -181,6 +181,7 @@ BB 数据与自动化形态。它不覆盖 Mole 产品自身的清理逻辑，�
     `com.docker.volume.anonymous` 标签、内容是 MySQL/PostgreSQL 数据目录或空；
   - 满 24 小时的悬空镜像；
   - 旧提交/版本批次 Created >24h 且无任何容器引用的标签；保留同仓库最新整批和固定别名；
+  - 14 天没用的镜像（不看标签，回滚镜像除外）和停了 14 天的容器（数据卷留着）；
   - BuildKit：既有 `until=72h`，再用 `--max-used-space 10000000000`（旧 BuildKit 不支持时改用
     `--keep-storage 10000000000`）限总量，执行后复测，超限或未测报警；
   - `mole.protect=true` / `devcloud.protect=true` 一律保留；`retained_volumes` 优先于一切；

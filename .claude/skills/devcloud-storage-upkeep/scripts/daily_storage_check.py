@@ -36,6 +36,8 @@ TASKS = {
     'cursor': ('auto_uj15re2dgsw', 1500, 600, 1),
     'growth': ('auto_u4kos3to-di', 1500, 900, 1),
     'native': ('auto_ziaxnfa6kx4', 1500, None, 9),
+    'npm': ('auto__ohu8t7rafm', 1500, None, 1),
+    'outputs': ('auto_wflhafoj6ho', 1500, None, 1),
 }
 CACHE = ('/root/.cache/go-build', '/root/.cache/golangci-lint')
 # BB fork local CI cache; its owner (ci-docker.mjs) prunes turbo/pnpm-store/24h workspaces.
@@ -45,11 +47,14 @@ BB_CI_LIMIT = 30 * GIB
 BB_CI_STALE_MINUTES = 48 * 60
 DOCKER_ROWS = ('docker:images', 'docker:containers', 'docker:volumes', 'docker:build-cache')
 FEATURED = (*CACHE, 'bb:threads', 'bb:non-thread', '/data/code/opencraft',
-            '/data/opencraft-cd', '/data/bb-archives', '/data/code/opencraft-wt',
+            '/data/bb-archives', '/data/code/opencraft-wt',
             '/data/code/mono2/.worktrees', '/data/root-migrated/agent-state/cursor/projects',
             '/data/root-migrated/agent-state/bb-deployment-checkpoints',
             '/data/root-storage-20260912/root/.local/share/cursor-agent/versions',
             '/data/root-storage-20260912/root/.local/share/pnpm/store')
+# What scripts cannot judge waits for the owner. These the owner confirmed in use (2026-12-22).
+CONFIRMED_IN_USE = {'kb-vector-qdrant', 'itfs', 'kb-vector-service.service'}
+MODES = Path('/data/metrics/ai-storage-maintenance/local-data-modes.json')
 NAMES = {1: '定时任务', 2: 'Go/Bazel 缓存', 4: 'tmpfiles',
          5: '磁盘容量', 6: '增长计量', 8: 'Git 清理', 9: 'BB 原生存储'}
 
@@ -217,6 +222,29 @@ def growth_probe(task):
     return s
 
 
+def owner_probe(now):
+    """Volumes no container mounts, and what runs without the owner having confirmed it."""
+    retained = {row['name'] for row in read(MODES)['retained_volumes']}
+    volumes = []
+    for name in command(['docker', 'volume', 'ls', '-q', '-f', 'dangling=true']).split():
+        if name not in retained:
+            mount = command(['docker', 'volume', 'inspect', '-f', '{{.Mountpoint}}', name]).strip()
+            volumes.append({'name': name, 'bytes': int(command(['du', '-sxB1', mount]).split()[0])})
+    running = []
+    for line in command(['docker', 'ps', '--no-trunc', '--format', '{{.Names}}\t{{.CreatedAt}}']).splitlines():
+        name, created = line.split('\t')
+        if now - datetime.strptime(created[:25], '%Y-%m-%d %H:%M:%S %z') > timedelta(days=14):
+            running.append(name)  # a younger one may be a test that is still running
+    for line in command(['systemctl', 'list-units', '--type=service', '--state=running', '--no-legend',
+                         '--plain']).splitlines():
+        unit = line.split()[0]
+        path = command(['systemctl', 'show', unit, '-p', 'FragmentPath', '--value'])
+        if path.startswith('/etc/systemd/system/'):  # installed on this machine, not by the distribution
+            running.append(unit)
+    return {'volumes': sorted(volumes, key=lambda row: -row['bytes']),
+            'running': sorted(set(running) - CONFIRMED_IN_USE)}
+
+
 def collect(now):
     with ThreadPoolExecutor(max_workers=8) as pool:
         jobs = {key: pool.submit(attempt, lambda k=key, i=t[0]: task_probe(k, i)) for key, t in TASKS.items()}
@@ -229,6 +257,7 @@ def collect(now):
                                        'result': command(['systemctl', 'show', 'systemd-tmpfiles-clean.service',
                                                           '-p', 'Result', '--value'])},
                   'retention': lambda: bb_json('storage', 'retention')['policy'], 'bb-ci': bb_ci_probe,
+                  'owner': lambda: owner_probe(now),
                   'cursor_state': lambda: read(METRICS / 'cursor-sessions/latest.json'),
                   'cursor_update_state': lambda: read(Path.home() / '.local/state/agent-cli-updates/cursor.json')}
         probes.update({f'disk:{p}': lambda p=p: disk_probe(p) for p in ('/data', '/')})
@@ -292,7 +321,7 @@ def check_tasks(c, data, now):
                         f'bb automation show {task_id} --project {PROJECT} --json')
         runs = schedule(task['runs'], now)
         if not runs:
-            first_wait = (key in ('opencraft', 'cursor') and shown and shown.get('nextRunAt', 0) > now.timestamp() * 1000
+            first_wait = (shown and shown.get('nextRunAt', 0) > now.timestamp() * 1000
                           and shown.get('createdAt', 0) > (now - timedelta(days=1)).timestamp() * 1000)
             if first_wait:
                 c.notes[key] = '等待首次定时运行'
@@ -607,12 +636,32 @@ def check_git(c, data, now):
                 f'cat {latest["path"]}')
 
 
+def check_owner(c, data):
+    """Each list is one notice, repeated only when what is on it changes."""
+    probe = c.value(data, 'owner', 1, 'docker volume ls -f dangling=true; systemctl list-units')
+    if probe is None:
+        return
+    def listed(key, names, expected, actual, evidence):
+        if names:
+            digest = hashlib.sha256('\n'.join(sorted(names)).encode()).hexdigest()[:12]
+            c.issue(1, f'owner:{key}:{digest}', expected, actual, evidence)
+    volumes = probe['volumes']
+    listed('volumes', [row['name'] for row in volumes], '没有等你决定的 Docker 数据卷',
+           f'{len(volumes)} 个数据卷没有容器在用，共 {info_size(sum(row["bytes"] for row in volumes))}；最大 5 个：'
+           + '；'.join(f"{row['name']}（{info_size(row['bytes'])}）" for row in volumes[:5]),
+           'docker volume ls -f dangling=true')
+    listed('running', probe['running'], '在跑的容器和服务都由你确认过要用',
+           f'{len(probe["running"])} 个还没确认，不需要的可以停：' + '、'.join(probe['running']),
+           'docker ps; systemctl list-units --type=service --state=running')
+
+
 def assess(data, now):
     c = Check()
     for item, name, fn in ((1, 'automation', lambda: check_tasks(c, data, now)),
                            (2, 'filesystem', lambda: check_fs(c, data)),
                            (6, 'metrics', lambda: check_growth(c, data, now)),
                            (6, 'bb-ci', lambda: check_bb_ci(c, data)),
+                           (1, 'owner', lambda: check_owner(c, data)),
                            (8, 'git', lambda: check_git(c, data, now))):
         c.guarded(item, name, name, fn)
     return c
@@ -636,7 +685,8 @@ def select_notices(issues, prior):
 TASK_LABELS = {'docker': 'Docker 清理', 'git': 'Git 清理', 'growth': '增长计量',
                'cursor': 'Cursor 会话清理', 'cursor-update': 'Cursor CLI 更新',
                'opencraft': 'OpenCraft 修剪', 'pnpm': 'pnpm 清理', 'go': 'Go/Bazel 清理',
-               'brake': '水位刹车', 'native': 'BB 原生清理', 'retired': '旧 tmp clone 任务'}
+               'brake': '水位刹车', 'native': 'BB 原生清理', 'npm': 'npm 缓存修剪',
+               'outputs': '旧产物清理', 'owner': '等你决定', 'retired': '旧 tmp clone 任务'}
 FIELD_LABELS = {
     'path': '路径', 'root': '路径', 'stage': '阶段', 'report': '报告', 'invocation': '执行编号',
     'exit': '退出码', 'exitCode': '退出码', 'error': '原因', 'reason': '原因', 'status': '状态',
@@ -689,8 +739,8 @@ def notice_details(key, row):
     if name == 'git:daily-coverage':
         stages = '；'.join(notice_value(stage) for stage in actual['stages'])
         return target, f'执行编号 {actual["invocation"]}，{stages}'
-    if name.startswith('git:decide:'):
-        return target, ' '.join(str(actual).split())  # the report path and all five entries, untruncated
+    if name.startswith(('git:decide:', 'owner:')):
+        return target, ' '.join(str(actual).split())  # the whole list, untruncated
     if name.startswith('opencraft:execution:'):
         return target, notice_value(actual) + '；工作台：' + notice_value(actual.get('workspace'))
     if name in ('/data', '/') and row['item'] == 5:

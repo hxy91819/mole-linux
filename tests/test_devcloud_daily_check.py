@@ -167,6 +167,9 @@ def bb_upgrade_home(tmp_path):
         p.mkdir(parents=True)
         os.utime(p, (10, 10))
     os.utime(latest, (20, 20))
+    (latest / 'backup').mkdir()
+    (latest / 'backup/bb.db').touch()
+    os.utime(latest, (20, 20))
     (rollback / 'machine').write_text(f"#!/bin/sh\nexec '{package[1]}/bin/bb' \"$@\"\n")
     result = opt / 'cutover-20261218.1.result.json'
     result.write_text(json.dumps(dict(status='succeeded', oldDir=str(package[1]), newDir=str(package[2]),
@@ -186,10 +189,10 @@ def test_bb_upgrade_retention_keeps_latest_and_skips_exe_cwd_fd_and_mount(bb_upg
     (task / 'fd/3').symlink_to(str(other[1] / 'bb.db') + ' (deleted)')
     (proc / 'self/mountinfo').write_text(f'1 2 3:4 / {other[2]}/nested rw - ext4 disk rw\n')
     active = lambda h, opt: (packages[2], {packages[2]})
-    preview = mod.run(home, proc=proc, active=active)
+    preview = mod.run(home, proc=proc, active=active, data=home / 'data')
     assert {Path(r['path']) for r in preview['items'] if r['result'] == 'ready'} == set(other[3:])
     assert all(p.exists() for p in other)
-    actual = mod.run(home, proc=proc, active=active, execute=True)
+    actual = mod.run(home, proc=proc, active=active, execute=True, data=home / 'data')
     assert all(p.exists() for p in [*packages, latest, rollback, *other[:3]])
     assert all(not p.exists() for p in other[3:])
     assert actual['removed_bytes'] > 0
@@ -201,5 +204,36 @@ def test_bb_upgrade_retention_does_not_delete_with_unverified_rollback(bb_upgrad
     mod, home, proc, packages, latest, rollback, other, _ = bb_upgrade_home
     (rollback / 'machine').write_text(f"exec '{packages[0]}/bin/bb'\n")
     with pytest.raises(ValueError, match='rollback CLI'):
-        mod.run(home, proc=proc, active=lambda h, opt: (packages[2], {packages[2]}), execute=True)
+        mod.run(home, proc=proc, active=lambda h, opt: (packages[2], {packages[2]}), execute=True, data=home / 'data')
     assert all(p.exists() for p in other)
+
+
+def test_bb_upgrade_retention_reads_the_receipt_of_bbs_own_updater(bb_upgrade_home):
+    mod, home, proc, packages, latest, rollback, other, result = bb_upgrade_home
+    result.unlink()
+    cutover = 'fork-v0-52-0-20261218-1-1797829869277'
+    rollback.rename(rollback.with_name(f'cli-backup-{cutover}'))
+    result.with_name(f'cutover-{cutover}.result.json').write_text(
+        json.dumps({'status': 'succeeded', 'targetDir': str(packages[2])}))
+    mod.run(home, proc=proc, active=lambda h, opt: (packages[2], {packages[2]}), execute=True, data=home / 'data')
+    assert [p.exists() for p in packages] == [False, True, True]
+    assert latest.exists() and not any(p.exists() for p in other)
+
+
+def test_bb_backups_in_their_own_folders_leave_only_the_newest_with_a_database(bb_upgrade_home):
+    mod, home, proc, packages, latest, *_ = bb_upgrade_home
+    backups = home / 'data/bb-backups'
+    old = [backups / 'cutover-20261015', home / '.bb-backups/20261029-fork', home / 'bb-upgrade-20261018']
+    newest = [backups / f'bb-db-precutover-20261217{end}' for end in ('.db', '.db-wal', '.sha256')]
+    log = backups / 'cutover-c582a9fc.log'  # newer than every backup, but it is no backup
+    for path in old:
+        path.mkdir(parents=True)
+    for path in (*newest, log):
+        path.touch()
+    for age, paths in ((10, old), (30, newest), (40, [log])):
+        for path in paths:
+            os.utime(path, (age, age))
+    (home / 'project').mkdir()
+    mod.run(home, proc=proc, active=lambda h, opt: (packages[2], {packages[2]}), execute=True, data=home / 'data')
+    assert all(p.exists() for p in newest) and (home / 'project').exists()
+    assert not any(p.exists() for p in (*old, log, latest))

@@ -4,8 +4,10 @@
 Default is a dry run. ``--execute`` acts. Targets (owner policy 2026-11-04, extended 2026-11-28):
 anonymous test-database volumes older than one hour, dangling images older
 than 24 hours, unreferenced commit/version tags older than 24 hours outside the latest
-repository build batch, and BuildKit cache (72h age prune plus 10GB cap). Named
-volumes, repository newest batches and owner-protected images stay.
+repository build batch, and BuildKit cache (72h age prune plus 10GB cap). Since 2026-12-22 also
+containers stopped for 14 days (their volumes and mounted folders stay) and any image, whatever its
+tag, that was built and last used more than 14 days ago. Named volumes, rollback images and
+owner-protected images stay.
 Go, npm, and pnpm caches are not touched: those trees stay in use.
 """
 
@@ -262,8 +264,8 @@ def docker_json(kind, names):
     return out
 
 
-def container_images():
-    result = run(['docker', 'container', 'ls', '-aq', '--no-trunc'], timeout=60)
+def container_images(running=False):
+    result = run(['docker', 'container', 'ls', '-q' if running else '-aq', '--no-trunc'], timeout=60)
     if result.returncode:
         raise ValueError('container listing failed: ' + result.stderr.strip())
     images = set()
@@ -283,11 +285,13 @@ def image_created(image):
 
 
 IMAGE_RETENTION_SECONDS = 24 * 3600
+IDLE_SECONDS = 14 * 86400
+ROLLBACK_IMAGE = re.compile(r'rollback|retain|protected')
 IMAGE_FIRST_SEEN = Path.home() / '.local/state/devcloud-storage-upkeep/docker-image-first-seen.json'
 
 
-def observe_images(image_ids, *, persist, now=None):
-    """Record the first observation of each currently installed image ID."""
+def observe_images(image_ids, *, persist, now=None, used=()):
+    """When each installed image was last in use; until then, when it was first seen."""
     now = time.time() if now is None else now
     try:
         previous = json.loads(IMAGE_FIRST_SEEN.read_bytes())
@@ -296,7 +300,8 @@ def observe_images(image_ids, *, persist, now=None):
     if not isinstance(previous, dict) or any(
             type(at) not in (float, int) or not math.isfinite(at) or at < 0 for at in previous.values()):
         raise ValueError('invalid Docker image first-seen ledger')
-    observed = {image_id: min(now, previous.get(image_id, now)) for image_id in image_ids}
+    observed = {image_id: now if image_id in used else min(now, previous.get(image_id, now))
+                for image_id in image_ids}
     if persist and observed != previous:
         IMAGE_FIRST_SEEN.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode='w', dir=IMAGE_FIRST_SEEN.parent, delete=False) as output:
@@ -333,6 +338,10 @@ def registry_version_activity(tag, image, first_seen):
             return 'registry image first seen within 24 hours'
     elif time.time() - tagged_at <= IMAGE_RETENTION_SECONDS:
         return 'registry image tagged within 24 hours'
+    return recent_use(tag, image)
+
+
+def recent_use(tag, image):
     # Docker does not expose last-used on image inspect. Check recent use
     # recorded by this host's journald driver, plus daemon pull/start events.
     now = int(time.time())
@@ -366,6 +375,21 @@ def registry_version_activity(tag, image, first_seen):
     return None
 
 
+def images_in_use(tags):
+    """Images running now or used in the last day. Hourly runs turn this into a last-used time:
+    `docker run --rm` leaves no container behind."""
+    used = container_images(running=True)
+    # An answer that could not be read counts as use: it only delays removal.
+    used.update(image['Id'] for tag, image in tags.items()
+                if image['Id'] not in used and '@' not in tag and recent_use(tag, image))
+    return used
+
+
+def idle(image, last_used):
+    """Built, and last used on this host, more than 14 days ago."""
+    return time.time() - max(image_created(image), last_used.get(image['Id'], time.time())) > IDLE_SECONDS
+
+
 def owner_protected(image):
     labels = (image.get('Config') or {}).get('Labels') or {}
     return any(labels.get(key) == 'true' for key in ('mole.protect', 'devcloud.protect'))
@@ -373,6 +397,8 @@ def owner_protected(image):
 
 def image_batch(tag):
     """Commit suffixes and dotted versions identify a build batch, independent of variant."""
+    if '@' in tag:
+        return None  # a digest left behind by a moved tag
     value = tag.rsplit(':', 1)[1]
     commit = re.search(r'(?:^|[-_])([0-9a-fA-F]{7,64})$', value)
     if commit:
@@ -410,6 +436,8 @@ def tagged_inventory(image_ids=None):
         for tag in image.get('RepoTags') or []:
             if ':' in tag.rsplit('/', 1)[-1] and not tag.startswith('<none>'):
                 tags[tag] = image
+        if not image.get('RepoTags'):  # `image prune` skips an image that still has a digest
+            tags.update((digest, image) for digest in image.get('RepoDigests') or [])
     return tags
 
 
@@ -418,11 +446,13 @@ def tagged_images(args, report, quiet_notes, *, record_seen=False):
     try:
         image_ids = set()
         tags = tagged_inventory(image_ids)
-        first_seen = observe_images(image_ids, persist=args.execute or record_seen)
         if not tags:
+            observe_images(image_ids, persist=args.execute or record_seen)
             return
         try:
             references = container_images()
+            first_seen = observe_images(image_ids, persist=args.execute or record_seen,
+                                        used=images_in_use(tags))
         except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
             for tag, image in tags.items():
                 report.append({'target': tag, 'image_id': image['Id'],
@@ -432,10 +462,15 @@ def tagged_images(args, report, quiet_notes, *, record_seen=False):
         for tag, image in tags.items():
             entry = {'target': tag, 'image_id': image['Id'], 'image_size_bytes': image['Size']}
             newest = newest_batch_tags(tags, tag)
+            unused = idle(image, first_seen)
             if owner_protected(image):
                 reason = 'owner protection'
             elif image['Id'] in references:
                 reason = 'container reference'
+            elif any(map(ROLLBACK_IMAGE.search, image.get('RepoTags') or [])):
+                reason = 'rollback image'
+            elif unused:
+                reason = None
             elif image_batch(tag) is None:
                 reason = 'fixed tag'
             elif tag in newest:
@@ -451,25 +486,27 @@ def tagged_images(args, report, quiet_notes, *, record_seen=False):
                     # the repository's latest batch before removing each old member.
                     fresh_tags = tagged_inventory()
                     newest = newest_batch_tags(fresh_tags, tag)
-                    if tag not in fresh_tags or not newest:
+                    if tag not in fresh_tags or not (newest or unused):
                         raise ValueError('tag or latest batch disappeared during recheck')
-                    if tag in newest:
+                    if tag in newest and not unused:
                         entry['action'] = 'keep: latest batch'
                         report.append(entry)
                         continue
-                    current, witness = docker_json('image', [tag, newest[0]])
+                    current, *witness = docker_json('image', [tag] if unused else [tag, newest[0]])
                 except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
                     entry.update(action='keep: final image query failed', failed=True, error=str(exc))
                     report.append(entry)
                     quiet_notes.append(f'{tag}: final image query failed: {exc}')
                     continue
-                if current['Id'] != image['Id'] or tag not in (current.get('RepoTags') or []):
+                if current['Id'] != image['Id'] or tag not in [*(current.get('RepoTags') or []),
+                                                               *(current.get('RepoDigests') or [])]:
                     reason = 'tag changed'
                 elif owner_protected(current):
                     reason = 'owner protection'
                 elif time.time() - image_created(current) <= IMAGE_RETENTION_SECONDS:
                     reason = 'not older than 24 hours'
-                elif newest[0] not in (witness.get('RepoTags') or []) or image_created(witness) <= image_created(current):
+                elif witness and (newest[0] not in (witness[0].get('RepoTags') or [])
+                                  or image_created(witness[0]) <= image_created(current)):
                     reason = 'repository newer image changed'
                 else:
                     try:
@@ -481,7 +518,7 @@ def tagged_images(args, report, quiet_notes, *, record_seen=False):
                     else:
                         if current['Id'] in fresh_references:
                             reason = 'container reference'
-                        else:
+                        elif not unused:
                             reason = registry_version_activity(tag, current, first_seen)
             entry['action'] = f'keep: {reason}' if reason else 'docker image rm ' + tag
             if reason is None and args.execute:
@@ -493,6 +530,38 @@ def tagged_images(args, report, quiet_notes, *, record_seen=False):
     except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
         report.append({'target': target, 'action': 'measure failed', 'error': str(exc)})
         quiet_notes.append(f'{target}: measure failed: {exc}')
+
+
+def stopped_containers(args, report, quiet_notes):
+    """Remove containers stopped for 14 days. `rm` without -v keeps every volume."""
+    listed = run(['docker', 'container', 'ls', '-aq', '--no-trunc', '--filter', 'status=exited',
+                  '--filter', 'status=created', '--filter', 'status=dead'], timeout=60)
+    try:
+        if listed.returncode:
+            raise ValueError('container listing failed: ' + listed.stderr.strip())
+        for container in docker_json('container', listed.stdout.split()):
+            name = container['Name'].lstrip('/')
+            ended = container['State']['FinishedAt']
+            if ended.startswith('0001'):
+                ended = container['Created']  # never started
+            if time.time() - image_created({'Created': ended}) <= IDLE_SECONDS:
+                continue
+            entry = {'target': 'container ' + name, 'action': 'docker container rm ' + name}
+            report.append(entry)
+            if owner_protected(container):
+                entry['action'] = 'keep: owner protection'
+            elif any(re.fullmatch('[0-9a-f]{64}', mount.get('Name') or '') for mount in container['Mounts']):
+                # The hourly rule for unnamed database volumes would delete its data an hour later.
+                entry['action'] = 'keep: its data is in an unnamed volume'
+            elif args.execute:
+                result = docker_mutation(['docker', 'container', 'rm', container['Id']], timeout=600)
+                entry.update(rc=result.returncode, failed=result.returncode != 0, error=result.stderr.strip())
+                quiet_notes.append(f"container {name}: removed={result.returncode == 0}, stopped since {ended[:10]}, "
+                                   f"image {container['Config']['Image']}, data kept: "
+                                   + (', '.join(m.get('Name') or m['Source'] for m in container['Mounts']) or 'none'))
+    except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
+        report.append({'target': 'docker stopped containers', 'action': 'measure failed', 'error': str(exc)})
+        quiet_notes.append(f'docker stopped containers: measure failed: {exc}')
 
 
 def verify_old_images(report, quiet_notes):
@@ -526,6 +595,7 @@ def builder_cap(report, quiet_notes):
 
 
 def _docker_caps_locked(args, report, quiet_notes):
+    stopped_containers(args, report, quiet_notes)
     tagged_images(args, report, quiet_notes)
     vols = anonymous_db_volumes(args.volume_min_age_minutes * 60)
     if vols is None:

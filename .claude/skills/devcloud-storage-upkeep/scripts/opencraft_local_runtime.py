@@ -12,6 +12,7 @@ OWNER_TIMEOUT = 700  # Leave room for workbench trim inside BB's 900 seconds.
 # Owner handoff for PR #670; keep recovery/config, allow granular release pruning.
 PROTECTED_PATHS = (
     '.runtime',
+    '.local/devcloud-secrets',  # secret files devcloud_sweep.py saved before deleting a tree
     '.local/execution-separation',
     '.local/personal-relay/__pycache__',
     '.local/personal-relay/deployment',

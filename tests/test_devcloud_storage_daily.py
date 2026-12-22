@@ -238,3 +238,43 @@ def test_daily_sweep_check_lists_the_trees_that_wait_for_the_owner(tmp_path, mon
     # A round that stopped part way still lists what it planned, next to the stop itself.
     stopped = check(decide, complete=False)
     assert owner in stopped and '8:git:incomplete' in stopped
+
+
+def test_what_the_owner_must_decide_is_one_notice_until_the_list_changes():
+    def check(volumes, running):
+        c = daily.Check()
+        daily.check_owner(c, {'owner': {'volumes': volumes, 'running': running}})
+        return c.issues
+
+    volume = {'name': 'app-data', 'bytes': daily.GIB}
+    first = check([volume], ['ollama.service'])
+    assert len(first) == 2
+    text = daily.render(NOW, first)
+    assert 'app-data' in text and '1.00 GiB' in text and 'ollama.service' in text
+    assert set(check([{**volume, 'bytes': 2 * daily.GIB}], ['ollama.service'])) == set(first)
+    assert set(check([volume], ['ollama.service', 'new.service'])) != set(first)
+    assert not check([], [])
+
+
+def test_owner_probe_leaves_out_what_is_confirmed_young_or_shipped_with_the_system(tmp_path, monkeypatch):
+    modes = tmp_path / 'modes.json'
+    modes.write_text(json.dumps({'retained_volumes': [{'name': 'kept'}]}))
+    monkeypatch.setattr(daily, 'MODES', modes)
+
+    def command(args, timeout=30):
+        if args[:3] == ['docker', 'volume', 'ls']:
+            return 'kept\nsmall\nlarge\n'
+        if args[:3] == ['docker', 'volume', 'inspect']:
+            return '/v/' + args[-1]
+        if args[0] == 'du':
+            return ('9' if args[-1] == '/v/large' else '1') + '\t/v\n'
+        if args[:2] == ['docker', 'ps']:
+            return ('itfs\t2026-07-03 16:34:48 +0800 CST\nold\t2026-10-01 00:00:00 +0800 CST\n'
+                    'test-run\t2026-12-11 00:00:00 +0800 CST\n')
+        if 'list-units' in args:
+            return 'mine.service loaded\nsshd.service loaded\nkb-vector-service.service loaded\n'
+        return '/usr/lib/systemd/system/x' if args[2] == 'sshd.service' else '/etc/systemd/system/x'
+
+    monkeypatch.setattr(daily, 'command', command)
+    assert daily.owner_probe(NOW) == {'volumes': [{'name': 'large', 'bytes': 9}, {'name': 'small', 'bytes': 1}],
+                                      'running': ['mine.service', 'old']}

@@ -11,8 +11,9 @@ from pathlib import Path
 
 PACKAGE = re.compile(r'bb-fork-v[\w.-]+-linux-x64')
 BUILD = r'20\d{6}\.\d+'
-RECEIPT = re.compile(rf'cutover-({BUILD})\.result\.json')
-ROLLBACK = re.compile(rf'(?:cli-(?:backup|before)-{BUILD}|bb\.db\.pre-{BUILD}|zz-release-package\.conf\.fork-v[\w.-]+)')
+CUTOVER = rf'(?:{BUILD}|fork-v[\w-]+)'  # fork-v...: BB's own updater since 2026-12-21
+RECEIPT = re.compile(rf'cutover-({CUTOVER})\.result\.json')
+ROLLBACK = re.compile(rf'(?:cli-(?:backup|before)-{CUTOVER}|bb\.db\.pre-{BUILD}|zz-release-package\.conf\.fork-v[\w.-]+)')
 STATE = re.compile(rf'(?:{BUILD}|20\d{{6}}T\d{{6}}Z)')
 MAINT = re.compile(r'upgrade-20\d{6}(?:[-.]\d+)*')
 RELEASE = re.compile(r'(?:\.thread-search-release-[\w-]+|database-backup(?:[-.][\w.-]+)?)')
@@ -38,6 +39,19 @@ def paths_in_wrapper(path, opt):
         re.escape(str(opt)) + r'/(bb-fork-v[\w.-]+-linux-x64)/', resolved.read_text())}
 
 
+def loose_backups(home, data):
+    """Backups in folders that hold nothing else: folders, database files and archives."""
+    roots = (home / '.bb-backups', data / 'bb-backups', data / 'bb-cutover-backups')
+    return [p for root in roots for p in children(root) if not p.name.startswith('.')] + [
+        p for p in children(home) if re.fullmatch(r'bb-upgrade-20\d{6}', p.name)]
+
+
+def has_database(path):
+    if path.is_dir():
+        return any(path.glob('*.db*')) or any(path.glob('*/bb.db*'))
+    return bool(re.search(r'\.(db|tar)\b', path.name)) and path.suffix != '.sha256'
+
+
 def current_package(home, opt):
     pid = subprocess.check_output(['/usr/bin/systemctl', 'show', 'bb-dev-server.service',
                                   '-p', 'MainPID', '--value'], text=True, timeout=10).strip()
@@ -59,7 +73,7 @@ def current_package(home, opt):
     return package, launchers
 
 
-def inventory(home, active, *, whole_legacy=False):
+def inventory(home, active, *, whole_legacy=False, data=Path('/data')):
     base = home / '.local'
     opt = base / 'opt/bb'
     maint = base / 'share/bb/maintenance'
@@ -69,19 +83,20 @@ def inventory(home, active, *, whole_legacy=False):
     if not receipts:
         raise ValueError('No BB cutover receipt')
     receipt = max(receipts, key=lambda p: (stamp(p)[0], p.name))
-    data = json.loads(receipt.read_text())
-    old = Path(data['oldDir'])
-    if (data['status'] != 'succeeded' or Path(data['newDir']) != current
-            or old.parent != opt or not PACKAGE.fullmatch(old.name)
-            or old.resolve(strict=True) != old or not old.is_dir()):
-        raise ValueError('Latest BB cutover receipt does not prove the running and rollback packages')
+    record = json.loads(receipt.read_text())
     generation = RECEIPT.fullmatch(receipt.name)[1]
-    if data['cutoverId'] != generation:
+    if record.get('cutoverId', generation) != generation:
         raise ValueError('BB cutover receipt generation mismatch')
     rollback_cli = [p for p in children(rollback) if p.name in
                     (f'cli-backup-{generation}', f'cli-before-{generation}')]
-    if len(rollback_cli) != 1 or paths_in_wrapper(rollback_cli[0] / 'machine', opt) != {old}:
+    previous = paths_in_wrapper(rollback_cli[0] / 'machine', opt) if len(rollback_cli) == 1 else set()
+    if len(previous) != 1 or 'oldDir' in record and previous != {Path(record['oldDir'])}:
         raise ValueError('Current BB rollback CLI does not prove the rollback package')
+    [old] = previous
+    # BB's own updater writes targetDir and leaves the old package to the rollback CLI.
+    if (record['status'] != 'succeeded' or Path(record.get('newDir') or record['targetDir']) != current
+            or old == current or old.resolve(strict=True) != old or not old.is_dir()):
+        raise ValueError('Latest BB cutover receipt does not prove the running and rollback packages')
 
     backups = [p for root in (base / 'state/bb-cutover', base / 'state/bb-upgrades')
                for p in children(root) if STATE.fullmatch(p.name)]
@@ -93,15 +108,21 @@ def inventory(home, active, *, whole_legacy=False):
         backups += [p for p in children(legacy) if re.fullmatch(r'20\d{6}-\d{4}(?:-r\d+)?', p.name)]
     backups += [p for p in children(opt) if RELEASE.fullmatch(p.name)]
     backups = [p for p in backups if stat.S_ISDIR(stamp(p)[3])]
-    if not backups:
+    backups += loose_backups(home, data)
+    # Only something that holds the database can be the one backup to keep.
+    whole = [p for p in backups if has_database(p)]
+    if not whole:
         raise ValueError('No BB upgrade data backup found')
-    latest = max(backups, key=lambda p: (stamp(p)[0], str(p)))
+    latest = max(whole, key=lambda p: (stamp(p)[0], str(p)))
     cutoff = stamp(receipt)[0]
     if stamp(latest)[0] >= cutoff:
         raise ValueError('Latest BB backup is newer than the completed cutover')
     packages = [p for p in children(opt) if PACKAGE.fullmatch(p.name)]
     rollback_artifacts = [p for p in children(rollback) if ROLLBACK.fullmatch(p.name)]
-    keep = {latest, old, current, *launchers, *rollback_cli}
+    # A database file's -wal, -shm and checksum belong to it.
+    same = [p for p in backups if p.parent == latest.parent and latest.is_file()
+            and p.name.split('.')[0] == latest.name.split('.')[0]]
+    keep = {latest, *same, old, current, *launchers, *rollback_cli}
     candidates = set(backups + packages + rollback_artifacts) - keep
     return keep, candidates, cutoff
 
@@ -124,10 +145,11 @@ def references(path, proc):
     return None
 
 
-def run(home=Path('/root'), *, execute=False, active=current_package, proc=Path('/proc'), only=None):
+def run(home=Path('/root'), *, execute=False, active=current_package, proc=Path('/proc'), only=None,
+        data=Path('/data')):
     whole_legacy = only is not None
     deadline = time.monotonic() + (600 if whole_legacy else 75)
-    keep, candidates, cutoff = inventory(home, active, whole_legacy=whole_legacy)
+    keep, candidates, cutoff = inventory(home, active, whole_legacy=whole_legacy, data=data)
     if only is not None:
         candidates &= only
     report = {'mode': 'execute' if execute else 'preview',
@@ -154,7 +176,7 @@ def run(home=Path('/root'), *, execute=False, active=current_package, proc=Path(
                    .is_relative_to(path) for m in mounts):
                 raise ValueError('Contains a mount')
             if execute:
-                now_keep, now_candidates, now_cutoff = inventory(home, active, whole_legacy=whole_legacy)
+                now_keep, now_candidates, now_cutoff = inventory(home, active, whole_legacy=whole_legacy, data=data)
                 if (now_keep != keep or now_cutoff != cutoff or path not in now_candidates
                         or stamp(path) != before or path.resolve(strict=True) != path):
                     raise ValueError('BB references or candidate changed during review')

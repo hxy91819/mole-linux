@@ -19,8 +19,9 @@ description: 本机（Linux DevCloud）数据盘的长期存储维护：查清�
 
 | 类别 | 例子 | 处置 |
 |---|---|---|
-| 可重建缓存 | go-build、golangci-lint、npm `_cacache`、pnpm 各版本 store、Docker 悬空/旧标签镜像和 BuildKit、无主匿名测试 DB 卷 | Go build 与 golangci-lint 每小时只删 24 小时以上没用过的哈希普通文件（2026-11-14 owner 批准由 2 小时改为 24 小时）；npm 不自动清；pnpm 每周日 05:30 仅在无 pnpm store 写入子命令且探针完整时用 `scripts/pnpm_store_prune.py` 对 v3/v10/v11 分别用实测匹配的 pnpm 9/10/12 调 owner 命令，显式指定同一根。Docker 残留由 `scripts/docker_leftovers.py` 每小时清：2026-11-28 owner 修订为提交/版本 tag 只保留仓库最新整批及固定别名，旧批 Created >24h 且无容器引用才删；owner 保护标签保留；BuildKit 在 72h prune 外限总量 10GB，执行后超限/未测必须报警，锁忙最多重试 60 秒后明确报告跳过，完整判据见 storage-rules 的 owner 策略节 |
+| 可重建缓存 | go-build、golangci-lint、npm `_cacache`、pnpm 各版本 store、Docker 悬空/旧标签镜像和 BuildKit、无主匿名测试 DB 卷 | Go build 与 golangci-lint 每小时只删 24 小时以上没用过的哈希普通文件（2026-11-14 owner 批准由 2 小时改为 24 小时）；npm 每天 02:30 清 14 天没用过的下载内容；pnpm 每周日 05:30 仅在无 pnpm store 写入子命令且探针完整时用 `scripts/pnpm_store_prune.py` 对 v3/v10/v11 分别用实测匹配的 pnpm 9/10/12 调 owner 命令，显式指定同一根。Docker 残留由 `scripts/docker_leftovers.py` 每小时清：2026-11-28 owner 修订为提交/版本 tag 只保留仓库最新整批及固定别名，旧批 Created >24h 且无容器引用才删；2026-12-22 起 14 天没用的镜像不看标签都删（回滚镜像除外），停了 14 天的容器也删、数据卷留着；owner 保护标签保留；BuildKit 在 72h prune 外限总量 10GB，执行后超限/未测必须报警，锁忙最多重试 60 秒后明确报告跳过，完整判据见 storage-rules 的 owner 策略节 |
 | Git 树与 tmp | 两盘所有 clone / linked worktree；tmp 里 14 天没改动的顶层项 | 每天 03:00 由 `scripts/devcloud_sweep.py` 处理，规则见 storage-rules「Git 树清理」 |
+| 旧产物 | `/data/output`、`/opt/dsh-fork` 旧版本、BB 升级备份 | `scripts/old_outputs_trim.py` 每天 02:45、BB 原生存储任务 05:45，规则见 storage-rules |
 | 数据 | 会话（`/data/codex`、`/data/bb-data`）、凭据、在用数据库、命名卷、备份与迁移副本 | 不自动删；列出大小和归属，交 owner 决定 |
 
 ## 1. 找增长源
@@ -66,7 +67,7 @@ python3 -I <本技能根>/scripts/pnpm_store_prune.py             # 发现的各
 
 ### OpenCraft owner 本地运行目录
 
-每天 06:20 调用本技能 `scripts/opencraft_local_runtime.py --apply`，在 `/data/code/opencraft` 执行 owner 的 `npm run maintenance:local-runtime -- --apply`。人工先运行不带 `--apply` 的预演。PR #670 后允许 owner 按 current/previous 和已登记验收产物细粒度回收；19 个精确保护路径与恢复契约见 storage-rules 的「OpenCraft checkout 本地运行目录」，不恢复 personal-relay 整棵保护。定时入口为仓库 `scripts/opencraft_local_runtime_run.sh`，发布后读回与源文件逐字比较；只修改本仓调度，不直接改 opencraft。
+每天 06:20 调用本技能 `scripts/opencraft_local_runtime.py --apply`，在 `/data/code/opencraft` 执行 owner 的 `npm run maintenance:local-runtime -- --apply`。人工先运行不带 `--apply` 的预演。PR #670 后允许 owner 按 current/previous 和已登记验收产物细粒度回收；20 个精确保护路径与恢复契约见 storage-rules 的「OpenCraft checkout 本地运行目录」，不恢复 personal-relay 整棵保护。定时入口为仓库 `scripts/opencraft_local_runtime_run.sh`，发布后读回与源文件逐字比较；只修改本仓调度，不直接改 opencraft。
 
 ## 4. 记账
 

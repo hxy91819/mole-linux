@@ -6,6 +6,7 @@ Builds throwaway repos with a local bare remote; never touches /data/code or a r
 
 import argparse
 import contextlib
+from datetime import datetime, timezone
 import importlib.util
 import io
 import json
@@ -111,7 +112,7 @@ class DockerLeftoversTests(unittest.TestCase):
             commands.append(cmd)
             if cmd[:3] == ['docker', 'system', 'df']:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({'Type': 'Build Cache', 'Size': '9GB'}), '')
-            if cmd[:3] == ['docker', 'image', 'ls']:
+            if cmd[:3] in (['docker', 'image', 'ls'], ['docker', 'container', 'ls']):
                 return subprocess.CompletedProcess(cmd, 0, '', '')
             if cmd == ['docker', 'builder', 'prune', '--help']:
                 return subprocess.CompletedProcess(cmd, 0, '--max-used-space bytes', '')
@@ -137,7 +138,7 @@ class DockerLeftoversTests(unittest.TestCase):
             commands.append(cmd)
             if cmd[:3] == ['docker', 'system', 'df']:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({'Type': 'Build Cache', 'Size': '9GB'}), '')
-            if cmd[:3] == ['docker', 'image', 'ls']:
+            if cmd[:3] in (['docker', 'image', 'ls'], ['docker', 'container', 'ls']):
                 return subprocess.CompletedProcess(cmd, 0, '', '')
             if cmd == ['docker', 'builder', 'prune', '--help']:
                 return subprocess.CompletedProcess(cmd, 0, '--max-used-space bytes', '')
@@ -171,7 +172,7 @@ class DockerLeftoversTests(unittest.TestCase):
             commands.append(cmd)
             if cmd[:3] == ['docker', 'system', 'df']:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({'Type': 'Build Cache', 'Size': '9GB'}), '')
-            if cmd[:3] == ['docker', 'image', 'ls']:
+            if cmd[:3] in (['docker', 'image', 'ls'], ['docker', 'container', 'ls']):
                 return subprocess.CompletedProcess(cmd, 0, '', '')
             if cmd == ['docker', 'builder', 'prune', '--help']:
                 return subprocess.CompletedProcess(cmd, 0, '--max-used-space bytes', '')
@@ -203,7 +204,7 @@ class DockerLeftoversTests(unittest.TestCase):
             commands.append(cmd)
             if cmd[:3] == ['docker', 'system', 'df']:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({'Type': 'Build Cache', 'Size': '9GB'}), '')
-            if cmd[:3] == ['docker', 'image', 'ls']:
+            if cmd[:3] in (['docker', 'image', 'ls'], ['docker', 'container', 'ls']):
                 return subprocess.CompletedProcess(cmd, 0, '', '')
             if cmd == ['docker', 'builder', 'prune', '--help']:
                 return subprocess.CompletedProcess(cmd, 0, '--max-used-space bytes', '')
@@ -280,7 +281,7 @@ class DockerLeftoversTests(unittest.TestCase):
             commands.append(cmd)
             if cmd[:3] == ['docker', 'system', 'df']:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({'Type': 'Build Cache', 'Size': '9GB'}), '')
-            if cmd[:3] == ['docker', 'image', 'ls']:
+            if cmd[:3] in (['docker', 'image', 'ls'], ['docker', 'container', 'ls']):
                 return subprocess.CompletedProcess(cmd, 0, '', '')
             if cmd == ['docker', 'builder', 'prune', '--help']:
                 return subprocess.CompletedProcess(cmd, 0, '--max-used-space bytes', '')
@@ -311,7 +312,8 @@ class TaggedImagePolicyTests(unittest.TestCase):
                prune_failure=False, final_query_failure=False, fallback_failure=False,
                multiple=False, final_inspect_failure=False, images_override=None, quiet=False,
                cache_size="9GB", cache_error=False, older_witness=False, rm_keeps_tag=False,
-               registry_tag_time=None, final_tag_time=None, registry_event=None, registry_journal=False):
+               registry_tag_time=None, final_tag_time=None, registry_event=None, registry_journal=False,
+               stopped=()):
         from datetime import datetime, timezone
         old = {'Id': 'sha256:old', 'RepoTags': ['registry:5000/team/app:v1.0.0'],
                'Created': '2020-01-01T00:00:00Z', 'Size': 1234, 'Config': {'Labels': labels or {}}}
@@ -348,7 +350,9 @@ class TaggedImagePolicyTests(unittest.TestCase):
             elif cmd[:3] == ['docker', 'image', 'inspect']:
                 if final_inspect_failure and 'registry:5000/team/app:v1.0.0' in cmd:
                     return subprocess.CompletedProcess(cmd, 1, '', 'inspect denied')
-                found = [dict(i) for i in images if i['Id'] in cmd[3:] or set(i['RepoTags']) & set(cmd[3:])]
+                names = set(cmd[3:])
+                found = [dict(i) for i in images
+                         if i['Id'] in names or names & {*i['RepoTags'], *i.get('RepoDigests', [])}]
                 if 'registry:5000/team/app:v1.0.0' in cmd:
                     if retag:
                         found[0]['Id'] = 'sha256:replacement'
@@ -361,6 +365,14 @@ class TaggedImagePolicyTests(unittest.TestCase):
                 data = '{}' if registry_journal else ''
             elif cmd[:2] == ['docker', 'events']:
                 data = json.dumps(registry_event) if registry_event else ''
+            elif cmd[:3] == ['docker', 'container', 'ls'] and 'status=exited' in cmd:
+                data = '\n'.join(c['Id'] for c in stopped)
+            elif cmd[:3] == ['docker', 'container', 'ls'] and '-q' in cmd:
+                pass  # none is running
+            elif cmd[:3] == ['docker', 'container', 'rm']:
+                data = cmd[3]
+            elif stopped and cmd[:3] == ['docker', 'container', 'inspect']:
+                data = json.dumps([c for c in stopped if c['Id'] in cmd])
             elif cmd[:3] == ['docker', 'container', 'ls']:
                 queries += 1
                 rc = 1 if query_failure == 'ls' or (final_query_failure and queries > 1) else 0
@@ -466,7 +478,6 @@ class TaggedImagePolicyTests(unittest.TestCase):
         rc, out, removed, _ = self.policy()
         self.assertEqual(rc, 0, out)
         self.assertEqual(removed, [['docker', 'image', 'rm', 'registry:5000/team/app:v1.0.0']])
-        self.assertTrue(all('-aq' in c for c in _ if c[:3] == ['docker', 'container', 'ls']))
 
     def test_tagged_final_reference_rechecked(self):
         self.assert_kept('container reference', final_reference=True)
@@ -595,6 +606,55 @@ class TaggedImagePolicyTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(removed, [])
         self.assertIn('latest batch', out)
+
+
+    def test_image_unused_for_14_days_goes_whatever_its_tag(self):
+        now = time.time()
+
+        def image(name, tags, days_unused, **extra):
+            leftovers_seen['sha256:' + name] = now - days_unused * 86400
+            return {'Id': 'sha256:' + name, 'RepoTags': tags, 'Created': '2020-01-01T00:00:00Z', 'Size': 1,
+                    'Config': {'Labels': {}}, **extra}
+
+        leftovers_seen = {}
+        images = [image('fixed', ['app:latest'], 15), image('newest', ['api:v2.0.0'], 15),
+                  image('used', ['web:latest'], 13), image('rollback', ['retain/app-rollback:abcdef1'], 15),
+                  image('moved', [], 15, RepoDigests=['registry/app@sha256:' + 'a' * 64]),
+                  image('built', ['job:latest'], 15)]
+        images[-1]['Created'] = datetime.fromtimestamp(now - 86400, timezone.utc).isoformat()
+        leftovers.IMAGE_FIRST_SEEN.write_text(json.dumps(leftovers_seen))
+        rc, out, removed, _ = self.policy(images_override=images)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual({c[3] for c in removed},
+                         {'app:latest', 'api:v2.0.0', 'registry/app@sha256:' + 'a' * 64})
+        self.assertIn('keep: rollback image', out)
+
+    def test_use_without_a_remaining_container_counts_as_use(self):
+        images = [{'Id': 'sha256:ci', 'RepoTags': ['ci:latest'], 'Created': '2020-01-01T00:00:00Z', 'Size': 1,
+                   'Config': {'Labels': {}}}]
+        leftovers.IMAGE_FIRST_SEEN.write_text(json.dumps({'sha256:ci': time.time() - 20 * 86400}))
+        rc, out, removed, _ = self.policy(images_override=images, registry_journal=True)
+        self.assertEqual((rc, removed), (0, []), out)
+        self.assertGreater(json.loads(leftovers.IMAGE_FIRST_SEEN.read_text())['sha256:ci'], time.time() - 60)
+
+    def test_container_stopped_for_14_days_goes_and_its_volumes_stay(self):
+        def container(name, days, mounts=(), labels=None, never_started=False):
+            at = datetime.fromtimestamp(time.time() - days * 86400, timezone.utc).isoformat()
+            return {'Id': name, 'Name': '/' + name, 'Image': 'sha256:old', 'Created': at, 'Mounts': list(mounts),
+                    'State': {'FinishedAt': '0001-01-01T00:00:00Z' if never_started else at},
+                    'Config': {'Image': 'app', 'Labels': labels or {}}}
+
+        named = {'Type': 'volume', 'Name': 'app-data', 'Source': '/v/app-data'}
+        unnamed = {'Type': 'volume', 'Name': 'f' * 64, 'Source': '/v/f'}
+        stopped = [container('old', 15, [named]), container('recent', 13), container('created', 15, never_started=True),
+                   container('protected', 15, labels={'devcloud.protect': 'true'}), container('unnamed', 15, [unnamed])]
+        for execute, expected in ((False, []), (True, ['old', 'created'])):
+            rc, out, _, commands = self.policy(stopped=stopped, execute=execute, quiet=execute)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual([c[3:] for c in commands if c[:3] == ['docker', 'container', 'rm']],
+                             [[name] for name in expected])  # neither -f nor -v
+            self.assertFalse(any(c[:3] == ['docker', 'volume', 'rm'] for c in commands))
+        self.assertIn('data kept: app-data', out)
 
 
 def _load_go_cache_trim():
@@ -2096,7 +2156,7 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
     # of the fingerprint table, so a typo or an unmeasured layout fails here.
     listings = {
         '/data': ['code', 'bb-data', 'bb-archives', 'codex', 'itfs', '.pnpm-store', 'system-tmp',
-                  'root-migrated', 'root-storage-20260912', 'opencraft-cd'],
+                  'root-migrated', 'root-storage-20260912'],
         '/root/.bb': ['logs'],
         '/data/system-tmp': ['oc-local-smoke-fixture', 'saiens_bundle-fixture',
                              'saienscreditsystemrails_fixture', 'fast-feedback-rules-followup_fixture',
@@ -2132,7 +2192,6 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
     latest = json.loads((tmp_path / 'latest.json').read_text())
     assert latest['fingerprint_coverage'] == {'missing_exact': [], 'unmatched_globs': []}
     rows = {row['root']: row for row in latest['rows']}
-    assert rows['/data/opencraft-cd']['owner'] == 'opencraft Vela 复刻演练环境'
     assert rows['/data/bb-archives']['owner'] == 'BB 旧 checkout 备份（legacy-checkout-*）'
     assert rows['/data/code/opencraft-wt']['bytes'] == 10
     assert rows['/data/code/opencraft-wt']['owner'] == 'opencraft linked worktrees（linked/clone sweep）'
@@ -2433,7 +2492,7 @@ def test_opencraft_owner_runner_preview_apply_and_failure(tmp_path, monkeypatch)
         assert row['env']['OPENCRAFT_LOCAL_RUNTIME_ROOTS'] == f'{repo}/.local,{repo}/.runtime'
         assert row['env']['OPENCRAFT_LOCAL_RUNTIME_PROC_ROOT'] == '/proc'
         assert row['env']['OPENCRAFT_LOCAL_RUNTIME_PROTECTED_ROOTS'].split(',') == [
-            str(repo / '.runtime'), str(repo / '.local/execution-separation'),
+            str(repo / '.runtime'), str(repo / '.local/devcloud-secrets'), str(repo / '.local/execution-separation'),
             *[str(repo / '.local/personal-relay' / name) for name in [
                 '__pycache__', 'deployment', 'releases', 'reports', 'private', 'current', 'artifacts', 'backups',
                 'compose/known_hosts', 'compose/mason-env-new.json', 'compose/site.env', 'compose/compose.sh',

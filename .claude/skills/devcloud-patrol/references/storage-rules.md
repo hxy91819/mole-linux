@@ -13,7 +13,7 @@ owner 2026-12-22 确认的流程，原文与决策见 [Git 树清理 Spec](../..
 执行器：`devcloud_sweep.py`（`devcloud-storage-upkeep/scripts/`），由 `devcloud_sweep_run.sh --execute` 经 systemd `devcloud-sweep.service` 运行；每天 03:00 定时（auto_hukidoavox0），水位刹车不触发它。不带 `--execute` 为预演。报告：`~/.local/state/devcloud-storage-upkeep/devcloud-sweep-<UTC>.json(l)`。
 
 **范围**：`/` 与 `/data` 上找到的所有 Git 仓库（含 `/data/system-tmp` 和 BB worktree 目录 `/root/.bb/plugins/environment-git-worktree/host-data/worktrees`），逐个判断；tmp 见本节末尾。其他工具的存储和数据（会话、记忆、服务、其他用户）不归这里清，整棵不进入：
-- 系统与服务：`/proc /sys /dev /run`、`/var/lib`、`/data/docker`、`/data/opencraft-cd`（只计量）
+- 系统与服务：`/proc /sys /dev /run`、`/var/lib`、`/data/docker`
 - 工具插件与缓存：`/root/.cache`、`/root/.npm`、Cargo registry/git、Go module cache（`/root/go/pkg/mod`、`/data/root-dev-cache/go-pkg-mod`）、`/root/.pyenv`、`/root/.tmux`、`/root/.codebuddy`、`/root/.factory`、`/root/.agentflow`、`/root/.deepseek`、`/root/.codexl`、`/root/.codexm`、`/root/.codexb`、`/root/.codex-profiles`、`/root/.gemini`、`/root/.copilot`，以及名为 `node_modules`、`.pnpm-store`、`.venv`、`site-packages` 的目录
 - BB 自己的数据：`/root/.bb`（上面的 worktree 目录除外）、`/data/bb-data`
 - 会话与记忆：`/data/codex`
@@ -43,8 +43,8 @@ submodule 随父仓处理：从最里层开始各自按下面的规则判断、�
 
 ## BB 宿主机升级备份
 
-- 每天随 BB 原生存储任务盘点宿主机 `~/.local/state/{bb-cutover,bb-upgrades}`、`~/.local/share/bb/maintenance` 已知升级目录、`~/.local/opt/bb` 下的线程搜索发布和数据库备份。按目录修改时间只留最新一份，另留当前切换的 rollback CLI 文件；只处理已知命名的旧 rollback 项，不删 rollback 容器或其他文件。线程内的手工备份和 BB 运行数据不在规则内。
-- 程序包保留运行中 host-daemon/CLI 引用的版本，以及最新成功 cutover 回执和 rollback CLI 共同确认的回滚版本。回执缺失、版本不一致或最新备份晚于回执时，本轮不删。候选逐项确认无进程 cwd、exe、打开文件和子挂载；删前再核路径身份和版本证据。仍有引用的旧包留到后续轮次。
+- 每天随 BB 原生存储任务盘点 `/data/bb-backups`、`/data/bb-cutover-backups`、`~/.bb-backups`、`~/bb-upgrade-<日期>`（2026-12-22 补入，此前没扫，攒了 25 份），以及宿主机 `~/.local/state/{bb-cutover,bb-upgrades}`、`~/.local/share/bb/maintenance` 已知升级目录、`~/.local/opt/bb` 下的线程搜索发布和数据库备份。按修改时间只留最新一份含数据库的备份，另留当前切换的 rollback CLI 文件；只处理已知命名的旧 rollback 项，不删 rollback 容器或其他文件。线程内的手工备份和 BB 运行数据不在规则内。
+- 程序包保留运行中 host-daemon/CLI 引用的版本，以及最新成功 cutover 回执和 rollback CLI 共同确认的回滚版本；BB 自带更新器的回执只写 `targetDir`，回滚版本取自 rollback CLI。回执缺失、版本不一致或最新备份晚于回执时，本轮不删。候选逐项确认无进程 cwd、exe、打开文件和子挂载；删前再核路径身份和版本证据。仍有引用的旧包留到后续轮次。
 - 报告逐项记录原目录 `du` 字节及结果；共享区段不可重复当作释放量，系统盘净变化单独用 `df` 记录。
 
 ## 保护规则的证据
@@ -134,6 +134,11 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
   删除前复查精确 tag 指向、保护标签、24h、最新组证据和完整容器引用；未知即保留并 exit 1。
   单 tag 复查失败继续报告其他项；只用 `docker image rm <repo:tag>`，不加 force。
   `image_size_bytes` 含共享层，不作为独占可回收量。
+- **镜像 14 天没用就清，不看标签**（用户 2026-12-22）：构建超过 14 天、最近 14 天没用过、没有任何容器（含已停的）引用的镜像都删，包括 latest、最新批次和只剩 digest 的无标签镜像。名称带 `rollback`、`retain`、`protected` 的回滚镜像和保护标签照留。上一条的 24 小时批次规则继续管 14 天以内的镜像。
+  “用过”由每小时一轮的台账 `docker-image-first-seen.json` 记录：正在运行，或 24 小时内有日志、拉取、启动证据，就记为当时在用；`docker run --rm` 不留容器，只能这样知道。没有记录时从首次见到算起。
+- **停了 14 天的容器就删**（用户 2026-12-22）：exited、created、dead 状态满 14 天执行 `docker container rm`，不加 `-f`、`-v`，数据卷和挂载目录都留着。保护标签的留着；数据放在无名卷里的也留着，因为无名数据库卷没有容器后 1 小时就会被上面的规则清掉。
+- **旧测试和发布产物、旧 DSH 版本**（用户 2026-12-22）：`old_outputs_trim.py` 每天 02:45 跑。`/data/output` 顶层项 30 天没有文件改动，且没有进程、服务、定时脚本、容器在用就删；里面有 Git 仓库的先等「Git 树清理」归档。`/opt/dsh-fork` 只留 `dsh` 命令指向的当前版和上一版，比当前版新的（正在安装）不动。
+- **脚本判断不了的交给用户**（用户 2026-12-22）：没有容器在用的数据卷，以及还没确认要用的常驻容器（建了超过 14 天）和本机自装服务，由每日检查各列一条，名单变了才再发。确认要用的写进 `daily_storage_check.py` 的 `CONFIRMED_IN_USE`。
 - **BuildKit 10GB 总量上限（2026-11-14 批准，2026-11-28 补成效检查）**：保留
   `docker builder prune -f --filter until=72h`，另跑不带年龄过滤的总量 prune。
   先查 `docker builder prune --help`，优先 `--max-used-space 10000000000`，其次 `--keep-storage 10000000000`。
@@ -176,7 +181,7 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
   仅使用本地 Cursor SDK 删除对应 checkpoint、run、event 和索引条目，同步移除该会话的 ACP 锁和 run receipt。
   ACP JSONL 与 BB 历史保留；已过期的原生会话和 checkpoint 无法再恢复。默认预演，执行使用 `--execute`；
   首批额外绑定预演清单，定时任务按同一规则重新发现。
-- **数据类不自动删**：会话（codex、bb-data）、凭据、在用数据库、命名卷、备份与迁移副本只列给 owner 决定。 `/data/opencraft-cd` 是 OpenCraft 的 Vela 复刻环境，内含会话与演练状态，仅计量，不列为自动清理目标。
+- **数据类不自动删**：会话（codex、bb-data）、凭据、在用数据库、命名卷、备份与迁移副本只列给 owner 决定。
 - **2026-11-25 owner 批准的 BB 保留策略**：部署检查点保留当前成功部署和上一次成功部署，以版本或部署记录确认身份；旧检查点须确认无进程、配置或软链引用才可清理。目录 `~/.bb/deployment-checkpoints` 的物理路径为 `/data/root-migrated/agent-state/bb-deployment-checkpoints`，核对时也要查部署流程记录的实际检查点位置。BB 线程闲置 30 天自动归档（`archiveAfterDays=30`），`deleteAfterDays=null`、`deleteStorageOnArchive=false`，用 `bb storage retention` 核对线上策略和运行结果。
 
 执行入口：`$devcloud-storage-upkeep` 的 `scripts/devcloud_sweep.py`（规则见「Git 树清理」）、`scripts/docker_leftovers.py`、
@@ -269,7 +274,7 @@ thread-storage由一次物理du遍历拆成共享go-build、共享golangci-lint�
   `docs/LOCAL_DATA_SEED.md`（`operations-worktree-local-seed@5e26812`）：仓库基线 `deploy/local/seed/baseline.json`
   + 应用内置配置 + 0600 私有 overlay `.local-test/seed.private.json`；`bin/dev seed:status|seed:apply`
   做空库回读验证；`bin/dev stop/destroy/gc` 精确删除本环境库，最后一个环境停止后停共享 MySQL。
-- **确定在用、不能停的容器**（用户 2026-12-22）：知识库检索（`kb-vector-qdrant` 和 `kb-vector-service.service`）、`itfs`。OpenCraft（`opencraft-mason-vela-*`）、`lighttools-*` 和 `lighthouse-ailab-mysql` 已于同日按用户决定删除，两个数据卷的压缩备份在 `/data/backups/containers-20261222`；OpenCraft 的宿主机服务和定时器也已停用，不要重新启动。
+- **确定在用、不能停的容器**（用户 2026-12-22）：知识库检索（`kb-vector-qdrant` 和 `kb-vector-service.service`）、`itfs`。OpenCraft（`opencraft-mason-vela-*`）、`lighttools-*` 和 `lighthouse-ailab-mysql` 已于同日按用户决定删除，两个数据卷的压缩备份在 `/data/backups/containers-20261222`；OpenCraft 的宿主机服务和定时器也已停用，不要重新启动；它的演练环境（`/data/opencraft-cd` 和 `/var/lib` 下的演练目录）与旧发布包也已删除，单元文件备份在同一目录。
 - 机器可读登记：`/data/metrics/ai-storage-maintenance/local-data-modes.json`
   （`retained_volumes` + `project_modes`）。`auto_clean.py` / `attribute_sources.py` 必须先读它，
   **retained 优先级高于容器引用与一切启发式**。
@@ -328,7 +333,6 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
 | `/data/root-storage-20260912/root/.local/share/pnpm/store` | pnpm store (pnpm_store_prune.py) |
 | `/data/root-storage-20260912/root/.local/share/cursor-agent/versions` | agent-cli-updates 更新器 |
 | `/data/code/opencraft` | opencraft（owner maintenance:local-runtime；mole-linux 每日调度） |
-| `/data/opencraft-cd` | opencraft Vela 复刻演练环境 |
 | `/data/code/opencraft-wt` | opencraft linked worktrees（linked/clone sweep） |
 | `/data/code/opencraft-workspace` | opencraft agent 工作区暂存（闲置后清理 `.local` 可重建旧版本） |
 | `/data/code/mono2/.worktrees` | mono2 agent worktrees（linked/clone sweep） |
@@ -360,7 +364,7 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
 - owner 是 opencraft，清理方是其 `npm run maintenance:local-runtime -- --apply`；主检出的删除仍由此 owner 命令处理。工作目录固定 `/data/code/opencraft`，包装入口为 upkeep 的 `scripts/opencraft_local_runtime.py`（默认预演，`--apply` 执行），Node 26.7.0。保存任务脚本逐字使用仓库的 `opencraft_local_runtime_run.sh`，该脚本只调用不可变快照中的入口；发布时核对快照字节与仓库一致。
 - 扫描根显式固定为 checkout 的 `.local` 与 `.runtime`，进程根固定为宿主 `/proc`，不能继承测试 proc/root 覆盖。凭据、`team-credentials`/`credentials`/`private`、工作簿/Git 历史、审计记录、活进程 cwd/root/exe/maps/fd、Docker bind mount（含 stopped/created 容器）和显式保护根保留；无法完整检查进程、Docker、声明或指针时保留。删除前由 owner 重新检查声明、指针、引用与保护条件，无引用历史目录不按年龄等待。
 - PR #670 已修复显式下载/暂存的生产端。`record-core-official`/`record-core-669-official` 使用临时 artifact workspace，结束或失败即收尾；验收凭据与小型 receipt 保留。维护工具单独检查 `.local/<owner>/compose/releases`，保留 `current` 和 `previous`，旧部署无 previous 时保留最新其他 release；缺失/无效/断链指针保留全部。过期 release 仍受凭据、其他链接、进程、容器和显式根保护。工作簿只回收 direct stage 中 `.opencraft-disposable.json` 明确登记且已完成验收的可重建产物，不删除工作簿本身、Git 历史、receipt 或恢复状态。
-- 11-18 恢复契约沿用，11-28 owner 将旧 `.local/personal-relay` 整棵保护收窄为 19 个精确路径（以包装器 `PROTECTED_PATHS` 为执行清单）：`.runtime`、`.local/execution-separation`；`.local/personal-relay/` 下的 `__pycache__`、`deployment`、`releases`、`reports`、`private`、`current`、`artifacts`、`backups`；其 `compose/` 下的 `known_hosts`、`mason-env-new.json`、`site.env`、`compose.sh`、`migration-receipt.json`、`mason-smoke-expected.json`、`sync-codex-auth.py`、`compose.mason.yaml`、`migrate-mason-state.py`。外部额外保护根只追加。不得重新保护整个 personal-relay、compose 或 compose/releases，否则会阻止 owner 的细粒度回收。
+- 11-18 恢复契约沿用，11-28 owner 将旧 `.local/personal-relay` 整棵保护收窄为 20 个精确路径（以包装器 `PROTECTED_PATHS` 为执行清单）：`.runtime`、`.local/devcloud-secrets`（Git 树清理保存的密钥文件，2026-12-22 补入）、`.local/execution-separation`；`.local/personal-relay/` 下的 `__pycache__`、`deployment`、`releases`、`reports`、`private`、`current`、`artifacts`、`backups`；其 `compose/` 下的 `known_hosts`、`mason-env-new.json`、`site.env`、`compose.sh`、`migration-receipt.json`、`mason-smoke-expected.json`、`sync-codex-auth.py`、`compose.mason.yaml`、`migrate-mason-state.py`。外部额外保护根只追加。不得重新保护整个 personal-relay、compose 或 compose/releases，否则会阻止 owner 的细粒度回收。
 - 每天 06:20 执行 owner apply，900 秒 BB 任务超时、owner 命令限时 700 秒、工作台扫描预算 150 秒，达限保留已完成的结果并报告未扫描余项；180 秒外层限时及 5 秒终止宽限继续兜底。枚举复用只读挂载表，删除前重新核对挂载与 Docker 引用。结果由 BB 保存 stdout/stderr/exit，owner 删除记录在 `.local/maintenance/local-runtime-retention.jsonl`。首次预演和执行已在 owner #670 维护记录中完成；后续按上述规则自动执行，不修改 opencraft 源码或绕过 owner 工具递归删除。
 - **独立 agent 工作台** `/data/code/opencraft-workspace/.local` 不在上述 owner 命令的扫描根内。
   06:20 任务随后运行 `opencraft_workspace_trim.mjs`，按目录形态发现生成目录（如有包锁的依赖、
