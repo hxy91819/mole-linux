@@ -76,10 +76,15 @@ GIT_LOCAL_ENV = ('GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG', 'GIT_CONFIG_P
                  'GIT_INTERNAL_SUPER_PREFIX', 'GIT_SHALLOW_FILE', 'GIT_COMMON_DIR')
 
 
+# A partial clone fetches what it lacks on its own, and Git then tidies the tree, which looks like use.
+NO_GC = {'GIT_CONFIG_COUNT': '2', 'GIT_CONFIG_KEY_0': 'gc.auto', 'GIT_CONFIG_VALUE_0': '0',
+         'GIT_CONFIG_KEY_1': 'maintenance.auto', 'GIT_CONFIG_VALUE_1': 'false'}
+
+
 def run(args, cwd=None, check=True, timeout=600, env=None, input=None):
     base = {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV}
     result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout, input=input,
-                            env=dict(base, GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0', LC_ALL='C', **(env or {})))
+                            env=dict(base, GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0', LC_ALL='C', **NO_GC, **(env or {})))
     if check and result.returncode:
         raise subprocess.CalledProcessError(result.returncode, args, result.stdout, result.stderr)
     return result
@@ -730,7 +735,7 @@ def origin_default(path):
         else:
             sha = value
     if sha:
-        git(path, '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'fetch', '-q', '--no-tags',
+        git(path, 'fetch', '-q', '--no-tags',
             '--no-write-fetch-head', '--refmap=', 'origin', ref or 'HEAD', check=False, timeout=600)
     return sha, bool(ref and ref.startswith('refs/heads/'))
 
@@ -1024,7 +1029,8 @@ def upload_findings(path, sha):
     Whole histories are not scanned: a gigabyte of diff takes gitleaks tens of gigabytes of memory."""
     there = {line.split('\t')[0] for line in
              git(path, 'ls-remote', '--heads', '--tags', 'origin', timeout=120).stdout.splitlines()}
-    known = git(path, 'cat-file', '--batch-check=%(objectname) %(objecttype)', input='\n'.join(there) + '\n').stdout
+    known = git(path, 'cat-file', '--batch-check=%(objectname) %(objecttype)', input='\n'.join(there) + '\n',
+                env={'GIT_NO_LAZY_FETCH': '1'}).stdout  # else a partial clone fetches them one by one
     have = [line.split()[0] for line in known.splitlines() if line.endswith((' commit', ' tag'))]
     revs = git(path, 'rev-list', '--boundary', '--stdin', input='\n'.join([sha, *('^' + tip for tip in have)]) + '\n')
     listed = revs.stdout.split()
@@ -1034,7 +1040,8 @@ def upload_findings(path, sha):
     edge = [rev[1:] for rev in listed if rev.startswith('-')]
     # Merge commits (stashes, the archive commit) are read against their first parent; what another parent
     # brings is on origin or read as a commit of its own.
-    return gitleaks('--source', path, '--log-opts', ' '.join(['--diff-merges=first-parent', sha, *(['--not', *edge] if edge else [])]))
+    return gitleaks('--source', path, '--log-opts', ' '.join(['--diff-merges=first-parent', sha, *(['--not', *edge] if edge else [])]),
+                    timeout=600)  # a partial clone may wait on origin for thousands of files
 
 
 ARCHIVE_REFS = 'refs/heads/devcloud-archive/*'
@@ -1068,7 +1075,7 @@ def remote_refs(path, url, pattern):
 # Answers that will not change by trying again tomorrow. Anything else (network, timeout, server error) may.
 REFUSED = re.compile(r'permission (to .* )?denied|denied to|authentication failed|returned error: 40[134]'
                      r'|could not read (username|password)|repository .*not found|remote rejected'
-                     r'|does not appear to be a git repository', re.I)
+                     r'|does not appear to be a git repository|not our ref', re.I)
 NO_MAIN_FOR_SECRETS = 'no main workspace found for its secrets'
 
 
@@ -1201,7 +1208,7 @@ def store(item, state, day):
                     why = item['push_error'] = said(exc)
     except subprocess.SubprocessError as exc:
         why = said(exc)
-        if not REFUSED.search(getattr(exc, 'stderr', None) or ''):
+        if not REFUSED.search(why):
             item['push_error'] = why
             raise Keep('push failed, next round tries again: ' + why) from exc
     item['push_error'] = why

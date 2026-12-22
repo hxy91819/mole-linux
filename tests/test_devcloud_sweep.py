@@ -831,6 +831,52 @@ def test_upload_scan_leaves_out_what_any_branch_of_origin_holds(m, tmp_path):
     assert {f['File'] for f in m.upload_findings(str(work), git(work, 'rev-parse', 'HEAD'))} == {'new.txt'}
 
 
+def partial_clone(tmp_path):
+    """A blob:none clone whose origin has moved on: many branches, none of them here."""
+    work, origin = repo(tmp_path)
+    git(origin, 'config', 'uploadpack.allowFilter', 'true')
+    git(origin, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+    part = tmp_path / 'part'
+    git(tmp_path, 'clone', '-q', '--filter=blob:none', 'file://' + str(origin), str(part))
+    git(work, 'checkout', '-q', '-b', 'later')
+    git(work, 'commit', '-q', '--allow-empty', '-m', 'later')
+    git(work, 'push', '-q', 'origin', 'later')
+    return part, git(work, 'rev-parse', 'HEAD')
+
+
+def test_upload_scan_does_not_fetch_origin_s_branches_into_a_partial_clone(m, tmp_path):
+    part, later = partial_clone(tmp_path)
+    (part / 'new.txt').write_text('GITHUB_TOKEN=' + token() + '\n')
+    git(part, 'add', 'new.txt')
+    git(part, 'commit', '-qm', 'local')
+    assert {f['File'] for f in m.upload_findings(str(part), git(part, 'rev-parse', 'HEAD'))} == {'new.txt'}
+    gone = subprocess.run(['git', '-C', str(part), 'cat-file', '-e', later], env=dict(os.environ, GIT_NO_LAZY_FETCH='1'),
+                          capture_output=True)
+    assert gone.returncode
+
+
+def test_git_started_by_the_sweep_never_tidies_a_tree(m, tmp_path):
+    work, _ = repo(tmp_path)
+    git(work, 'config', 'gc.auto', '1')
+    assert m.git(str(work), 'config', 'gc.auto').stdout.strip() == '0'
+    assert m.git(str(work), 'config', 'maintenance.auto').stdout.strip() == 'false'
+
+
+def test_a_partial_clone_whose_origin_lost_objects_goes_to_the_main_workspace(m, tmp_path, monkeypatch):
+    work, _, main = with_main(tmp_path)
+    (work / 'a.txt').write_text('edited\n')
+    state = state_of(m, work)
+    item = {'path': str(work), 'kind': 'clone', 'main': m.canonical(str(main)), 'stored': [],
+            'sha': m.archive_commit(str(work), state)}
+
+    def lost(path, sha):
+        raise subprocess.SubprocessError('gitleaks failed: ERR [git] fatal: remote error: upload-pack: not our ref ' + sha)
+    monkeypatch.setattr(m, 'upload_findings', lost)
+    m.store(item, state, '20261222')
+    assert item['stored'] == [{'local': m.canonical(str(main)), 'branch': item['branch']}]
+    assert git(main, 'rev-parse', item['branch']) == item['sha']
+
+
 # --- archive branches -------------------------------------------------------
 
 def test_push_reuses_a_branch_with_the_same_sha_and_avoids_name_clashes(m, tmp_path):
