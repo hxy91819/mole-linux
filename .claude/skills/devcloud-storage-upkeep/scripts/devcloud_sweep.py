@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Clean up idle Git trees and tmp. The confirmed flowchart: docs/DEVCLOUD_GIT_SWEEP_SPEC.md.
 
-tmp (/tmp, /var/tmp), one top-level item at a time:
-  systemd-private-*, or anything in it changed within 14 days                  -> keep
-  otherwise archive the Git trees in it that can be archived, then delete the item
-Everywhere else only Git trees, each with its checked-out submodules:
-  in use within 14 days (file change, a process inside, or an active thread)   -> keep
-  main workspace (/data/code/<name>, or a linked tree on disk belongs to it)   -> keep
-  no main workspace, or another tree borrows its objects                       -> keep, report for the owner
-  files gitleaks reports that are not in Git history -> copy to <main>/.local/devcloud-secrets/<day>/<dir>/
-  in origin's default branch (checked live) -> delete
-  otherwise commit everything to devcloud-archive/<day>/<dir> and push it to origin;
-  no origin, the push fails or gitleaks finds secrets in what would be uploaded
-  -> the same branch goes to the main workspace instead; then delete.
+One rule, for what nobody used for 14 days (in tmp: no file change; elsewhere also no process inside and no
+active thread):
+  not Git                                   -> delete in tmp (/tmp, /var/tmp), leave alone elsewhere
+  Git, in origin's default branch (checked live) -> delete
+  Git, anything else -> commit everything to devcloud-archive/<day>/<dir>, then delete once it is stored in
+    origin, else (no permission) the owner's GitHub fork,
+    else (no remote, or gitleaks finds secrets in it) a branch of the main workspace,
+    else in tmp delete anyway, elsewhere keep and report for the owner.
+    A failure that may pass (network, full disk) keeps it for the next round.
+Submodules are saved first, innermost first. Files gitleaks reports that are not in Git history are copied to
+<main>/.local/devcloud-secrets/<day>/<dir>/. Main workspaces (/data/code/<name>, or a linked tree on disk
+belongs to it) stay; a repository other trees need stays as long as they do.
 Preview by default; --execute acts. Threads (BB today) are only one source of evidence: a missing or
 partial list never stops the round.
 """
@@ -54,6 +54,7 @@ SKIP_NAMES = ['node_modules', '.pnpm-store', '.venv', 'site-packages']
 SECRETS_DIR = '.local/devcloud-secrets'
 STATE = Path('/root/.local/state/devcloud-storage-upkeep')
 BB_PAGE = 500
+FORK_WAIT = 12  # times 5 s
 TOP = 20
 
 
@@ -76,7 +77,7 @@ GIT_LOCAL_ENV = ('GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG', 'GIT_CONFIG_P
 def run(args, cwd=None, check=True, timeout=600, env=None, input=None):
     base = {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV}
     result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout, input=input,
-                            env=dict(base, GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0', **(env or {})))
+                            env=dict(base, GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0', LC_ALL='C', **(env or {})))
     if check and result.returncode:
         raise subprocess.CalledProcessError(result.returncode, args, result.stdout, result.stderr)
     return result
@@ -538,6 +539,20 @@ def registration(path, gitdir, common):
     return None
 
 
+def local_origin(path, origin):
+    """The directory a local origin names (absolute, or relative to the tree), or None for a remote one."""
+    local = origin.removeprefix('file://')
+    # Not scheme:// and not scp-style host:path.
+    return None if re.match(r'^[a-z][a-z0-9+.-]*://|^[^/]+:', local) else canonical(os.path.join(path, local))
+
+
+def usable_origin(path):
+    """origin's URL; one in tmp is no place to keep anything, so it counts as none."""
+    probe = git(path, 'remote', 'get-url', 'origin', check=False)
+    origin = probe.stdout.strip() if probe.returncode == 0 else None
+    return None if origin and tmp_item(local_origin(path, origin) or '') else origin
+
+
 def git_state(path):
     """None when Git cannot use this tree (broken .git or lost gitdir). Secrets come from scan_secrets()."""
     probe = git(path, 'rev-parse', '--absolute-git-dir', check=False)
@@ -555,7 +570,6 @@ def git_state(path):
     # A clone's local branches and stashes are its own; a linked tree's live on in its main repository.
     stashes = git(path, 'stash', 'list', '--format=%H').stdout.split() if clone else []
     refs = git(path, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').stdout.splitlines() if clone else []
-    origin = git(path, 'remote', 'get-url', 'origin', check=False)
     listing = git(path, 'worktree', 'list', '--porcelain').stdout.split('\n\n')
     # Other worktrees registered on a clone and still present (prunable ones are gone already).
     linked = sum(1 for entry in listing[1:] if entry.strip() and '\nprunable' not in entry) if clone else 0
@@ -566,7 +580,7 @@ def git_state(path):
             'branches': sorted({line.rsplit(' ', 1)[1] for line in refs}),
             'index': index_tree(path, gitdir), 'main': canonical(main) if main else None,
             'registered': None if clone else registration(path, gitdir, common),
-            'origin': origin.stdout.strip() if origin.returncode == 0 else None}
+            'origin': usable_origin(path)}
 
 
 def fingerprint(path, state):
@@ -626,9 +640,9 @@ def needs(trees):
     return [(directory, path) for directory, path in out if not inside(directory, path)]
 
 
-def needed_by(root, needed):
-    """A tree outside root that needs something inside it, or None."""
-    return next((tree for directory, tree in needed if inside(directory, root) and not inside(tree, root)), None)
+def needers(root, needed):
+    """The trees outside root that need something inside it."""
+    return sorted({tree for directory, tree in needed if inside(directory, root) and not inside(tree, root)})
 
 
 def main_workspaces(trees):
@@ -682,10 +696,9 @@ class Destinations:
             return None
         candidates = []
         if state['origin']:
-            local = state['origin'].removeprefix('file://')
-            # A path, absolute or relative to the tree (not scheme:// and not scp-style host:path).
-            if not re.match(r'^[a-z][a-z0-9+.-]*://|^[^/]+:', local) and os.path.isdir(os.path.join(path, local)):
-                owner = main_of(os.path.normpath(os.path.join(path, local)))  # cloned on this host: its main workspace
+            local = local_origin(path, state['origin'])
+            if local and os.path.isdir(local):
+                owner = main_of(local)  # cloned on this host: its main workspace
                 candidates = [owner] if owner in self.mains else []
             if not candidates:
                 candidates = self.origins.get(normal_url(state['origin']), [])
@@ -748,7 +761,7 @@ def merged(path, state):
 
 def decide(row, state, destinations):
     """('delete'|'archive'|'report'|'keep', reason) for one idle tree; sets row['main'] and secrets.
-    A submodule may go without a main workspace while it needs none."""
+    A main workspace is only needed for secrets, and for an archive that has no remote to go to."""
     if state is None:
         return 'report', UNREADABLE
     if row['kind'] == 'linked' and not state['registered']:
@@ -758,8 +771,6 @@ def decide(row, state, destinations):
     main = (state['main'] or state['common']) if row['kind'] == 'linked' else None
     if main is None or tmp_item(main):  # nothing is stored in tmp
         main = destinations.find(row['path'], state)
-    if main is None and row['kind'] != 'submodule':
-        return 'report', 'no main workspace found (same origin or shared root commit)'
     row['main'] = main
     if state['index'] is None:
         return 'report', UNWRITABLE_INDEX
@@ -767,8 +778,10 @@ def decide(row, state, destinations):
     if state['secrets']:
         row['secrets'] = len(state['secrets'])
     ok, why = merged(row['path'], state)
-    if main is None and (state['secrets'] or not (ok or state['origin'])):
-        return 'report', 'no main workspace found for its secrets or local branch'
+    if main is None and not (ok or state['origin']):
+        return 'report', 'no remote and no main workspace'
+    if main is None and state['secrets'] and not row.get('tmp'):
+        return 'report', NO_MAIN_FOR_SECRETS
     return ('delete', 'merged: ' + why) if ok else ('archive', why)
 
 
@@ -819,8 +832,8 @@ def plan(trees, evidence, processes, now):
                 row.update(action='keep', reason='main workspace: ' + mains[path])
             elif any(trees[t] != 'submodule' for t in inner):
                 row.update(action='keep', reason='contains another Git tree')
-            elif needed_by(path, needed):
-                row.update(action='report', reason='another Git tree uses its objects: ' + needed_by(path, needed))
+            elif needers(path, needed):
+                row.update(action='report', reason='another Git tree uses its objects: ' + needers(path, needed)[0])
             else:
                 judge(row, destinations)
                 if inner and row['action'] in ('delete', 'archive'):
@@ -866,7 +879,7 @@ def mounted_inside(path):
 
 def plan_tmp(trees, needed, destinations, now):
     """tmp holds nothing long-term: an item unchanged for 14 days goes, in use or not. Git trees in it
-    that can be archived are archived first; 'lost' marks the ones that cannot."""
+    that can be archived are archived first; 'lost' marks what cannot."""
     rows = []
     for path in tmp_items():
         row = {'path': path, 'kind': 'tmp', 'bytes': 0}
@@ -881,19 +894,46 @@ def plan_tmp(trees, needed, destinations, now):
                 row.update(action='keep', reason='tmp: modified within 14 days')
             elif mounted_inside(path):
                 row.update(action='report', reason='tmp: a file system is mounted at ' + mounted_inside(path))
-            elif needed_by(path, needed):
-                row.update(action='report', reason='tmp: a Git tree outside needs it: ' + needed_by(path, needed))
             else:
                 row.update(action='delete', reason='tmp: unchanged for 14 days')
-                for tree in innermost_first(t for t in trees if inside(t, path)):
-                    item = {'path': tree, 'kind': trees[tree], 'tmp': True}
-                    judge(item, destinations)
-                    if item['action'] not in ('delete', 'archive'):
-                        item['lost'] = item['reason']
-                    row.setdefault('subs', []).append(item)
+                if needers(path, needed):
+                    row['needers'] = needers(path, needed)
         except (OSError, subprocess.SubprocessError) as exc:
             row.update(action='keep', reason=redact(f'unreadable: {exc}'))
+    rows = needers_first(rows)
+    for row in rows:
+        if row['action'] == 'delete':
+            row['subs'] = [judge_in_tmp(tree, trees[tree], destinations)
+                           for tree in innermost_first(t for t in trees if inside(t, row['path']))]
     return rows
+
+
+def needers_first(rows):
+    """Order tmp items so that a repository goes after the trees that need it; one that a tree which
+    stays needs is reported instead."""
+    due = {row['path']: row for row in rows if row['action'] == 'delete'}
+    while True:
+        held = [(row, tree) for row in due.values() for tree in row.get('needers', []) if tmp_item(tree) not in due]
+        if not held:
+            break
+        for row, tree in held:
+            row.update(action='report', reason='tmp: a Git tree that stays needs it: ' + tree)
+            due.pop(row['path'], None)
+
+    def depth(path, above=()):
+        items = {tmp_item(tree) for tree in due[path].get('needers', [])} - {path, *above}
+        return 1 + max((depth(item, (*above, path)) for item in items), default=0)
+    return sorted(rows, key=lambda row: depth(row['path']) if row['path'] in due else 0)
+
+
+def judge_in_tmp(tree, kind, destinations):
+    item = {'path': tree, 'kind': kind, 'tmp': True}
+    judge(item, destinations)
+    if item['action'] not in ('delete', 'archive'):
+        item['lost'] = item['reason']
+    elif item.get('secrets') and item['main'] is None:
+        item['secrets_lost'] = NO_MAIN_FOR_SECRETS
+    return item
 
 
 def tmp_report(rows):
@@ -904,7 +944,8 @@ def tmp_report(rows):
             'delete_items': len(gone), 'delete_bytes': sum(row['bytes'] for row in gone),
             'top': [{k: row.get(k) for k in ('path', 'bytes', 'modified')}
                     for row in sorted(gone, key=lambda row: -row['bytes'])[:TOP]],
-            'lost': [{'path': item['path'], 'reason': item['lost']} for row in gone for item in parts(row) if 'lost' in item]}
+            'lost': [{'path': item['path'], 'reason': item[key]} for row in gone for item in parts(row)
+                     for key in ('lost', 'secrets_lost') if key in item]}
 
 
 def in_use(path, evidence, processes, latest, now):
@@ -1013,14 +1054,47 @@ def remote_refs(path, url, pattern):
     return {ref: sha for sha, ref in (line.split('\t', 1) for line in lines)}
 
 
-def push_archive(path, sha, day, stored):
-    """Push sha as devcloud-archive/<day>/<dir> to every push URL of origin (one per line: a URL may hold
-    spaces), skipping a URL that holds it already, and read it back from each. Each URL that holds it is
-    appended to stored as it is confirmed, so a later failure still reports it. Pushing to the URLs (not
-    to the remote name) leaves the tree's own refs untouched. Returns the branch."""
-    urls = [url for url in git(path, 'remote', 'get-url', '--push', '--all', 'origin').stdout.split('\n') if url]
-    if not urls:
-        raise subprocess.SubprocessError('origin has no push URL')
+# Answers that will not change by trying again tomorrow. Anything else (network, timeout, server error) may.
+REFUSED = re.compile(r'permission (to .* )?denied|denied to|authentication failed|returned error: 40[134]'
+                     r'|could not read (username|password)|repository .*not found|remote rejected'
+                     r'|does not appear to be a git repository', re.I)
+NO_MAIN_FOR_SECRETS = 'no main workspace found for its secrets'
+
+
+def said(exc):
+    return redact(' '.join((getattr(exc, 'stderr', '') or str(exc)).split()))[:300]
+
+
+def push_urls(path):
+    """Every push URL of origin, one per line: a URL may hold spaces."""
+    return [url for url in git(path, 'remote', 'get-url', '--push', '--all', 'origin').stdout.split('\n') if url]
+
+
+def fork_urls(path, origin):
+    """The owner's fork of a GitHub origin, made when there is none ([] where that is not possible).
+    GitHub answers with the existing fork; a new one takes a moment to be ready."""
+    match = re.search(r'github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$', origin)
+    if not match:
+        return []
+    out = run(['gh', 'api', '-X', 'POST', f'repos/{match[1]}/{match[2]}/forks', '-F', 'default_branch_only=true'],
+              check=False, timeout=120)
+    if out.returncode:
+        if re.search(r'HTTP 4(03|04|22)', out.stderr) and 'rate limit' not in out.stderr:
+            return []
+        raise Keep('forking failed, next round tries again: ' + out.stderr.strip()[:200])
+    url = json.loads(out.stdout)['clone_url' if origin.startswith('http') else 'ssh_url']
+    for _ in range(FORK_WAIT):
+        if git(path, 'ls-remote', url, 'HEAD', check=False, timeout=120).stdout.strip():
+            return [url]
+        time.sleep(5)
+    raise Keep('the new fork is not ready, next round tries again: ' + url)
+
+
+def push_archive(path, sha, day, urls, stored, place='origin'):
+    """Push sha as devcloud-archive/<day>/<dir> to every URL, skipping one that holds it already, and read
+    it back from each. Each URL that holds it is appended to stored as it is confirmed, so a later failure
+    still reports it. Pushing to URLs (not to the remote name) leaves the tree's own refs untouched.
+    Returns the branch."""
     held = [remote_refs(path, url, ARCHIVE_REFS) for url in urls]
     name = branch_name(path, day, held, sha)
     for url, refs in zip(urls, held):
@@ -1028,7 +1102,7 @@ def push_archive(path, sha, day, stored):
             git(path, 'push', '--no-verify', '-q', url, f'{sha}:{name}', timeout=900)
         if remote_refs(path, url, name).get(name) != sha:
             raise Keep('pushed archive branch does not read back the same SHA')
-        stored.append({'origin': redact(url), 'branch': name})
+        stored.append({place: redact(url), 'branch': name})
     return name
 
 
@@ -1036,7 +1110,7 @@ def local_archive(row, state, sha, day):
     """Store sha as devcloud-archive/<day>/<dir> in the main workspace; return (branch, where) once read back."""
     target = row['main']
     if target is None:
-        raise Report('it cannot be pushed and has no main workspace for a local branch')
+        raise Report('no remote takes it and it has no main workspace')
     shared = row['kind'] == 'linked' and common_dir(target) == canonical(state['common'])  # its objects are there already
     listing = git(target, 'for-each-ref', '--format=%(refname)\t%(objectname)', 'refs/heads/devcloud-archive').stdout
     existing = dict(line.split('\t') for line in listing.splitlines())
@@ -1076,13 +1150,41 @@ def usable(item):
     return state
 
 
+def store(item, state, day):
+    """Put the archive where it can go: origin, the owner's fork, or a branch of the main workspace."""
+    path, sha, stored = item['path'], item['sha'], item['stored']
+    why = 'no remote'
+    try:
+        if state['origin'] and upload_findings(path, sha, state['remote_default']):
+            why = 'gitleaks found secrets in the commits to upload'
+        elif state['origin']:
+            for place, urls in (('origin', push_urls), ('fork', lambda path: fork_urls(path, state['origin']))):
+                try:
+                    found = urls(path)
+                    if found:
+                        item['branch'] = push_archive(path, sha, day, found, stored, place)
+                        return
+                except subprocess.CalledProcessError as exc:
+                    if not REFUSED.search(exc.stderr or ''):
+                        raise
+                    why = item['push_error'] = said(exc)
+    except subprocess.SubprocessError as exc:
+        item['push_error'] = said(exc)
+        raise Keep('push failed, next round tries again: ' + item['push_error']) from exc
+    item['push_error'] = why
+    item['branch'], where = local_archive(item, state, sha, day)
+    stored.append({'local': where, 'branch': item['branch']})
+
+
 def save(item, day):
     """Save one tree (secrets, then the archive when it is not merged) and return its state, whose
     'print' remove() compares."""
     state = usable(item)
     scan_secrets(item['path'], state)
     if state['secrets'] and item['main'] is None:
-        raise Report('no main workspace found for its secrets')
+        if not item.get('tmp'):
+            raise Report(NO_MAIN_FOR_SECRETS)
+        item['secrets_lost'] = NO_MAIN_FOR_SECRETS
     ok, why = merged(item['path'], state)
     if item.get('tmp'):
         item.update(action='delete' if ok else 'archive', reason=('merged: ' if ok else '') + why)
@@ -1092,21 +1194,17 @@ def save(item, day):
     if own(item) == 'delete' and not state['staged'] == state['work'] == state['head_tree']:
         raise Keep('state changed after plan: content beyond HEAD')
     state['print'] = fingerprint(item['path'], state)  # what is saved below; checked again before deleting
-    if state['secrets']:
+    if state['secrets'] and item['main'] is not None:
         item['secrets_saved'] = save_secrets(item, state, day)
     if own(item) == 'archive':
         item['sha'] = archive_commit(item['path'], state)
-        item['stored'] = []  # each place that holds the archive ({'origin'|'local': where, 'branch'}), as confirmed
+        item['stored'] = []  # each place that holds the archive ({'origin'|'fork'|'local': where, 'branch'})
         try:
-            if not state['origin']:
-                raise subprocess.SubprocessError('no origin')
-            if upload_findings(item['path'], item['sha'], state['remote_default']):
-                raise Keep('gitleaks found secrets in the commits to upload')
-            item['branch'] = push_archive(item['path'], item['sha'], day, item['stored'])
-        except (subprocess.SubprocessError, Keep) as exc:
-            item['push_error'] = redact(' '.join((getattr(exc, 'stderr', '') or str(exc)).split()))[:300]
-            item['branch'], where = local_archive(item, state, item['sha'], day)
-            item['stored'].append({'local': where, 'branch': item['branch']})
+            store(item, state, day)
+        except Report as exc:
+            if not item.get('tmp'):
+                raise
+            item['lost'] = str(exc)  # tmp: nowhere to keep it, so it goes
     return state
 
 
@@ -1114,7 +1212,7 @@ def check_unchanged(item, saved):
     state = usable(item)
     state['secrets'] = saved['secrets']
     contents(item['path'], state)
-    if fingerprint(item['path'], state) != saved['print'] or (saved['secrets'] and not secrets_saved(item, saved)):
+    if fingerprint(item['path'], state) != saved['print'] or (item.get('secrets_saved') and not secrets_saved(item, saved)):
         raise Keep('changed after it was saved')
     return state
 
@@ -1171,6 +1269,9 @@ def execute(rows, trees, day, log):
             if row['kind'] == 'tmp':
                 if time.time() - tmp_activity(row['path'], trees)[0] < IDLE:
                     raise Keep('tmp: modified within 14 days')
+                staying = [tree for tree in row.get('needers', []) if os.path.lexists(os.path.join(tree, '.git'))]
+                if staying:  # it was due too, but stayed
+                    raise Report('tmp: a Git tree that stays needs it: ' + staying[0])
             else:
                 reason = recheck(row, trees, evidence)
                 if reason:
@@ -1230,7 +1331,7 @@ def destinations(rows):
     for row in rows:
         for item in parts(row):
             if item.get('stored'):
-                target = ', '.join('local branch in ' + place['local'] if 'local' in place else destination(place['origin'])
+                target = ', '.join('local branch in ' + place['local'] if 'local' in place else destination(place.get('origin') or place['fork'])
                                    for place in item['stored'])
             elif own(item) == 'archive' and row['action'] in ('delete', 'archive') and row.get('result') is None:
                 target = destination(item['origin']) if item.get('origin') else 'local branch in ' + item['main']

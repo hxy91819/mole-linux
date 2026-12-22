@@ -276,7 +276,7 @@ def test_round_completes_with_bb_as_one_source(sandbox):
     ('main', 'main workspace: top-level repository of '),
     ('systemd', 'tmp: systemd removes it with its service'),
     ('linked-locked', 'git refused: fatal: cannot remove a locked working tree'),
-    ('lonely', 'no main workspace found'),
+    ('lonely', 'no remote and no main workspace'),
     ('orphan', 'Git cannot read this tree'),
     ('foreign-registration', 'worktree registration names another directory'),
     ('lender', 'another Git tree uses its objects: '),
@@ -289,7 +289,7 @@ def test_kept_items_stay_with_their_reason(sandbox, key, reason):
     assert r.get('result', r['action']) in ('keep', 'kept', 'report') and r['reason'].startswith(reason), r
 
 
-def test_trees_without_a_main_workspace_are_listed_for_the_owner(sandbox):
+def test_trees_that_cannot_be_stored_or_read_are_listed_for_the_owner(sandbox):
     listed = {d['path'] for d in sandbox['report']['decide']}
     assert listed == {sandbox['canonical'](str(sandbox[k])) for k in ('lonely', 'orphan', 'foreign-registration',
                                                                        'host-linked', 'lender')}

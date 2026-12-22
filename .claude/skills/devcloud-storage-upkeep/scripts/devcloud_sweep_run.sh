@@ -17,8 +17,9 @@ bb_env=()
 if BB_CLI="$(/usr/bin/python3 -I "$sweep_dir/git_tree_sweep_bb_cli.py" 2>/dev/null)" && [[ -n "$BB_CLI" ]]; then
     bb_env=(--setenv="BB_CLI=${BB_CLI}")
 fi
+# HOME: gh and Git's credentials live there, and systemd does not set it for a system unit.
 systemd-run --unit="$sweep_unit" --collect --service-type=exec \
     --property=WorkingDirectory=/ --property=RuntimeMaxSec=10800 \
-    --setenv="PATH=${PATH}" ${bb_env[@]+"${bb_env[@]}"} \
+    --setenv="HOME=${HOME:-/root}" --setenv="PATH=${PATH}" ${bb_env[@]+"${bb_env[@]}"} \
     /usr/bin/python3 -I "$sweep_dir/devcloud_sweep.py" "$@"
 echo "devcloud sweep launched; report: /root/.local/state/devcloud-storage-upkeep/devcloud-sweep-*.json"

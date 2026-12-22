@@ -181,7 +181,7 @@ Git 树清理 `auto_hukidoavox0` 每天 06:30（Asia/Shanghai），BB 超时 120
 `exec /bin/bash /data/tools/devcloud-storage-upkeep/releases/<hash>/devcloud_sweep_run.sh --execute`。
 launcher 先用 `git_tree_sweep_bb_cli.py` 解析 `BB_CLI`（BB 注入优先，缺省由运行中 bb-dev-server 推导，不用 PATH 的 bb），
 解析不到就不带 `BB_CLI`，清理照常只按文件和进程判断；再以 `systemd-run --unit=devcloud-sweep.service` 启动
-`/usr/bin/python3 -I devcloud_sweep.py --execute`（`WorkingDirectory=/`、`RuntimeMaxSec=10800`）；单元仍在运行时本次跳过。
+`/usr/bin/python3 -I devcloud_sweep.py --execute`（`WorkingDirectory=/`、`RuntimeMaxSec=10800`，带 `HOME` 和 `PATH`：`gh` 和 Git 的 HTTPS 凭据要用 `HOME`，systemd 默认不设）；单元仍在运行时本次跳过。
 BB 的 succeeded 只表示已启动。密钥认定用 PATH 上的 `gitleaks`（本机 `/usr/local/bin/gitleaks` 8.18.2，与官方发布包一致）；
 找不到时整轮中止、不删任何东西。
 规则见 [storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)，
@@ -189,13 +189,13 @@ BB 的 succeeded 只表示已启动。密钥认定用 PATH 上的 `gitleaks`（�
 
 报告写 `~/.local/state/devcloud-storage-upkeep/devcloud-sweep-<UTC>.json`：`mode`、`complete`、`error`、
 `bb`（线程证据状态：complete/partial/unavailable，只作辅助）、`summary`（按结果、动作和原因分桶的数量与字节）、
-`archive_destinations`（未合并树的去向：预演按计划，执行按实际存放位置，存下后又保留的树也算；origin 主机/仓库，或主工作区本地分支；URL 去掉凭据）、
-`archived`（路径、存放位置、分支、SHA、推送失败原因）、`decide`（等 owner 决定的：找不到主工作区、被别的仓库借用对象、submodule 存不下、Git 读不了等）、
+`archive_destinations`（未合并树的去向：预演按计划，执行按实际存放位置，存下后又保留的树也算；origin 或 fork 的主机/仓库，或主工作区本地分支；预演不试推，没权限的仍显示 origin；URL 去掉凭据）、
+`archived`（路径、存放位置、分支、SHA、推送失败原因）、`decide`（等 owner 决定的：没有远程也没有主工作区、有密钥却没有主工作区、被别的仓库借用对象、submodule 存不下、Git 读不了等）、
 `tmp`（顶层项数和总量、删除的项数和大小、最大 20 项 `top`、没有归档就删的 Git 仓库 `lost`；预演时为计划值）、两盘前后可用字节；
 执行时同名 `.jsonl` 逐项记录结果（含 `secrets_saved` 密钥副本目录）。退出码 3 表示本轮中止（`/proc` 或发现读不全、没有 gitleaks）：计划阶段中止时没有删除任何东西；
 执行中途中止时从出错处起不再删除，之前已处理的项仍在报告 `items` 里；当前这棵已存下的归档分支、密钥副本照记，树保留；其余标 `not run`。
 恢复：已合并删除的树内容就在 origin 默认分支，重新 clone 即可（空仓没有内容）；归档后删除的树从 `devcloud-archive/<北京日期>/<目录名>` 分支恢复，
-位置见报告 `archived[].stored`（列表，每项是 `{"origin": 推送地址}` 或 `{"local": 主工作区}`，带该处的 `branch`）。除 HEAD 外没有要另存的时，
+位置见报告 `archived[].stored`（列表，每项是 `{"origin": 推送地址}`、`{"fork": fork 地址}` 或 `{"local": 主工作区}`，带该处的 `branch`）。除 HEAD 外没有要另存的时，
 分支就指向原 HEAD 本身；否则它是一个归档提交：树是当时的工作区，父提交依次是原 HEAD（有的话）、与 HEAD 不同的暂存区、clone 的其他分支和 stash。密钥副本在主工作区 `.local/devcloud-secrets/<日期>/<目录名>/`。
 每日检查第 1 项核保存脚本含 `devcloud_sweep_run.sh --execute`；第 8 项读最新执行报告，
 没有、早于 26 小时或 `complete=false` 即报；另报 `decide` 列表（中止的一轮也报它已排好的清单）：消息给总数、最大 5 项和报告文件路径；只有清单变化（路径增减，或仓库的原因变了）才重新通知，总量变大不算。

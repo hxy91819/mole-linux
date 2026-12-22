@@ -224,9 +224,10 @@ lightspace 侧收窄；全机共享资源统一由本仓的 `go_cache_trim.py`�
 
 Git 仓库（clone 与 linked worktree）由 `devcloud_sweep.py` 按 owner 2026-12-22 确认的流程逐个处理：
 14 天内有改动、有进程或有线程在里面活动就不动（线程只看工作目录和最后活动时间，来源目前是 BB；没有 BB 也照常判断）；
-找不到主工作区的写进每日报告由 owner 决定；gitleaks 认出的密钥文件先复制到主工作区 `.local`；
+gitleaks 认出的密钥文件先复制到主工作区 `.local`；
 进了 origin 默认分支（实时核对）的删除；其余提交成 `devcloud-archive/` 分支推到 origin，
-推不上去、没有 origin 或要上传的提交里扫出密钥，就写进主工作区本地分支，然后删除。
+没权限就推到 owner 的 GitHub fork；没有 origin、都不收或要上传的提交里扫出密钥，就写进主工作区本地分支，然后删除。
+网络等临时失败的留到下一轮；没有任何去处的写进每日报告由 owner 决定。
 submodule 从最里层开始同样处理，有一个存不下就整棵保留。tmp 之外不是 Git 仓库的目录不删；tmp 见 3.2。方案原文与 owner 决策见
 [Git 树清理 Spec](DEVCLOUD_GIT_SWEEP_SPEC.md)，规则全文见
 [storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)，

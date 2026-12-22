@@ -533,14 +533,16 @@ def test_a_dirty_tree_still_learns_origin_s_default_branch_for_the_upload_scan(m
     assert state['remote_default'] == git(origin, 'rev-parse', 'main')
 
 
-def test_without_a_main_workspace_the_tree_is_reported(m, tmp_path):
+def test_a_main_workspace_is_only_needed_without_a_remote_or_for_secrets(m, tmp_path):
     work, _ = repo(tmp_path, 'lonely', remote=False)
-    (work / 'b.txt').write_text('own history\n')
-    git(work, 'add', 'b.txt')
-    git(work, 'commit', '-qm', 'own')
-    assert decide(m, work)[0] == ('report', 'no main workspace found (same origin or shared root commit)')
-    merged_clone, _ = repo(tmp_path, 'merged')
-    assert decide(m, merged_clone)[0][0] == 'report'
+    assert decide(m, work)[0] == ('report', 'no remote and no main workspace')
+    clone, _ = repo(tmp_path, 'clone')
+    assert decide(m, clone)[0] == ('delete', 'merged: in origin default branch')
+    (clone / 'wip.txt').write_text('wip')
+    assert decide(m, clone)[0] == ('archive', 'uncommitted changes')
+    (clone / '.env').write_text('GITHUB_TOKEN=' + token() + '\n')
+    assert decide(m, clone)[0] == ('report', 'no main workspace found for its secrets')
+
 
 
 def test_linked_tree_whose_registration_names_another_directory_is_reported(m, tmp_path):
@@ -811,13 +813,13 @@ def test_push_reuses_a_branch_with_the_same_sha_and_avoids_name_clashes(m, tmp_p
     (work / 'a.txt').write_text('edited\n')
     sha = m.archive_commit(str(work), state_of(m, work))
     stored = []
-    branch = m.push_archive(str(work), sha, '20261221', stored)
+    branch = m.push_archive(str(work), sha, '20261221', m.push_urls(str(work)), stored)
     assert branch == 'refs/heads/devcloud-archive/20261221/work' and stored == [{'origin': str(origin), 'branch': branch}]
-    assert m.push_archive(str(work), sha, '20261221', []) == branch
+    assert m.push_archive(str(work), sha, '20261221', m.push_urls(str(work)), []) == branch
     assert git(work, 'for-each-ref', 'refs/remotes') == git(work, 'for-each-ref', 'refs/remotes/origin/main')
     (work / 'a.txt').write_text('edited again\n')
     other = m.archive_commit(str(work), state_of(m, work))
-    clash = m.push_archive(str(work), other, '20261221', [])
+    clash = m.push_archive(str(work), other, '20261221', m.push_urls(str(work)), [])
     assert clash.startswith(branch + '-') and git(origin, 'rev-parse', clash) == other
 
 
@@ -829,7 +831,7 @@ def test_push_reads_back_from_the_push_url(m, tmp_path):
     (work / 'a.txt').write_text('edited\n')
     sha = m.archive_commit(str(work), state_of(m, work))
     stored = []
-    branch = m.push_archive(str(work), sha, '20261222', stored)
+    branch = m.push_archive(str(work), sha, '20261222', m.push_urls(str(work)), stored)
     assert stored == [{'origin': str(mirror), 'branch': branch}] and git(mirror, 'rev-parse', branch) == sha
     assert git(origin, 'for-each-ref', 'refs/heads/devcloud-archive') == ''
 
@@ -847,7 +849,7 @@ def test_each_push_url_is_used_whole_and_on_its_own(m, tmp_path):
     sha = m.archive_commit(str(work), state_of(m, work))
     git(work, 'push', '-q', str(origin), sha + ':refs/heads/devcloud-archive/20261222/work')
     stored = []
-    branch = m.push_archive(str(work), sha, '20261222', stored)
+    branch = m.push_archive(str(work), sha, '20261222', m.push_urls(str(work)), stored)
     assert stored == [{'origin': str(origin), 'branch': branch}, {'origin': str(spaced), 'branch': branch}]
     assert git(spaced, 'rev-parse', branch) == sha
     assert git(decoy, 'for-each-ref') == ''
@@ -858,11 +860,89 @@ def test_each_push_url_is_used_whole_and_on_its_own(m, tmp_path):
     other = m.archive_commit(str(work), state_of(m, work))
     stored = []
     with pytest.raises(subprocess.CalledProcessError):
-        m.push_archive(str(work), other, '20261222', stored)
+        m.push_archive(str(work), other, '20261222', m.push_urls(str(work)), stored)
     assert stored == [{'origin': str(origin), 'branch': branch + '-' + stored[0]['branch'][-8:]}]  # reported though the second refused
     assert git(origin, 'rev-parse', stored[0]['branch']) == other
     rows = [{'kind': 'clone', 'action': 'archive', 'result': 'kept', 'bytes': 5, 'stored': stored + [{'local': '/data/code/main', 'branch': 'b'}]}]
     assert m.destinations(rows) == {'local:' + str(origin) + ', local branch in /data/code/main': {'items': 1, 'bytes': 5}}
+
+
+def refuse(bare):
+    hook = bare / 'hooks' / 'pre-receive'
+    hook.write_text('#!/bin/sh\nexit 1\n')
+    hook.chmod(0o755)
+
+
+def to_store(m, work, main=None, origin=None):
+    """An edited tree ready for store(): (item, state)."""
+    (work / 'a.txt').write_text('edited\n')
+    state = state_of(m, work)
+    m.merged(m.canonical(str(work)), state)
+    state['origin'] = origin or state['origin']
+    return {'path': m.canonical(str(work)), 'kind': 'clone', 'main': main and m.canonical(str(main)), 'stored': [],
+            'sha': m.archive_commit(str(work), state)}, state
+
+
+def fake_gh(tmp_path, monkeypatch, script):
+    (tmp_path / 'bin').mkdir()
+    gh = tmp_path / 'bin' / 'gh'
+    gh.write_text(f'#!/bin/sh\necho "$@" > {tmp_path}/gh-args\n{script}\n')
+    gh.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{gh.parent}:{os.environ["PATH"]}')
+
+
+def test_a_remote_that_refuses_is_replaced_by_the_owner_s_fork(m, tmp_path, monkeypatch):
+    work, origin, main = with_main(tmp_path)
+    fork = tmp_path / 'fork.git'
+    git(tmp_path, 'clone', '-q', '--bare', str(origin), str(fork))
+    refuse(origin)
+    fake_gh(tmp_path, monkeypatch, f"""echo '{{"clone_url": "{fork}", "ssh_url": "none"}}'""")
+    item, state = to_store(m, work, main, 'https://github.com/upstream/proj.git')
+    m.store(item, state, '20261222')
+    assert item['stored'] == [{'fork': str(fork), 'branch': item['branch']}]
+    assert git(fork, 'rev-parse', item['branch']) == item['sha']
+    assert git(main, 'for-each-ref', 'refs/heads/devcloud-archive') == ''
+    assert ' repos/upstream/proj/forks ' in (tmp_path / 'gh-args').read_text()
+
+
+@pytest.mark.parametrize('stderr, stays', [('gh: Forking is disabled (HTTP 403)', False),
+                                           ('gh: API rate limit exceeded (HTTP 403)', True),
+                                           ('error connecting to api.github.com', True)])
+def test_without_a_fork_the_archive_goes_to_the_main_workspace_unless_forking_may_work_later(
+        m, tmp_path, monkeypatch, stderr, stays):
+    work, origin, main = with_main(tmp_path)
+    refuse(origin)
+    fake_gh(tmp_path, monkeypatch, f"echo '{stderr}' >&2; exit 1")
+    item, state = to_store(m, work, main, 'git@github.com:upstream/proj.git')
+    if stays:
+        with pytest.raises(m.Keep, match='next round tries again'):
+            m.store(item, state, '20261222')
+        assert item['stored'] == []
+    else:
+        m.store(item, state, '20261222')
+        assert item['stored'] == [{'local': item['main'], 'branch': item['branch']}]
+
+
+def test_a_push_that_may_work_later_keeps_the_tree_for_the_next_round(m, tmp_path):
+    work, _, main = with_main(tmp_path)
+    git(work, 'remote', 'set-url', '--push', 'origin', 'https://127.0.0.1:9/team/proj.git')  # connection refused
+    item, state = to_store(m, work, main)
+    with pytest.raises(m.Keep, match='push failed, next round tries again') as kept:
+        m.store(item, state, '20261222')
+    assert not isinstance(kept.value, m.Report) and item['stored'] == []
+
+
+def test_only_a_missing_permission_or_repository_counts_as_refused(m):
+    for text in ('remote: Permission to a/b.git denied to me.', 'git@github.com: Permission denied (publickey).',
+                 "fatal: could not read Username for 'https://x': terminal prompts disabled",
+                 "fatal: repository 'https://github.com/a/b/' not found", 'ERROR: Repository not found.',
+                 "fatal: '/gone.git' does not appear to be a git repository",
+                 ' ! [remote rejected] x -> y (pre-receive hook declined)'):
+        assert m.REFUSED.search(text), text
+    for text in ('ssh: connect to host x port 22: Connection timed out\nfatal: Could not read from remote repository.\n'
+                 'Please make sure you have the correct access rights\nand the repository exists.',
+                 'fatal: unable to access: The requested URL returned error: 502', 'Could not resolve host: github.com'):
+        assert not m.REFUSED.search(text), text
 
 
 def test_local_archive_goes_into_the_main_workspace(m, tmp_path):
@@ -1259,7 +1339,7 @@ def test_git_trees_in_tmp_are_archived_when_they_can_and_go_either_way(m, tmp_pa
     assert git(origin, 'show', shas[c(linked)] + ':wip.txt') == 'linked work'
     assert git(main, 'worktree', 'list').count('\n') == 0
     assert m.tmp_report(list(rows.values()))['lost'] == [
-        {'path': c(lonely), 'reason': 'no main workspace found (same origin or shared root commit)'}]
+        {'path': c(lonely), 'reason': 'no remote and no main workspace'}]
 
 
 def test_a_tmp_item_that_fails_to_save_stays_for_the_next_round(m, tmp_path, tmp, monkeypatch):
@@ -1276,13 +1356,67 @@ def test_a_tmp_item_that_fails_to_save_stays_for_the_next_round(m, tmp_path, tmp
     assert planned[c][0] == 'delete' and rows[c]['result'] == 'kept' and (clone / 'wip.txt').exists()
 
 
-def test_a_tmp_repository_a_tree_outside_needs_is_reported(m, tmp_path, tmp, monkeypatch):
-    lender, _ = repo(tmp, 'lender')
-    borrower = tmp_path / 'borrower'
-    git(tmp_path, 'clone', '-q', '--shared', str(lender), str(borrower))
+def test_a_tmp_repository_goes_after_the_trees_that_need_it_and_stays_while_one_stays(m, tmp_path, tmp, monkeypatch):
+    main, origin = repo(tmp_path / 'code', 'main')
     c = lambda p: m.canonical(str(p))
-    rows, planned = sweep(m, tmp_path, monkeypatch, (lender, 'clone'), (borrower, 'clone'))
-    assert planned[c(lender)] == ('report', 'tmp: a Git tree outside needs it: ' + c(borrower)) and lender.exists()
+    trees = [(main, 'clone')]
+    for lender, borrower in ((tmp / 'a-lender', tmp / 'z-borrower'), (tmp / 'b-lender', tmp_path / 'outside'),
+                             (tmp / 'c-lender', tmp / 'recent')):
+        git(tmp_path, 'clone', '-q', str(origin), str(lender))
+        git(tmp_path, 'clone', '-q', '--shared', str(lender), str(borrower))
+        git(borrower, 'remote', 'set-url', 'origin', str(origin))
+        git(borrower, 'commit', '-q', '--allow-empty', '-m', 'own ' + borrower.name)
+        trees += [(lender, 'clone'), (borrower, 'clone')]
+    real = m.tmp_activity
+    monkeypatch.setattr(m, 'tmp_activity', lambda path, trees: (time.time(), 0) if path.endswith('recent') else real(path, trees))
+    rows, planned = sweep(m, tmp_path, monkeypatch, *trees)
+    assert rows[c(tmp / 'a-lender')]['result'] == rows[c(tmp / 'z-borrower')]['result'] == 'removed'
+    [saved] = rows[c(tmp / 'z-borrower')]['subs']  # its objects were still there when it was archived
+    assert git(origin, 'log', '-1', '--format=%s', saved['sha']) == 'own z-borrower'
+    assert planned[c(tmp / 'b-lender')] == ('report', 'tmp: a Git tree that stays needs it: ' + c(tmp_path / 'outside'))
+    assert planned[c(tmp / 'c-lender')] == ('report', 'tmp: a Git tree that stays needs it: ' + c(tmp / 'recent'))
+    assert (tmp / 'b-lender').exists() and (tmp / 'c-lender').exists()
+
+
+def test_a_tmp_repository_stays_when_the_tree_that_needs_it_failed_to_go(m, tmp_path, tmp, monkeypatch):
+    main, origin = repo(tmp_path / 'code', 'main')
+    lender, borrower = tmp / 'lender', tmp / 'borrower'
+    git(tmp_path, 'clone', '-q', str(origin), str(lender))
+    git(tmp_path, 'clone', '-q', '--shared', str(lender), str(borrower))
+    git(borrower, 'remote', 'set-url', 'origin', str(origin))
+    (borrower / 'wip.txt').write_text('only here')
+
+    def full(*_):
+        raise OSError(28, 'No space left on device')
+    monkeypatch.setattr(m, 'archive_commit', full)
+    rows, planned = sweep(m, tmp_path, monkeypatch, (main, 'clone'), (lender, 'clone'), (borrower, 'clone'))
+    row = rows[m.canonical(str(lender))]
+    assert planned[row['path']][0] == 'delete' and row['action'] == 'report' and lender.exists(), row
+
+
+def test_a_tmp_clone_without_a_main_workspace_is_pushed_first_and_goes_when_nothing_takes_it(m, tmp_path, tmp, monkeypatch):
+    taken, origin = repo(tmp, 'taken')
+    refused, refusing = repo(tmp, 'refused')
+    copy, _ = repo(tmp, 'copy')  # its origin is in tmp: no place to keep anything
+    for work in (taken, refused, copy):
+        (work / 'wip.txt').write_text('only here')
+        git(work, 'commit', '-q', '--amend', '-m', 'own history of ' + work.name)
+    (taken / '.env').write_text('GITHUB_TOKEN=' + token() + '\n')
+    outside = tmp_path / 'remotes'
+    outside.mkdir()
+    for bare, work in ((origin, taken), (refusing, refused)):
+        git(work, 'remote', 'set-url', 'origin', str(shutil.move(bare, outside / bare.name)))
+    refuse(outside / refusing.name)
+    rows, _ = sweep(m, tmp_path, monkeypatch, *((w, 'clone') for w in (taken, refused, copy)))
+    assert not any(work.exists() for work in (taken, refused, copy)), rows
+    c = lambda p: m.canonical(str(p))
+    [saved] = rows[c(taken)]['subs']
+    assert git(outside / origin.name, 'show', saved['sha'] + ':wip.txt') == 'only here'
+    assert '.env' not in git(outside / origin.name, 'show', saved['sha'] + ':')
+    assert sorted((x['path'], x['reason']) for x in m.tmp_report(list(rows.values()))['lost']) == [
+        (c(copy), 'no remote and no main workspace'),
+        (c(refused), 'no remote takes it and it has no main workspace'),
+        (c(taken), 'no main workspace found for its secrets')]
 
 
 def test_a_mount_inside_a_tmp_item_is_never_deleted_through(m, tmp, monkeypatch):
