@@ -91,6 +91,7 @@ Docker 使用快照 `257c1f9f1f486bc3`，Go/Bazel 缓存修剪使用快照 `714a
 |---|---|---|---|---|---|
 | Docker 残留 | `auto_1ih1erjpbqo` | 每小时第 7 分 | `/var/tmp` | `${PY} -I <snap>/docker_leftovers.py --execute --quiet` | `skipped`，exit 0 |
 | Go/Bazel 缓存修剪 | `auto_vad6yvkpdeq` | 每小时第 37 分 | `/var/tmp` | `${PY} -I <snap>/go_cache_trim.py --execute --quiet` | Go 旧缓存与失效 Bazel output base；`skipped`，exit 0 |
+| npm 缓存修剪 | `auto__ohu8t7rafm` | 每天 02:30 | `/var/tmp` | `/usr/bin/python3 -I <snap>/npm_cache_trim.py --execute` | 删 14 天没用过的下载内容 |
 | Git 树清理 | `auto_hukidoavox0` | 每天 03:00 | `/var/tmp` | `exec /bin/bash <snap>/devcloud_sweep_run.sh --execute` | 输出启动回执；结果以报告为准（见下文） |
 | 旧 tmp 独立 clone | `auto_3jiqtmzreq8` | 已停用 | `/var/tmp` | 空操作 | enabled=false |
 | pnpm store prune | `auto_yfr5p14dvnc` | 周日 05:30 | `/data/code/mole-linux` | `${PY} -I <store-snap>/pnpm_store_prune.py --execute --quiet` | `skipped`，exit 0 |

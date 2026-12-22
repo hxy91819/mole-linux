@@ -146,6 +146,7 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
 - **匿名测试 DB 卷满 1 小时即清**：无任何容器引用、名称为 64 位十六进制且只带
   `com.docker.volume.anonymous` 标签、内容是 MySQL/PostgreSQL 数据目录或为空，创建满 1 小时即
   `docker volume rm <id>`。容器已删的匿名卷没有任何程序还能挂回去；命名卷、compose 卷与 retained 登记照旧。
+- **npm 下载缓存 14 天没用就清**（用户 2026-12-22）：`npm_cache_trim.py` 每天 02:30 删 `/root/.npm/_cacache` 里访问和修改时间都超过 14 天的下载内容。指向它们的索引先删：只删内容时 `npm pack` 会报错，两者都没有时 npm 自己重新下载。`_npx` 不动。
 - **pnpm store 每周日 05:30 owner prune**：2026-11-21 扩至本机发现的所有根。枚举 PATH、
   NVM、pnpm 自管理工具目录和 Corepack 已下载的 pnpm，分别在任务目录、HOME 和中立目录运行 `store path`；
   加入 HOME/XDG 默认 store、本地 npmrc 的 `store-dir` 和具有 CAS 桶与格式标记的物理 store，按真实路径及设备/inode 去重。
@@ -268,6 +269,7 @@ thread-storage由一次物理du遍历拆成共享go-build、共享golangci-lint�
   `docs/LOCAL_DATA_SEED.md`（`operations-worktree-local-seed@5e26812`）：仓库基线 `deploy/local/seed/baseline.json`
   + 应用内置配置 + 0600 私有 overlay `.local-test/seed.private.json`；`bin/dev seed:status|seed:apply`
   做空库回读验证；`bin/dev stop/destroy/gc` 精确删除本环境库，最后一个环境停止后停共享 MySQL。
+- **确定在用、不能停的容器**（用户 2026-12-22）：知识库检索（`kb-vector-qdrant` 和 `kb-vector-service.service`）、`itfs`。同日按用户选择停掉、数据保留：`opencraft-mason-vela-*`、`lighttools-*`、`lighthouse-ailab-mysql`（AI 实验室专区运营后台的本机开发库）。
 - 机器可读登记：`/data/metrics/ai-storage-maintenance/local-data-modes.json`
   （`retained_volumes` + `project_modes`）。`auto_clean.py` / `attribute_sources.py` 必须先读它，
   **retained 优先级高于容器引用与一切启发式**。
