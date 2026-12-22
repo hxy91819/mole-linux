@@ -8,7 +8,7 @@
 
 ## Git 树清理
 
-owner 2026-12-22 确认的流程。只治理 Git 仓库（clone 和 linked worktree）；不是 Git 仓库的目录一律不删。
+owner 2026-12-22 确认的流程，原文与决策见 [Git 树清理 Spec](../../../../docs/DEVCLOUD_GIT_SWEEP_SPEC.md)。只治理 Git 仓库（clone 和 linked worktree）；不是 Git 仓库的目录一律不删。
 
 执行器：`devcloud_sweep.py`（`devcloud-storage-upkeep/scripts/`），由 `devcloud_sweep_run.sh --execute` 经 systemd `devcloud-sweep.service` 运行；每天 06:30 定时（auto_hukidoavox0），水位刹车对 `/` 和 `/data` 都触发同一任务。不带 `--execute` 为预演。报告：`~/.local/state/devcloud-storage-upkeep/devcloud-sweep-<UTC>.json(l)`。
 
@@ -23,22 +23,20 @@ owner 2026-12-22 确认的流程。只治理 Git 仓库（clone 和 linked workt
 submodule 检出归父仓。
 
 **在用**（任一条即不动）：
-1. 树内任何文件或目录 14 天内修改过（Git 对象库除外；linked 树含它自己的 gitdir）。
+1. 树内任何文件或目录 14 天内修改过（Git 对象库除外；linked 树含它的 gitdir，连同该目录自身）。
 2. 有进程的 cwd、可执行文件、打开的文件、映射文件、unix socket 或挂载点在树内。`/proc` 读取失败（进程退出除外），整轮中止。
-3. 辅助来源 BB：对应的 BB 线程 14 天内有活动或正在运行（线程环境路径，或 BB worktree 目录 `thr_<id>-N`）。没装 BB、读不到或清单不全时只看前两条，不中止。
+3. 线程检查（辅助）：有线程的工作目录在树内，且最后活动在 14 天内。只看工作目录和最后活动时间，不看是否归档、是否在运行。目前的线程来源是 BB；没装 BB、读不到时只看前两条，不中止。
 
-**主工作区**：接收密钥和本地分支，自己不被清理。linked worktree 的主工作区是它所属的主仓；clone 的主工作区按顺序找：本机同一 origin 地址的主工作区、origin 本身就是本机主工作区、首个提交相同的主工作区。主工作区指：BB 项目源码目录、`/data/code/<名字>` 顶层仓库、仍登记着 linked worktree 的仓库。树内还有别的 Git 树时先保留，等内层处理完。
+**主工作区**：接收密钥和本地分支，自己不被清理。主工作区指：BB 项目源码目录、`/data/code/<名字>` 顶层仓库、仍登记着 linked worktree 的仓库。linked worktree 的主工作区是它所属的主仓（其 gitdir 的反向登记必须指回它自己，否则进日报）。clone 的主工作区按顺序找：origin 是本机路径时，该路径所属仓库的主仓；origin 地址相同的主工作区；HEAD 历史首个提交相同的主工作区。树内还有别的 Git 树时先保留，等内层处理完。
 
 **不在用的 Git 仓库**：
-1. 找不到主工作区（含 `.git` 已坏、主仓已不存在的孤儿 worktree）→ 不动，写进每日报告由 owner 决定。
-2. 有密钥文件（尚未进 Git 历史的新增、修改或被忽略的 `.env*`、`*.pem`、`*.key`、`*.p12`、`*.pfx`、`credentials*.json`、`id_rsa` 类；删除和 `*.example`/`*.sample`/`*.template`/`*.dist` 不算）→ 复制到 `<主工作区>/.local/devcloud-secrets/<日期>/<目录名>/`，保留相对路径，文件 600；主工作区未忽略 `.local` 时写入其 `info/exclude`。密钥不进任何分支。
-3. 已合并上游 → 删除。已合并指除密钥外工作区干净（无改动、无未跟踪文件、无 stash），且本地提交全在上游：没有本地独有提交，或都能从 origin 某分支到达，或对 origin 默认分支 `git cherry` 全部等价。没有任何提交也没有改动的空仓同样算已合并。
-4. 未合并 → 把改动（含未跟踪文件、其他本地分支和 stash）提交到 `devcloud-archive/<日期>/<目录名>`，推送到该树的 origin（公开仓库也推），读回 SHA 一致后删除。没有 origin 或推送失败 → 同一分支写入主工作区（linked 写入所属主仓），读回一致后删除。
-5. linked worktree 用 `git worktree remove --force` 删除（改动已保存；locked 的 Git 会拒绝，保留）；clone 直接删目录。
+1. 找不到主工作区（含 `.git` 已坏、主仓已不存在的孤儿 worktree、登记指向别处的 worktree）→ 不动，写进每日报告由 owner 决定。
+2. 有密钥文件 → 复制到 `<主工作区>/.local/devcloud-secrets/<日期>/<目录名>/`，保留相对路径，文件 600；`devcloud-secrets/` 里放内容为 `*` 的 `.gitignore`，不改主仓配置。密钥文件由 gitleaks（默认规则，树内自带的 `.gitleaks.toml` 照用）认定：报出的文件里，尚未进 Git 历史的（新增、修改或被忽略的），`*.example` 除外。密钥文件不进任何分支。
+3. 已合并 → 删除。已合并指除密钥外工作区干净（无改动、无未跟踪文件、无只在暂存区的内容；clone 还要无 stash），且每个本地分支头（linked 只看 HEAD）都进了 origin 默认分支：实时查询，是它的祖先，或对它 `git cherry` 全部等价且没有本地 merge commit。没有任何提交也没有改动的空仓同样算已合并。origin 不可达一律不算已合并。
+4. 未合并 → 提交到 `devcloud-archive/<北京日期>/<目录名>`：树是工作区（含未跟踪文件），父提交是 HEAD、与 HEAD 不同的暂存区、clone 的其他本地分支和 stash。推送前用 gitleaks 扫这次要上传的全部提交（不在 origin 默认分支上的部分），没有发现才推到 origin（公开仓库也推），按实际推送地址读回 SHA 一致。没有 origin、推送失败或扫出密钥 → 同一分支写入主工作区（linked 写入所属主仓），读回一致。
+5. 删除前当场再核一次：重采进程、14 天修改、HEAD/分支/stash/暂存区/工作区状态与保存时一致、linked 的登记指回它自己；任何一条不符就保留。linked worktree 用 `git worktree remove --force` 删除（改动已保存；locked 的 Git 会拒绝，保留）；clone 确认是 Git 顶层仓库后删目录；Git 读不了的一律不删。
 
-删除前对每项再核一次进程、14 天修改和合并状态，有变化就保留。
-
-**tmp 里非 Git 的东西**：只计量，不删除；每日报告列出项数、总量和最大的几项，由 owner 决定。
+**tmp 里非 Git 的东西**：只计量，不删除；报告的 `tmp.list` 是完整清单，每日报告列出项数、总量和最大的几项，由 owner 决定。
 
 ## BB 宿主机升级备份
 

@@ -180,17 +180,22 @@ BB owner 盘点任务 `auto_ziaxnfa6kx4` 每天 05:45（Asia/Shanghai），调�
 Git 树清理 `auto_hukidoavox0` 每天 06:30（Asia/Shanghai），BB 超时 120000 毫秒，保存脚本为
 `exec /bin/bash /data/tools/devcloud-storage-upkeep/releases/<hash>/devcloud_sweep_run.sh --execute`。
 launcher 先用 `git_tree_sweep_bb_cli.py` 解析 `BB_CLI`（BB 注入优先，缺省由运行中 bb-dev-server 推导，不用 PATH 的 bb），
-再以 `systemd-run --unit=devcloud-sweep.service` 启动 `/usr/bin/python3 -I devcloud_sweep.py --execute`
-（`WorkingDirectory=/`、`RuntimeMaxSec=10800`）；单元仍在运行时本次跳过。BB 的 succeeded 只表示已启动。
-规则见 [storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)。
+解析不到就不带 `BB_CLI`，清理照常只按文件和进程判断；再以 `systemd-run --unit=devcloud-sweep.service` 启动
+`/usr/bin/python3 -I devcloud_sweep.py --execute`（`WorkingDirectory=/`、`RuntimeMaxSec=10800`）；单元仍在运行时本次跳过。
+BB 的 succeeded 只表示已启动。密钥认定用 PATH 上的 `gitleaks`（本机 `/usr/local/bin/gitleaks` 8.18.2，与官方发布包一致）；
+找不到时整轮中止、不删任何东西。
+规则见 [storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)，
+方案原文与决策见 [Git 树清理 Spec](DEVCLOUD_GIT_SWEEP_SPEC.md)。
 
 报告写 `~/.local/state/devcloud-storage-upkeep/devcloud-sweep-<UTC>.json`：`mode`、`complete`、`error`、
-`bb`（BB 证据状态：complete/partial/unavailable，只作辅助）、`summary`（按结果、动作和原因分桶的数量与字节）、
+`bb`（线程证据状态：complete/unavailable，只作辅助）、`summary`（按结果、动作和原因分桶的数量与字节）、
 `archive_destinations`（未合并树的去向：origin 主机/仓库，或主工作区本地分支；URL 去掉凭据）、
 `archived`（路径、存放位置、分支、SHA、推送失败原因）、`decide`（找不到主工作区、等 owner 决定的仓库）、
-`tmp`（tmp 非 Git 项的项数、总量和最大 20 项，只计量不删）、两盘前后可用字节；
-执行时同名 `.jsonl` 逐项记录结果（含 `secrets_saved` 密钥副本目录）。退出码 3 表示本轮中止（`/proc` 或发现读不全），没有删除任何东西。
-已删的树从 `devcloud-archive/<日期>/<目录名>` 分支恢复：在 origin，或在主工作区（报告 `stored` 字段）；密钥副本在主工作区 `.local/devcloud-secrets/<日期>/<目录名>/`。
+`tmp`（tmp 非 Git 项的项数、总量、最大 20 项 `top` 和完整清单 `list`，只计量不删）、两盘前后可用字节；
+执行时同名 `.jsonl` 逐项记录结果（含 `secrets_saved` 密钥副本目录）。退出码 3 表示本轮中止（`/proc` 或发现读不全、没有 gitleaks），没有删除任何东西。
+恢复：已合并删除的树内容就在 origin 默认分支，重新 clone 即可；归档后删除的树从 `devcloud-archive/<北京日期>/<目录名>` 分支恢复，
+位置见报告 `archived[].stored`（origin，或主工作区本地分支）和 `archived[].branch`；归档提交的第一个父提交是原 HEAD，
+另有与 HEAD 不同的暂存区、clone 的其他分支和 stash 作为父提交。密钥副本在主工作区 `.local/devcloud-secrets/<日期>/<目录名>/`。
 每日检查第 1 项核保存脚本含 `devcloud_sweep_run.sh --execute`；第 8 项读最新执行报告，
 没有、早于 26 小时或 `complete=false` 即报；另报 `decide` 列表（列表变化即重新通知）和 tmp 非 Git 项总量（增长 20 GiB 重新通知）。
 
@@ -198,8 +203,7 @@ launcher 先用 `git_tree_sweep_bb_cli.py` 解析 `BB_CLI`（BB 注入优先，�
 
 ```bash
 (
-  BB_CLI="$(/usr/bin/python3 -I <snap>/git_tree_sweep_bb_cli.py)" || exit 1
-  export BB_CLI
+  BB_CLI="$(/usr/bin/python3 -I <snap>/git_tree_sweep_bb_cli.py)" && export BB_CLI  # 没有 BB 也照常预演
   cd / && /usr/bin/python3 -I <snap>/devcloud_sweep.py --state-dir <dir>
 )
 python3 -m pytest -q tests/test_devcloud_sweep.py tests/test_devcloud_sweep_acceptance.py
@@ -238,8 +242,8 @@ BB 会话保留策略只读核对 `bb storage retention`：`archiveAfterDays=30`
 ## 4. `/etc/tmpfiles.d/tmp.conf` 覆盖
 
 ```conf
-# Keep the existing root-only /tmp policy. Idle top-level entries of /tmp are removed by the
-# devcloud sweep (auto_hukidoavox0). The per-file 3d rule here was removed on 2026-11-04 because
+# Keep the existing root-only /tmp policy. Idle Git trees in /tmp are cleaned by the devcloud
+# sweep (auto_hukidoavox0); other entries are only listed. The per-file 3d rule here was removed on 2026-11-04 because
 # it deleted tracked files inside idle git worktrees under /tmp and hung on an orphan FIFO.
 q /tmp 0700 root root -
 ```

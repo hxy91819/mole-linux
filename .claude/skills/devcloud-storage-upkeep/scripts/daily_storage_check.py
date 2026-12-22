@@ -171,6 +171,8 @@ def sweep_probe(task, now):
             latest = {'path': str(path), **{k: report.get(k) for k in
                       ('started', 'complete', 'error', 'summary', 'archived', 'decide', 'tmp', 'bb',
                        'available_before', 'available_after')}}
+            if isinstance(latest['tmp'], dict):  # the full tmp list stays in the report at latest['path']
+                latest['tmp'] = {k: v for k, v in latest['tmp'].items() if k != 'list'}
             break
     return {'snapshot': str(snap), 'latest': latest,
             'contract': 'devcloud_sweep_run.sh --execute' in task['show']['execution']['script']}
@@ -603,12 +605,14 @@ def check_git(c, data, now):
         top = '；'.join(f"{row['path']}（{info_size(row.get('bytes') or 0)}，{row['reason']}）" for row in decide[:5])
         digest = hashlib.sha256('\n'.join(sorted(row['path'] for row in decide)).encode()).hexdigest()[:12]
         c.issue(8, f'git:decide:{digest}', '没有等你决定的 Git 仓库',
-                f'{len(decide)} 个，共 {info_size(total)}；最大的：{top}', f'cat {latest["path"]}', total)
+                f'{len(decide)} 个，共 {info_size(total)}；最大的：{top}；完整清单在报告的 decide 字段',
+                f'cat {latest["path"]}', total)
     tmp = latest.get('tmp') or {}
     if tmp.get('items'):
         top = '；'.join(f"{row['path']}（{info_size(row['bytes'])}，{row['modified']}）" for row in tmp['top'][:5])
         c.issue(8, 'git:tmp', 'tmp 里非 Git 的东西只列出、不清理，等你决定',
-                f"{tmp['items']} 项，共 {info_size(tmp['bytes'])}；最大的：{top}", f'cat {latest["path"]}', tmp['bytes'])
+                f"{tmp['items']} 项，共 {info_size(tmp['bytes'])}；最大的：{top}；完整清单在报告的 tmp.list 字段",
+                f'cat {latest["path"]}', tmp['bytes'])
 
 
 def assess(data, now):

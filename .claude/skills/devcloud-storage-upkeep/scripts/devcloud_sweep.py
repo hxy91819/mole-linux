@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Clean up idle Git trees (linked worktrees and clones). Rules: devcloud-patrol storage-rules「Git 树清理」.
+"""Clean up idle Git trees (linked worktrees and clones). Spec: docs/DEVCLOUD_GIT_SWEEP_SPEC.md.
 
 Every Git tree found in the scan roots is judged on its own:
-  in use within 14 days (file change, a process inside, or BB activity)  -> keep
-  main workspace (BB project source, /data/code/<name>, has linked trees) -> keep
-  no main workspace to receive secrets or a local branch                  -> keep, report for the owner
-  credential files not in Git history -> copy to <main>/.local/devcloud-secrets/<day>/<dir>/
-  merged upstream -> delete
+  in use within 14 days (file change, a process inside, or an active thread)  -> keep
+  main workspace (BB project source, /data/code/<name>, has linked trees)      -> keep
+  no main workspace to receive secrets or a local branch                       -> keep, report for the owner
+  files gitleaks reports that are not in Git history -> copy to <main>/.local/devcloud-secrets/<day>/<dir>/
+  in origin's default branch (checked live) -> delete
   otherwise commit everything to devcloud-archive/<day>/<dir> and push it to origin;
-  no origin or the push fails -> the same branch goes to the main workspace instead; then delete.
-Non-Git items in tmp are never deleted; the report lists their size. Preview by default; --execute acts.
-BB is only one source of evidence: a missing or partial BB inventory never stops the round.
+  no origin, the push fails or gitleaks finds secrets in what would be uploaded
+  -> the same branch goes to the main workspace instead; then delete.
+Non-Git items in tmp are never deleted; the report lists them. Preview by default; --execute acts.
+Threads (BB today) are only one source of evidence: a missing or partial list never stops the round.
 """
 import argparse
 import bisect
@@ -48,8 +49,6 @@ SKIP_PATHS = ['/proc', '/sys', '/dev', '/run', '/var/lib', '/data/docker',
 SKIP_NAMES = ['node_modules', '.pnpm-store', '.venv', 'site-packages']
 # OS and session entries of tmp, as in systemd-tmpfiles defaults.
 TMP_SYSTEM = re.compile(r'systemd-private-.*|\.(X11|ICE|font|XIM|Test)-unix|tmux-\d+|snap-private-tmp')
-CREDENTIAL = re.compile(r'(^\.env(\..*)?$|\.pem$|\.key$|\.p12$|\.pfx$|^credentials.*\.json$|^id_(rsa|dsa|ecdsa|ed25519)$)')
-TEMPLATE = ('.example', '.sample', '.template', '.dist')
 SECRETS_DIR = '.local/devcloud-secrets'
 STATE = Path('/root/.local/state/devcloud-storage-upkeep')
 BB_PAGE = 500
@@ -118,7 +117,7 @@ class Paths:
         return None
 
 
-# --- in use: BB (auxiliary) -----------------------------------------------
+# --- in use: threads (auxiliary; BB is the source today) ----------------
 
 def bb_command():
     cli = os.environ.get('BB_CLI')
@@ -150,57 +149,39 @@ def bb_pages(bb, kind, *filters):
             return list(rows.values())
 
 
-def thread_activity(thread):
-    """Latest activity of a thread in ms, or None when it is running or queued (always in use)."""
-    if thread.get('status') == 'active' or thread.get('queuedWork'):
-        return None
-    return max((thread.get(key) or 0) for key in
-               ('updatedAt', 'latestAttentionAt', 'lastReadAt', 'statusChangedAt', 'createdAt'))
-
-
-def bb_evidence(now):
-    """Paths of BB threads active within 14 days, BB worktree thread IDs, project sources.
-    Only adds reasons to keep; when BB is missing or unreadable the round goes on without it."""
-    found = {'bound': Paths([]), 'threads': {}, 'sources': {}, 'status': 'complete'}
+def thread_evidence(now):
+    """Working directories of threads active within 14 days, and BB project sources.
+    A thread counts by where it works and when it was last active, nothing else (archived or not,
+    running or not). BB is the only thread source today; missing or unreadable, the round goes on."""
+    found = {'threads': Paths([]), 'sources': {}, 'status': 'complete'}
     try:
         bb = bb_command()
-        threads = [t for t in bb_pages(bb, 'thread', '--include-hidden') if t.get('archivedAt') is None]
-        environments = {e['id']: e for e in bb_pages(bb, 'environment')}
+        threads = bb_pages(bb, 'thread', '--include-archived', '--include-hidden')
         projects = bb_json(bb, 'project', 'list')
-        with contextlib.suppress(Exception):
-            count = bb_json(bb, 'thread', 'count')['total']
-            if sum(t.get('visibility') != 'hidden' for t in threads) < count:
-                found['status'] = f'partial: {len(threads)} threads listed, count says {count}'
     except Exception as exc:
         found['status'] = f'unavailable: {exc}'[:300]
         return found
-    active, bound = {}, {}
+    active = {}
     for thread in threads:
-        last = thread_activity(thread)
-        if last is not None and now * 1000 - last >= IDLE * 1000:
+        last = thread.get('updatedAt') or thread.get('createdAt')
+        path = thread.get('environmentPath')
+        if not path or not isinstance(last, (int, float)) or now * 1000 - last >= IDLE * 1000:
             continue
-        when = 'running' if last is None else 'last activity ' + time.strftime('%Y-%m-%d', time.localtime(last / 1000))
-        active[thread['id']] = f'BB thread {thread["id"]} ({when})'
-        env = environments.get(thread.get('environmentId') or '')
-        if env and env.get('path'):
-            bound[canonical(env['path'])] = active[thread['id']]
+        path = canonical(path)
+        if last > active.get(path, (0, ''))[0]:
+            when = time.strftime('%Y-%m-%d', time.localtime(last / 1000))
+            active[path] = (last, f'thread {thread.get("id")} (last activity {when})')
     sources = {canonical(s['path']): 'BB project source ' + p.get('id', '')
                for p in projects if isinstance(p, dict) for s in p.get('sources') or [] if s.get('path')}
-    found.update(bound=Paths(bound, bound), threads=active, sources=sources)
+    found.update(threads=Paths(active, {path: why for path, (_, why) in active.items()}), sources=sources)
     return found
-
-
-def bb_thread_of(path):
-    """BB worktree instance directories are named <thread id>-<n>."""
-    match = re.search(r'/worktrees/(thr_[a-z0-9_-]+)-\d+(/|$)', path)
-    return match[1] if match else None
 
 
 # --- in use: processes ----------------------------------------------------
 
 def process_paths():
     """cwd, exe, open files and mapped files of every process, bound unix sockets, mounts."""
-    found = {}
+    found, resolved = {}, {}  # many processes share the same files: resolve each path once per scan
     try:
         pids = [p for p in os.listdir('/proc') if p.isdigit() and int(p) != os.getpid()]
     except OSError as exc:
@@ -208,7 +189,10 @@ def process_paths():
 
     def add(value, pid):
         if value.startswith('/'):
-            found.setdefault(canonical(value.removesuffix(' (deleted)')), f'process {pid}')
+            value = value.removesuffix(' (deleted)')
+            if value not in resolved:
+                resolved[value] = canonical(value)
+            found.setdefault(resolved[value], f'process {pid}')
     for pid in pids:
         base = f'/proc/{pid}'
         try:
@@ -252,6 +236,10 @@ def walk(path, extra=(), skip=(), quiet=None):
         return info.st_mtime, info.st_blocks * 512
     latest, size, seen = info.st_mtime, info.st_blocks * 512, set()
     quiet_paths = {os.path.join(path, '.git', 'objects')} if quiet is None else set(quiet)
+    for root in extra:  # a linked tree's gitdir counts itself, like the tree root does
+        if root not in quiet_paths:
+            with contextlib.suppress(OSError):
+                latest = max(latest, os.lstat(root).st_mtime)
     stack = [(path, False), *((e, e in quiet_paths) for e in extra)]
     while stack:
         current, muted = stack.pop()
@@ -356,28 +344,60 @@ def porcelain(text):
     return out
 
 
-def secret_files(path, changes, ignored):
-    """Credential-like files whose content is not in Git history: new, modified or ignored ones.
-    Deleted files and templates (*.example and the like) are not secrets to keep."""
-    def wanted(rel):
-        name = os.path.basename(rel)
-        return CREDENTIAL.search(name) and not name.lower().endswith(TEMPLATE) and \
-            os.path.isfile(os.path.join(path, rel)) and not os.path.islink(os.path.join(path, rel))
-    found = {rel for code, rel in changes if 'D' not in code and wanted(rel)}
-    for rel in ignored:
+def gitleaks(*args, timeout=3600):
+    """Findings of `gitleaks detect` with its default rules (a tree's own .gitleaks.toml applies).
+    gitleaks logs a failed Git command and still exits 0, so anything on stderr is a failed scan."""
+    with tempfile.TemporaryDirectory(prefix='devcloud-sweep-') as scratch:
+        report = os.path.join(scratch, 'report.json')
+        result = run(['gitleaks', 'detect', *args, '--no-banner', '--no-color', '--redact', '--exit-code', '0',
+                      '--log-level', 'error', '--report-format', 'json', '--report-path', report],
+                     cwd='/', check=False, timeout=timeout)
+        if result.returncode or result.stderr.strip():
+            raise subprocess.SubprocessError('gitleaks failed: ' + ' '.join(result.stderr.split())[:200])
+        return json.loads(Path(report).read_text() or '[]')
+
+
+def scan_secrets(path, state):
+    """Set state['secrets']: files gitleaks reports whose content is not in Git history (new, modified
+    or ignored), *.example templates aside. They do not count as changes: they are saved apart."""
+    fresh = {rel for code, rel in state['changes'] if 'D' not in code}
+    found = set()
+    for finding in gitleaks('--no-git', '--source', path):
+        rel = os.path.relpath(finding['File'], path)
         full = os.path.join(path, rel)
-        if os.path.isdir(full) and not os.path.islink(full):
-            for parent, dirs, files in os.walk(full):
-                dirs[:] = [d for d in dirs if d not in SKIP_NAMES and d != '.git']
-                found.update(os.path.relpath(os.path.join(parent, f), path) for f in files
-                             if wanted(os.path.relpath(os.path.join(parent, f), path)))
-        elif wanted(rel):
+        if rel.startswith('../') or rel.endswith('.example') or os.path.islink(full) or not os.path.isfile(full):
+            continue
+        if rel in fresh or any(rel == e or rel.startswith(e + '/') for e in state['ignored']):
             found.add(rel)
-    return sorted(found)
+    state['secrets'] = sorted(found)
+    state['changed'] = [rel for _, rel in state['changes'] if rel not in found]
+
+
+def index_tree(path, gitdir):
+    """Tree of the index as it stands (staged content included), or None when Git cannot write it."""
+    with tempfile.TemporaryDirectory(prefix='devcloud-sweep-') as scratch:
+        index = os.path.join(scratch, 'index')
+        if os.path.exists(os.path.join(gitdir, 'index')):
+            shutil.copyfile(os.path.join(gitdir, 'index'), index)
+        out = git(path, 'write-tree', env={'GIT_INDEX_FILE': index}, check=False)
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def registration(path, gitdir, common):
+    """For a linked tree: the directory its gitdir names as its worktree, when that is this very
+    directory (same inode; /tmp may name /data/system-tmp) and the gitdir belongs to common."""
+    if os.path.realpath(os.path.dirname(gitdir)) != os.path.realpath(os.path.join(common, 'worktrees')):
+        return None
+    with contextlib.suppress(OSError):
+        back = Path(gitdir, 'gitdir').read_text().strip()
+        listed = os.path.dirname(os.path.normpath(os.path.join(gitdir, back)))
+        if os.path.samefile(listed, path):
+            return listed
+    return None
 
 
 def git_state(path):
-    """None when Git cannot use this tree (broken .git or lost gitdir)."""
+    """None when Git cannot use this tree (broken .git or lost gitdir). Secrets come from scan_secrets()."""
     probe = git(path, 'rev-parse', '--absolute-git-dir', check=False)
     if probe.returncode:
         return None
@@ -388,23 +408,31 @@ def git_state(path):
     # Ignored files are not changes, but a .env is usually ignored; ignored directories stay collapsed.
     ignored = [e.rstrip('/') for e in git(path, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard',
                                           '--directory').stdout.split('\0') if e]
-    stashes = git(path, 'stash', 'list', '--format=%H').stdout.split()
+    clone = gitdir == common
+    # A clone's local branches and stashes are its own; a linked tree's live on in its main repository.
+    stashes = git(path, 'stash', 'list', '--format=%H').stdout.split() if clone else []
+    branches = git(path, 'for-each-ref', '--format=%(objectname)', 'refs/heads').stdout.split() if clone else []
     origin = git(path, 'remote', 'get-url', 'origin', check=False)
-    # A clone's local branches are its own; a linked tree's other branches live on in its main repository.
-    branches = [] if gitdir != common else git(path, 'for-each-ref', '--format=%(objectname)', 'refs/heads').stdout.split()
     listing = git(path, 'worktree', 'list', '--porcelain').stdout.split('\n\n')
     # Other worktrees registered on a clone and still present (prunable ones are gone already).
-    linked = sum(1 for entry in listing[1:] if entry.strip() and '\nprunable' not in entry) if gitdir == common else 0
+    linked = sum(1 for entry in listing[1:] if entry.strip() and '\nprunable' not in entry) if clone else 0
     main = listing[0].split('\n', 1)[0].removeprefix('worktree ') if listing and listing[0].startswith('worktree ') else None
-    secrets = secret_files(path, changes, ignored)
     return {'gitdir': gitdir, 'common': common, 'head': head, 'stashes': stashes, 'linked': linked,
-            'changed': [rel for _, rel in changes if rel not in secrets], 'secrets': secrets,
-            'main': canonical(main) if main else None, 'branches': branches,
+            'changes': changes, 'ignored': ignored, 'changed': [rel for _, rel in changes], 'secrets': [],
+            'index': index_tree(path, gitdir), 'main': canonical(main) if main else None, 'branches': branches,
+            'registered': None if clone else registration(path, gitdir, common),
             'origin': origin.stdout.strip() if origin.returncode == 0 else None}
 
 
+def fingerprint(state):
+    """What must not change between saving a tree and deleting it."""
+    return (state['head'], tuple(sorted(state['branches'])), tuple(state['stashes']), state['index'],
+            tuple(state['changes']))
+
+
 def root_commits(path):
-    out = git(path, 'rev-list', '--max-parents=0', '--all', check=False, timeout=120)
+    """Root commits of HEAD's history: the tree's first commit(s)."""
+    out = git(path, 'rev-list', '--max-parents=0', 'HEAD', check=False, timeout=120)
     return set(out.stdout.split()) if out.returncode == 0 else set()
 
 
@@ -436,6 +464,13 @@ def main_workspaces(trees, evidence):
     return found
 
 
+def main_of(path):
+    """Main worktree of the repository at path (itself, or the repository a linked tree belongs to)."""
+    out = git(path, 'worktree', 'list', '--porcelain', check=False, timeout=120)
+    first = out.stdout.split('\n', 1)[0]
+    return canonical(first.removeprefix('worktree ')) if out.returncode == 0 and first.startswith('worktree ') else None
+
+
 class Destinations:
     """Find the main workspace of an idle clone: same origin URL first, then a shared root commit."""
 
@@ -458,9 +493,10 @@ class Destinations:
         candidates = []
         if state['origin']:
             local = state['origin'].removeprefix('file://')
-            if local.startswith('/') and os.path.isdir(local) and canonical(local) in self.mains:
-                candidates = [canonical(local)]  # cloned from a main workspace on this host
-            else:
+            if local.startswith('/') and os.path.isdir(local):
+                owner = main_of(local)  # cloned from a repository on this host: its main workspace
+                candidates = [owner] if owner in self.mains else []
+            if not candidates:
                 candidates = self.origins.get(normal_url(state['origin']), [])
         if not candidates:
             if self.roots is None:
@@ -473,58 +509,57 @@ class Destinations:
 
 # --- Git decisions --------------------------------------------------------
 
-def origin_heads(path):
-    out = git(path, 'ls-remote', '--symref', 'origin', 'HEAD', 'refs/heads/*', timeout=120).stdout
-    heads, default = {}, None
+def origin_default(path):
+    """Live tip of origin's default branch with its objects fetched (no ref, FETCH_HEAD or reflog
+    changes in the tree), or None when origin names no default branch."""
+    out = git(path, 'ls-remote', '--symref', 'origin', 'HEAD', timeout=120).stdout
+    ref = sha = None
     for line in out.splitlines():
         if line.startswith('ref: '):
-            default = line.split()[1]
-        else:
-            sha, ref = line.split('\t')
-            heads[ref] = sha
-    # Objects only: no ref, FETCH_HEAD or reflog changes in the tree.
-    refs = sorted(ref for ref in heads if ref.startswith('refs/heads/'))
-    if refs:
-        git(path, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin', *refs,
-            check=False, timeout=600)
-    return heads, heads.get(default)
+            ref = line.split()[1]
+        elif line.endswith('\tHEAD'):
+            sha = line.split('\t')[0]
+    if sha:
+        git(path, '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'fetch', '-q', '--no-tags',
+            '--no-write-fetch-head', '--refmap=', 'origin', ref or 'HEAD', check=False, timeout=600)
+    return sha
 
 
 def merged(path, state):
-    """Clean (secrets aside), and every local commit is upstream (reachable, cherry-equivalent or tracked)."""
+    """Clean (secrets aside), and every local tip is in origin's default branch, checked live:
+    an ancestor of it, or patch-equivalent to it without merge commits of its own."""
     if state['changed'] or state['stashes']:
         return False, 'uncommitted changes'
-    tips = set(state['branches']) | ({state['head']} if state['head'] else set())
+    tips = sorted(set(state['branches']) | ({state['head']} if state['head'] else set()))
     if not tips:
         return True, 'no commits and no changes'
     if not state['origin']:
         return False, 'no origin'
-    local = git(path, 'rev-list', *tips, '--not', '--remotes=origin').stdout.split()
-    if not local:
-        return True, 'no local-only commits'
     try:
-        heads, default = origin_heads(path)
+        default = origin_default(path)
     except subprocess.SubprocessError:
         return False, 'origin unreachable'
-    probe = git(path, 'cat-file', '--batch-check', input=''.join(sha + '\n' for sha in set(heads.values())))
-    present = [line.split()[0] for line in probe.stdout.splitlines() if line.split()[1:2] == ['commit']]
-    excluded = ''.join('^' + sha + '\n' for sha in present)
-    pending = [tip for tip in tips if git(path, 'rev-list', '--max-count=1', '--stdin',
-                                          input=tip + '\n' + excluded).stdout.strip()]
+    if not default or git(path, 'cat-file', '-e', default + '^{commit}', check=False).returncode:
+        return False, 'origin default branch unknown'
+    state['remote_default'] = default
+    pending = [tip for tip in tips if git(path, 'merge-base', '--is-ancestor', tip, default, check=False).returncode]
     if not pending:
-        return True, 'reachable from origin branches'
-    if default in present and all(
-            not any(line.startswith('+') for line in git(path, 'cherry', default, tip).stdout.splitlines())
-            for tip in pending):
-        return True, 'patch-equivalent to origin default branch'
-    return False, 'local commits not on origin'
+        return True, 'in origin default branch'
+    for tip in pending:
+        if git(path, 'rev-list', '--merges', '--max-count=1', tip, '--not', default).stdout.strip():
+            return False, 'merge commits not in origin default branch'
+        if any(line.startswith('+') for line in git(path, 'cherry', default, tip).stdout.splitlines()):
+            return False, 'local commits not in origin default branch'
+    return True, 'patch-equivalent to origin default branch'
 
 
 def decide(row, state, destinations):
-    """('delete'|'archive'|'report'|'keep', reason) for an idle tree; sets row['main']."""
+    """('delete'|'archive'|'report'|'keep', reason) for an idle tree; sets row['main'] and secrets."""
     if state is None:
         return 'report', 'Git cannot read this tree (broken .git or main repository gone)'
     if row['kind'] == 'linked':
+        if not state['registered']:
+            return 'report', "worktree registration names another directory"
         main = state['main'] or state['common']
     else:
         if state['linked']:
@@ -533,6 +568,7 @@ def decide(row, state, destinations):
         if main is None:
             return 'report', 'no main workspace found (same origin or shared root commit)'
     row['main'] = main
+    scan_secrets(row['path'], state)
     if state['secrets']:
         row['secrets'] = len(state['secrets'])
     ok, why = merged(row['path'], state)
@@ -568,49 +604,41 @@ def plan(trees, evidence, processes, now):
 
 
 def in_use(path, evidence, processes, latest, now):
-    # The thread's own environment (or a tree holding it); trees nested inside a project checkout
-    # environment are their own items with their own evidence.
-    reason = evidence['bound'].holder(path)
-    if reason:
-        return reason
-    thread = bb_thread_of(path)
-    if thread and thread in evidence['threads']:
-        return evidence['threads'][thread]
-    reason = processes.holder(path)
-    if reason:
-        return reason
-    if now - latest < IDLE:
-        return 'modified within 14 days'
-    return None
+    """Why the tree is in use, or None. A thread working in the tree (or in a directory inside it) counts;
+    trees nested inside a thread's directory are their own items with their own evidence."""
+    return (evidence['threads'].holder(path) or processes.holder(path)
+            or ('modified within 14 days' if now - latest < IDLE else None))
+
+
+def recheck(row, trees, evidence):
+    """in_use() again right now, with a fresh process scan; Git metadata this round wrote is not activity."""
+    latest, _ = activity(row['path'], row['kind'], trees, files_only=True)
+    return in_use(row['path'], evidence, process_paths(), latest, time.time())
 
 
 def tmp_report(items):
-    """Size of non-Git tmp entries; listed for the owner, never deleted."""
+    """Every non-Git tmp entry with its size, largest first; listed for the owner, never deleted."""
     rows = []
     for path in items:
         with contextlib.suppress(OSError):
             latest, size = walk(path)
             rows.append({'path': path, 'bytes': size, 'modified': time.strftime('%Y-%m-%d', time.localtime(latest))})
     rows.sort(key=lambda r: -r['bytes'])
-    return {'items': len(rows), 'bytes': sum(r['bytes'] for r in rows), 'top': rows[:TOP]}
+    return {'items': len(rows), 'bytes': sum(r['bytes'] for r in rows), 'top': rows[:TOP], 'list': rows}
 
 
 # --- act --------------------------------------------------------------------
 
 def save_secrets(row, state, day):
-    """Copy credential files to <main>/.local/devcloud-secrets/<day>/<dir>/ (0600), verify, return the dir."""
-    main = row['main']
-    target = os.path.join(main, SECRETS_DIR, day, re.sub(r'[^A-Za-z0-9._-]+', '-', os.path.basename(row['path'])) or 'tree')
+    """Copy secret files to <main>/.local/devcloud-secrets/<day>/<dir>/ (0600), verify, return the dir.
+    A .gitignore of `*` keeps the whole secrets directory out of the main workspace's Git."""
+    root = os.path.join(row['main'], SECRETS_DIR)
+    target = os.path.join(root, day, re.sub(r'[^A-Za-z0-9._-]+', '-', os.path.basename(row['path'])) or 'tree')
     if os.path.exists(target):
         target += '-' + hashlib.sha256(row['path'].encode()).hexdigest()[:8]
-    if os.path.isdir(os.path.join(main, '.git')) or os.path.isfile(os.path.join(main, '.git')):
-        ignored = git(main, 'check-ignore', '-q', os.path.join(SECRETS_DIR, 'probe'), check=False).returncode == 0
-        if not ignored:
-            exclude = os.path.join(git(main, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip(),
-                                   'info', 'exclude')
-            os.makedirs(os.path.dirname(exclude), exist_ok=True)
-            with open(exclude, 'a') as stream:
-                stream.write('\n/.local/\n')
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    if not os.path.exists(os.path.join(root, '.gitignore')):
+        Path(root, '.gitignore').write_text('*\n')
     for rel in state['secrets']:
         source, dest = os.path.join(row['path'], rel), os.path.join(target, rel)
         os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
@@ -623,33 +651,56 @@ def save_secrets(row, state, day):
     return target
 
 
+ARCHIVE_ENV = dict(GIT_AUTHOR_NAME='devcloud-sweep', GIT_AUTHOR_EMAIL='devcloud-sweep@localhost',
+                   GIT_COMMITTER_NAME='devcloud-sweep', GIT_COMMITTER_EMAIL='devcloud-sweep@localhost',
+                   GIT_AUTHOR_DATE='@0 +0000', GIT_COMMITTER_DATE='@0 +0000', GIT_LITERAL_PATHSPECS='1')
+
+
+def drop_secrets(path, state, env):
+    """Take secrets out of the index named by env: tracked ones go back to HEAD, new ones are left out."""
+    if not state['secrets']:
+        return
+    git(path, 'rm', '--cached', '-q', '--ignore-unmatch', '--pathspec-from-file=-', '--pathspec-file-nul',
+        env=env, input='\0'.join(state['secrets']) + '\0')
+    tracked = [rel for rel in state['secrets'] if state['head'] and
+               git(path, 'cat-file', '-e', f'{state["head"]}:{rel}', check=False).returncode == 0]
+    if tracked:
+        git(path, 'reset', '-q', state['head'], '--pathspec-from-file=-', '--pathspec-file-nul',
+            env=env, input='\0'.join(tracked) + '\0')
+
+
 def archive_commit(path, state):
-    """A commit holding the working tree (tracked + untracked, not ignored, no secrets), HEAD, branches, stashes."""
-    env = dict(GIT_AUTHOR_NAME='devcloud-sweep', GIT_AUTHOR_EMAIL='devcloud-sweep@localhost',
-               GIT_COMMITTER_NAME='devcloud-sweep', GIT_COMMITTER_EMAIL='devcloud-sweep@localhost',
-               GIT_AUTHOR_DATE='@0 +0000', GIT_COMMITTER_DATE='@0 +0000', GIT_LITERAL_PATHSPECS='1')
-    extra = sorted(set(state['branches']) - {state['head']}) + state['stashes']
-    if not state['changed'] and not extra and state['head']:
-        return state['head']
+    """A commit of the working tree (tracked and untracked, not ignored, no secrets). Its parents keep HEAD,
+    the staged index when it differs from HEAD, and a clone's other branches and stashes. Repeatable."""
+    if state['index'] is None:
+        raise Keep('the index cannot be saved (unresolved conflicts?)')
+    head = state['head']
+    head_tree = git(path, 'rev-parse', head + '^{tree}').stdout.strip() if head else \
+        git(path, 'mktree', input='').stdout.strip()
     with tempfile.TemporaryDirectory(prefix='devcloud-sweep-') as scratch:
-        index = os.path.join(scratch, 'index')
+        env = dict(ARCHIVE_ENV, GIT_INDEX_FILE=os.path.join(scratch, 'index'))
         if os.path.exists(os.path.join(state['gitdir'], 'index')):
-            shutil.copyfile(os.path.join(state['gitdir'], 'index'), index)
-        env['GIT_INDEX_FILE'] = index
+            shutil.copyfile(os.path.join(state['gitdir'], 'index'), env['GIT_INDEX_FILE'])
+        drop_secrets(path, state, env)
+        staged = git(path, 'write-tree', env=env).stdout.strip()
         git(path, 'add', '-A', env=env)
-        if state['secrets']:
-            # Secrets stay out of the branch: tracked ones keep their committed version, new ones are left out.
-            listed = '\0'.join(state['secrets']) + '\0'
-            git(path, 'rm', '--cached', '-q', '--ignore-unmatch', '--pathspec-from-file=-', '--pathspec-file-nul',
-                env=env, input=listed)
-            tracked = [rel for rel in state['secrets'] if state['head'] and
-                       git(path, 'cat-file', '-e', f'{state["head"]}:{rel}', check=False).returncode == 0]
-            if tracked:
-                git(path, 'reset', '-q', state['head'], '--pathspec-from-file=-', '--pathspec-file-nul',
-                    env=env, input='\0'.join(tracked) + '\0')
+        drop_secrets(path, state, env)
         tree = git(path, 'write-tree', env=env).stdout.strip()
-    parents = [arg for sha in [state['head'], *extra] if sha for arg in ('-p', sha)]
-    return git(path, 'commit-tree', tree, *parents, '-m', 'devcloud-sweep archive of ' + path, env=env).stdout.strip()
+    parents = [head] if head else []
+    if staged != head_tree:
+        parents.append(git(path, 'commit-tree', staged, *(('-p', head) if head else ()),
+                           '-m', 'devcloud-sweep index of ' + path, env=ARCHIVE_ENV).stdout.strip())
+    parents += sorted(set(state['branches']) - {head}) + state['stashes']
+    if head and tree == head_tree and parents == [head]:
+        return head
+    return git(path, 'commit-tree', tree, *(arg for sha in parents for arg in ('-p', sha)),
+               '-m', 'devcloud-sweep archive of ' + path, env=ARCHIVE_ENV).stdout.strip()
+
+
+def upload_findings(path, sha, base):
+    """gitleaks findings in the commits pushing sha would upload: everything not in base (origin's
+    default branch). -m makes gitleaks read merge commits (stashes, the archive commit) too."""
+    return gitleaks('--source', path, '--log-opts', f'-m {sha}' + (f' --not {base}' if base else ''))
 
 
 def branch_name(path, day, existing, sha):
@@ -665,16 +716,22 @@ def branch_name(path, day, existing, sha):
     return name, False
 
 
+def remote_refs(path, url, pattern):
+    lines = git(path, 'ls-remote', url, pattern, timeout=120).stdout.splitlines()
+    return {ref: sha for sha, ref in (line.split('\t', 1) for line in lines)}
+
+
 def push_archive(path, sha, day):
-    """Push sha to origin as devcloud-archive/<day>/<dir>; return the branch once read back."""
-    existing = dict(reversed(line.split('\t')) for line in git(
-        path, 'ls-remote', 'origin', 'refs/heads/devcloud-archive/*', timeout=120).stdout.splitlines())
-    name, done = branch_name(path, day, existing, sha)
+    """Push sha to origin as devcloud-archive/<day>/<dir>; return the branch once every push URL reads it back."""
+    urls = git(path, 'remote', 'get-url', '--push', '--all', 'origin').stdout.split()
+    if not urls:
+        raise subprocess.SubprocessError('origin has no push URL')
+    name, done = branch_name(path, day, remote_refs(path, urls[0], 'refs/heads/devcloud-archive/*'), sha)
     if not done:
         git(path, 'push', '--no-verify', '-q', 'origin', f'{sha}:{name}', timeout=900)
-    out = git(path, 'ls-remote', 'origin', name, timeout=120).stdout.split()
-    if not out or out[0] != sha:
-        raise Keep('pushed archive branch does not read back the same SHA')
+    for url in urls:
+        if remote_refs(path, url, name).get(name) != sha:
+            raise Keep('pushed archive branch does not read back the same SHA')
     return name
 
 
@@ -698,44 +755,48 @@ def local_archive(row, state, sha, day):
     return name
 
 
-def remove(row, trees, now, processes):
-    """Recheck processes and recent change, then delete through Git for linked trees."""
+def remove(row, trees, saved, evidence):
+    """Delete a saved tree once it is still unused right now and unchanged since it was saved."""
     path = row['path']
-    latest, _ = activity(path, row['kind'], trees, files_only=True)
-    reason = processes.holder(path) or ('modified within 14 days' if now - latest < IDLE else None)
+    reason = recheck(row, trees, evidence)
     if reason:
         raise Keep('in use: ' + reason)
     state = git_state(path)
-    if row['kind'] == 'linked' and state:
+    if state is None:
+        raise Keep('Git cannot read this tree any more')
+    if fingerprint(state) != fingerprint(saved):
+        raise Keep('changed after it was saved')
+    if row['kind'] == 'linked':
+        if not state['registered']:
+            raise Keep('worktree registration names another directory')
         # Everything is saved by now, so --force only overrides "contains changes"; a locked tree stays.
-        registered = os.path.join(state['gitdir'], 'gitdir')
-        target = os.path.dirname(open(registered).read().strip()) if os.path.isfile(registered) else path
-        result = git(state['common'], 'worktree', 'remove', '--force', target, check=False)
+        result = git(state['common'], 'worktree', 'remove', '--force', state['registered'], check=False)
         if result.returncode:
             raise Keep('git refused: ' + (' '.join(result.stderr.split()) or 'unknown'))
         return
-    if state:
-        git(path, 'worktree', 'prune', check=False)
-        if git(path, 'worktree', 'list', '--porcelain').stdout.count('worktree ') > 1:
-            raise Keep('main workspace: has linked worktrees')
+    if canonical(git(path, 'rev-parse', '--show-toplevel').stdout.strip()) != path:
+        raise Keep('not the top of its repository')
+    git(path, 'worktree', 'prune', check=False)
+    if git(path, 'worktree', 'list', '--porcelain').stdout.count('worktree ') > 1:
+        raise Keep('main workspace: has linked worktrees')
     shutil.rmtree(path)
 
 
 def execute(rows, trees, day, log):
-    processes, taken = process_paths(), time.monotonic()
+    evidence = thread_evidence(time.time())  # read again: planning takes a while
     for row in rows:
         if row['action'] not in ('delete', 'archive'):
             continue
-        if time.monotonic() - taken > 60:
-            processes, taken = process_paths(), time.monotonic()
         try:
-            latest, _ = activity(row['path'], row['kind'], trees, files_only=True)
-            reason = processes.holder(row['path']) or ('modified within 14 days' if time.time() - latest < IDLE else None)
+            reason = recheck(row, trees, evidence)
             if reason:
                 raise Keep('in use: ' + reason)
             state = git_state(row['path'])
             if state is None:
                 raise Keep('Git cannot read this tree any more')
+            if row['kind'] == 'linked' and not state['registered']:
+                raise Keep('worktree registration names another directory')
+            scan_secrets(row['path'], state)
             ok, why = merged(row['path'], state)
             if (row['action'] == 'delete') != ok:
                 raise Keep('state changed after plan: ' + why)
@@ -746,13 +807,15 @@ def execute(rows, trees, day, log):
                 try:
                     if not state['origin']:
                         raise subprocess.SubprocessError('no origin')
+                    if upload_findings(row['path'], row['sha'], state.get('remote_default')):
+                        raise Keep('gitleaks found secrets in the commits to upload')
                     row['branch'] = push_archive(row['path'], row['sha'], day)
                     row['stored'] = 'origin ' + redact(state['origin'])
                 except (subprocess.SubprocessError, Keep) as exc:
                     row['push_error'] = redact(' '.join((getattr(exc, 'stderr', '') or str(exc)).split()))[:300]
                     row['branch'] = local_archive(row, state, row['sha'], day)
                     row['stored'] = 'local ' + (state['common'] if row['kind'] == 'linked' else row['main'])
-            remove(row, trees, time.time(), processes)
+            remove(row, trees, state, evidence)
             row['result'] = 'removed'
         except Keep as exc:
             row.update(result='kept', reason=str(exc))
@@ -767,7 +830,7 @@ def execute(rows, trees, day, log):
 def category(row):
     """Report bucket: outcome, action and the rule that decided it (without per-item details)."""
     reason = row['reason']
-    reason = re.sub(r'^(in use: (?:BB thread|process)) .*', r'\1', reason)
+    reason = re.sub(r'^(in use: (?:thread|process)) .*', r'\1', reason)
     reason = re.sub(r'^(main workspace: BB project source) .*', r'\1', reason)
     if not reason.startswith(('in use: ', 'main workspace: ', 'merged: ')):
         reason = reason.split(':')[0]
@@ -831,7 +894,9 @@ def main(argv=None):
             timings[name] = round(time.monotonic() - clock, 1)
             clock = time.monotonic()
             print(f'devcloud-sweep: {name} done in {timings[name]}s', file=sys.stderr, flush=True)
-        evidence = bb_evidence(time.time())
+        if not shutil.which('gitleaks'):
+            raise Abort('gitleaks not found: secrets cannot be told apart')
+        evidence = thread_evidence(time.time())
         report['bb'] = evidence['status']
         processes = process_paths()
         lap('evidence')
@@ -842,7 +907,7 @@ def main(argv=None):
         report['tmp'] = tmp_report(tmp_items(trees))
         lap('tmp')
         if args.execute:
-            execute(rows, trees, stamp[:8], state_dir / f'devcloud-sweep-{stamp}.jsonl')
+            execute(rows, trees, time.strftime('%Y%m%d'), state_dir / f'devcloud-sweep-{stamp}.jsonl')
             lap('execute')
         report.update(complete=True, items=rows)
     except Abort as exc:
@@ -856,7 +921,10 @@ def main(argv=None):
     report['archived'] = [{k: row.get(k) for k in ('path', 'stored', 'branch', 'sha', 'result', 'push_error')}
                           for row in report['items'] if row.get('branch')]
     (state_dir / f'devcloud-sweep-{stamp}.json').write_text(json.dumps(report, indent=1))
-    print(json.dumps({k: report[k] for k in report if k not in ('items', 'decide', 'archived')}, indent=1))
+    shown = {k: report[k] for k in report if k not in ('items', 'decide', 'archived')}
+    if 'tmp' in shown:
+        shown['tmp'] = {k: v for k, v in shown['tmp'].items() if k != 'list'}
+    print(json.dumps(shown, indent=1))
     return 0 if report['complete'] else 3
 
 

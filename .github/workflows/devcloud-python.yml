@@ -36,6 +36,11 @@ jobs:
           python-version: '3.12'
       - name: Install pytest
         run: python -m pip install pytest==8.4.2
+      - name: Install gitleaks (the Git sweep's secret scanner, same release as the host)
+        run: |
+          curl -sSfL -o /tmp/gitleaks.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.18.2/gitleaks_8.18.2_linux_x64.tar.gz
+          echo '6298c9235dfc9278c14b28afd9b7fa4e6f4a289cb1974bd27949fc1e9122bdee  /tmp/gitleaks.tgz' | sha256sum -c -
+          sudo tar -xzf /tmp/gitleaks.tgz -C /usr/local/bin gitleaks
       - name: Run DevCloud suite
         # As root, like the host: the sweep aborts when any /proc entry is unreadable.
         run: sudo "$(command -v python)" -m pytest -q -r s -p no:cacheprovider tests/test_devcloud*.py tests/test_patrol*.py

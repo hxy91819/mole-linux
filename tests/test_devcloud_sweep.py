@@ -1,5 +1,6 @@
 """Unit tests for devcloud_sweep.py, one or more per rule. The end-to-end run is in
 test_devcloud_sweep_acceptance.py."""
+import base64
 import importlib.util
 import os
 from pathlib import Path
@@ -64,82 +65,112 @@ def stash(work):
     return sha
 
 
-def evidence(m, bound=None, threads=None, sources=None):
-    bound = {m.canonical(p): r for p, r in (bound or {}).items()}
-    return {'bound': m.Paths(bound, bound), 'threads': threads or {}, 'sources': sources or {}, 'status': 'complete'}
+def token():
+    """A GitHub token gitleaks reports, built at run time so this file holds no literal token."""
+    return 'ghp_' + 'Ab1Cd2Ef3Gh4' * 3
+
+
+def private_key():
+    return ('-----BEGIN RSA ' + 'PRIVATE KEY-----\n' + base64.b64encode(bytes(range(96))).decode()
+            + '\n-----END RSA ' + 'PRIVATE KEY-----\n')
+
+
+def evidence(m, threads=None, sources=None):
+    threads = {m.canonical(p): r for p, r in (threads or {}).items()}
+    return {'threads': m.Paths(threads, threads), 'sources': sources or {}, 'status': 'complete'}
 
 
 def idle(m, path, ev=None, processes=None):
     return m.in_use(m.canonical(str(path)), ev or evidence(m), processes or m.Paths([]), OLD, time.time())
 
 
-# --- in use: BB threads active within 14 days (auxiliary) -------------------
+def state_of(m, path):
+    """git_state() plus the secret scan, as decide() and execute() see it."""
+    path = m.canonical(str(path))
+    state = m.git_state(path)
+    m.scan_secrets(path, state)
+    return state
 
-def fake_bb(m, monkeypatch, threads, count=None, environments=(), projects=(), page=2):
+
+# --- in use: threads active within 14 days (auxiliary) ----------------------
+
+def fake_bb(m, monkeypatch, threads, projects=(), page=2):
     monkeypatch.setattr(m, 'bb_command', lambda: ['bb'])
     monkeypatch.setattr(m, 'BB_PAGE', page)
+    calls = []
 
     def bb_json(_bb, *args):
-        if args[:2] == ('thread', 'count'):
-            return {'total': sum(t['archivedAt'] is None for t in threads) if count is None else count}
+        calls.append(args)
         if args[:2] == ('project', 'list'):
             return list(projects)
-        rows = {'thread': threads, 'environment': list(environments)}[args[0]]
         offset, limit = int(args[args.index('--offset') + 1]), int(args[args.index('--limit') + 1])
-        return rows[offset:offset + limit]
+        return threads[offset:offset + limit]
     monkeypatch.setattr(m, 'bb_json', bb_json)
+    return calls
 
 
-def thread(i, env=None, days=1, status='idle', archived=None):
+def thread(i, path=None, days=1, **extra):
     at = (time.time() - days * 86400) * 1000
-    return {'id': f'thr_{i}', 'environmentId': env, 'archivedAt': archived, 'visibility': 'visible',
-            'status': status, 'updatedAt': at, 'createdAt': at}
+    return {'id': f'thr_{i}', 'environmentPath': str(path) if path else None, 'updatedAt': at, 'createdAt': at,
+            **extra}
 
 
-def test_thread_active_within_14_days_keeps_its_environment_and_worktree_directory(m, monkeypatch, tmp_path):
-    threads = [thread('new', 'env_new', days=13), thread('old', 'env_old', days=15),
-               thread('run', 'env_run', days=40, status='active'), thread('gone', 'env_gone', days=1, archived=1)]
-    envs = [{'id': f'env_{n}', 'path': str(tmp_path / n)} for n in ('new', 'old', 'run', 'gone')]
-    fake_bb(m, monkeypatch, threads, environments=envs)
-    ev = m.bb_evidence(time.time())
+def test_a_thread_counts_by_its_directory_and_last_activity_only(m, monkeypatch, tmp_path):
+    threads = [thread('new', tmp_path / 'new', days=13), thread('old', tmp_path / 'old', days=15),
+               thread('run', tmp_path / 'run', days=40, status='active', queuedWork='queued'),
+               thread('arch', tmp_path / 'arch', days=1, archivedAt=1)]
+    calls = fake_bb(m, monkeypatch, threads)
+    ev = m.thread_evidence(time.time())
     assert ev['status'] == 'complete'
-    assert idle(m, tmp_path / 'new', ev).startswith('BB thread thr_new (last activity ')
-    assert idle(m, tmp_path / 'run', ev) == 'BB thread thr_run (running)'
-    assert idle(m, tmp_path / 'old', ev) is None and idle(m, tmp_path / 'gone', ev) is None
-    assert idle(m, tmp_path / 'worktrees' / 'thr_new-2' / 'repo', ev).startswith('BB thread thr_new')
-    assert idle(m, tmp_path / 'worktrees' / 'thr_old-1' / 'repo', ev) is None
+    assert idle(m, tmp_path / 'new', ev).startswith('thread thr_new (last activity ')
+    assert idle(m, tmp_path / 'arch', ev).startswith('thread thr_arch')  # archived, yet active 1 day ago
+    assert idle(m, tmp_path / 'old', ev) is None
+    assert idle(m, tmp_path / 'run', ev) is None  # run status is not looked at, only the last activity
+    assert all('--include-archived' in c for c in calls if c[0] == 'thread')
 
 
-def test_trees_nested_in_an_active_environment_are_judged_on_their_own(m, tmp_path):
-    ev = evidence(m, {str(tmp_path / 'checkout'): 'BB thread thr_a (running)'})
-    assert idle(m, tmp_path / 'checkout', ev) == 'BB thread thr_a (running)'
-    assert idle(m, tmp_path, ev) == 'BB thread thr_a (running)'  # deleting it would delete the environment
+def test_trees_nested_in_an_active_thread_directory_are_judged_on_their_own(m, tmp_path):
+    ev = evidence(m, {str(tmp_path / 'checkout'): 'thread thr_a (last activity 2026-12-21)'})
+    assert idle(m, tmp_path / 'checkout', ev).startswith('thread thr_a')
+    assert idle(m, tmp_path, ev).startswith('thread thr_a')  # deleting it would delete the thread's directory
     assert idle(m, tmp_path / 'checkout' / '.worktrees' / 'feature', ev) is None
 
 
-def test_bb_threads_are_read_across_pages(m, monkeypatch, tmp_path):
-    threads = [thread(i) for i in range(4)] + [thread(9, 'env_9')]
-    fake_bb(m, monkeypatch, threads, environments=[{'id': 'env_9', 'path': str(tmp_path / 'e')}])
-    ev = m.bb_evidence(time.time())
-    assert set(ev['threads']) == {f'thr_{i}' for i in (0, 1, 2, 3, 9)}
-    assert ev['bound'].holder(m.canonical(str(tmp_path / 'e'))).startswith('BB thread thr_9')
+def test_threads_are_read_across_pages(m, monkeypatch, tmp_path):
+    threads = [thread(i, tmp_path / str(i)) for i in range(5)]
+    fake_bb(m, monkeypatch, threads)
+    ev = m.thread_evidence(time.time())
+    assert all(idle(m, tmp_path / str(i), ev) for i in range(5))
 
 
-def test_partial_or_missing_bb_never_stops_the_round(m, monkeypatch):
-    fake_bb(m, monkeypatch, [thread(1)], count=3)
-    ev = m.bb_evidence(time.time())
-    assert ev['status'].startswith('partial') and set(ev['threads']) == {'thr_1'}
+def test_missing_or_broken_bb_never_stops_the_round(m, monkeypatch):
     def broken(*_args):
         raise OSError('bb: connection refused')
+    monkeypatch.setattr(m, 'bb_command', lambda: ['bb'])
     monkeypatch.setattr(m, 'bb_json', broken)
-    ev = m.bb_evidence(time.time())
-    assert ev['status'].startswith('unavailable') and not ev['threads'] and not ev['sources']
+    ev = m.thread_evidence(time.time())
+    assert ev['status'].startswith('unavailable') and not ev['threads'].items and not ev['sources']
 
 
 def test_host_without_bb_is_judged_on_files_and_processes_only(m, monkeypatch):
     monkeypatch.delenv('BB_CLI', raising=False)
-    ev = m.bb_evidence(time.time())
-    assert ev['status'] == 'unavailable: BB_CLI is not set' and not ev['threads']
+    ev = m.thread_evidence(time.time())
+    assert ev['status'] == 'unavailable: BB_CLI is not set' and not ev['threads'].items
+
+
+def test_launcher_starts_the_sweep_without_bb(tmp_path):
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    (bin_dir / 'systemctl').write_text('#!/bin/sh\nexit 3\n')  # no sweep running
+    (bin_dir / 'systemd-run').write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {tmp_path}/args\n')
+    for tool in ('systemctl', 'systemd-run'):
+        (bin_dir / tool).chmod(0o755)
+    env = {'PATH': f'{bin_dir}:/usr/bin:/bin', 'HOME': str(tmp_path), 'BB_CLI': str(tmp_path / 'no-bb')}
+    out = subprocess.run(['bash', str(SCRIPT.with_name('devcloud_sweep_run.sh')), '--execute'],
+                         env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    args = (tmp_path / 'args').read_text().splitlines()
+    assert args[-1] == '--execute' and not any(a.startswith('--setenv=BB_CLI') for a in args)
 
 
 # --- in use: processes ------------------------------------------------------
@@ -207,6 +238,19 @@ def test_linked_tree_counts_its_gitdir(m, tmp_path):
     assert time.time() - latest < m.IDLE
 
 
+def test_linked_tree_counts_the_gitdir_directory_itself(m, tmp_path):
+    """mono2/.worktrees/hermes-0225-adapted: only its gitdir's own mtime was recent."""
+    work, _ = repo(tmp_path)
+    linked = tmp_path / 'linked'
+    git(work, 'worktree', 'add', '-q', '-b', 'side', str(linked))
+    age(tmp_path)
+    gitdir = work / '.git' / 'worktrees' / 'linked'
+    nine = time.time() - 9 * 86400
+    os.utime(gitdir, (nine, nine))
+    latest, _ = m.activity(m.canonical(str(linked)), 'linked')
+    assert time.time() - latest < m.IDLE
+
+
 # --- main workspaces --------------------------------------------------------
 
 def test_main_workspaces_are_project_sources_top_level_code_repos_and_repos_with_worktrees(m, tmp_path, monkeypatch):
@@ -251,6 +295,20 @@ def test_main_workspace_of_a_clone_is_found_by_origin_local_path_or_root_commit(
     assert d.find(c(main), m.git_state(c(main))) is None  # a main workspace is never its own destination
 
 
+def test_a_clone_of_a_linked_worktree_belongs_to_that_worktree_s_repository(m, tmp_path, monkeypatch):
+    """mono2 fixtures cloned from a mono2 worktree went to another project sharing a root commit."""
+    mono, origin = repo(tmp_path / 'deep', 'mono')
+    linked = tmp_path / 'deep' / 'env'
+    git(mono, 'worktree', 'add', '-q', '-b', 'env', str(linked))
+    other = tmp_path / 'code' / 'other'
+    git(tmp_path, 'clone', '-q', str(origin), str(other))  # shares the root commit, ranks first
+    fixture = tmp_path / 'fixture'
+    git(tmp_path, 'clone', '-q', str(linked), str(fixture))
+    monkeypatch.setattr(m, 'CODE_ROOT', m.canonical(str(tmp_path / 'code')))
+    c = lambda p: m.canonical(str(p))
+    assert destinations(m, mono, other).find(c(fixture), m.git_state(c(fixture))) == c(mono)
+
+
 # --- idle Git trees ---------------------------------------------------------
 
 def decide(m, path, *mains):
@@ -268,20 +326,52 @@ def with_main(tmp_path):
     return work, origin, main
 
 
-def test_merged_when_clean_without_local_commits(m, tmp_path):
+def test_merged_when_clean_and_in_origin_default_branch(m, tmp_path):
     work, _, main = with_main(tmp_path)
     (result, row) = decide(m, work, main)
-    assert result == ('delete', 'merged: no local-only commits') and row['main'] == m.canonical(str(main))
+    assert result == ('delete', 'merged: in origin default branch') and row['main'] == m.canonical(str(main))
 
 
-def test_merged_when_commits_reach_origin_through_other_pushes(m, tmp_path):
+def test_merged_when_commits_reach_origin_default_through_other_pushes(m, tmp_path):
     work, origin, main = with_main(tmp_path)
     git(work, 'commit', '-q', '--allow-empty', '-m', 'local')
     other = tmp_path / 'other'
     git(tmp_path, 'clone', '-q', str(origin), str(other))
     git(other, 'pull', '-q', '--ff-only', str(work), 'main')
     git(other, 'push', '-q', 'origin', 'main')
-    assert decide(m, work, main)[0] == ('delete', 'merged: reachable from origin branches')
+    assert decide(m, work, main)[0] == ('delete', 'merged: in origin default branch')
+
+
+def test_commits_only_on_another_origin_branch_are_archived(m, tmp_path):
+    work, _, main = with_main(tmp_path)
+    git(work, 'commit', '-q', '--allow-empty', '-m', 'feature')
+    git(work, 'push', '-q', 'origin', 'HEAD:refs/heads/feature')
+    assert decide(m, work, main)[0] == ('archive', 'local commits not in origin default branch')
+
+
+def test_stale_tracking_refs_of_a_vanished_origin_are_not_proof(m, tmp_path):
+    """bj8-takeover-master-baseline: origin was gone, its tracking refs still held HEAD."""
+    work, origin, main = with_main(tmp_path)
+    shutil.rmtree(origin)
+    assert git(work, 'branch', '-r', '--contains', 'HEAD')
+    assert decide(m, work, main)[0] == ('archive', 'origin unreachable')
+
+
+def test_local_merge_commits_are_archived_even_if_their_parents_are_upstream(m, tmp_path):
+    work, origin, main = with_main(tmp_path)
+    other = tmp_path / 'other'
+    git(tmp_path, 'clone', '-q', str(origin), str(other))
+    (other / 'b.txt').write_text('b\n')
+    git(other, 'add', 'b.txt')
+    git(other, 'commit', '-qm', 'b upstream')
+    git(other, 'push', '-q', 'origin', 'main')
+    git(work, 'checkout', '-q', '-b', 'side')
+    (work / 'b.txt').write_text('b\n')
+    git(work, 'add', 'b.txt')
+    git(work, 'commit', '-qm', 'b locally')
+    git(work, 'checkout', '-q', 'main')
+    git(work, 'merge', '-q', '--no-ff', '-m', 'merge side', 'side')
+    assert decide(m, work, main)[0] == ('archive', 'merge commits not in origin default branch')
 
 
 def test_merged_when_patch_equivalent_to_origin_default(m, tmp_path):
@@ -299,9 +389,10 @@ def test_merged_when_patch_equivalent_to_origin_default(m, tmp_path):
     (lambda w: (w / 'a.txt').write_text('edit'), 'uncommitted changes'),
     (lambda w: (w / 'new.txt').write_text('new'), 'uncommitted changes'),
     (stash, 'uncommitted changes'),
-    (lambda w: git(w, 'commit', '-q', '--allow-empty', '-m', 'local'), 'local commits not on origin'),
+    (lambda w: (w / 'staged.txt').write_text('s') and git(w, 'add', 'staged.txt'), 'uncommitted changes'),
+    (lambda w: git(w, 'commit', '-q', '--allow-empty', '-m', 'local'), 'local commits not in origin default branch'),
     (lambda w: git(w, 'branch', 'feature', git(w, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'x')),
-     'local commits not on origin'),
+     'local commits not in origin default branch'),
 ])
 def test_unmerged_trees_are_archived(m, tmp_path, change, reason):
     work, _, main = with_main(tmp_path)
@@ -326,6 +417,17 @@ def test_without_a_main_workspace_the_tree_is_reported(m, tmp_path):
     assert decide(m, merged_clone)[0][0] == 'report'
 
 
+def test_linked_tree_whose_registration_names_another_directory_is_reported(m, tmp_path):
+    """release-train-r2-source: its gitdir's back-link named a different directory."""
+    work, _ = repo(tmp_path)
+    linked = tmp_path / 'linked'
+    git(work, 'worktree', 'add', '-q', '--detach', str(linked))
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    (work / '.git' / 'worktrees' / 'linked' / 'gitdir').write_text(str(elsewhere / '.git') + '\n')
+    assert decide(m, linked)[0] == ('report', 'worktree registration names another directory')
+
+
 def test_unreadable_git_tree_is_reported(m, tmp_path):
     broken = tmp_path / 'broken'
     broken.mkdir()
@@ -342,70 +444,126 @@ def test_linked_worktree_main_is_its_main_repository(m, tmp_path):
     assert result == ('archive', 'uncommitted changes') and row['main'] == m.canonical(str(work))
 
 
-# --- secrets ----------------------------------------------------------------
+# --- secrets (gitleaks) ---------------------------------------------------
 
-def test_secrets_are_new_modified_or_ignored_credential_files_but_not_deletions_or_templates(m, tmp_path):
+def test_secrets_are_files_gitleaks_reports_outside_git_history(m, tmp_path):
     work, _, main = with_main(tmp_path)
-    for name in ('tracked.pem', 'gone.key', '.env.example'):
-        (work / name).write_text('committed')
-    (work / '.gitignore').write_text('config/\n.env\n')
+    (work / 'committed.env').write_text('GITHUB_TOKEN=' + token() + '\n')
+    (work / 'rotated.pem').write_text('placeholder\n')
+    (work / '.gitignore').write_text('config/\n')
     git(work, 'add', '-A')
     git(work, 'commit', '-qm', 'files')
-    (work / 'tracked.pem').write_text('rotated')            # modified tracked secret
-    (work / 'gone.key').unlink()                             # deleted: nothing to keep
-    (work / '.env.example').write_text('TOKEN=\nX=1\n')      # template
-    (work / '.env').write_text('TOKEN=real')                 # ignored
+    (work / 'rotated.pem').write_text(private_key())              # modified tracked file
     (work / 'config' / 'deep').mkdir(parents=True)
-    (work / 'config' / 'deep' / 'credentials.json').write_text('{}')  # inside an ignored directory
-    (work / 'id_ed25519').write_text('key')                  # untracked
-    state = m.git_state(m.canonical(str(work)))
-    assert state['secrets'] == ['.env', 'config/deep/credentials.json', 'id_ed25519', 'tracked.pem']
-    assert 'gone.key' in state['changed'] and '.env.example' in state['changed']
-    assert 'tracked.pem' not in state['changed']
+    (work / 'config' / 'deep' / 'app.yml').write_text('token: ' + token() + '\n')  # inside an ignored dir
+    (work / 'id_ed25519_sk').write_text(private_key())            # untracked, any name
+    (work / '.env.example').write_text('GITHUB_TOKEN=' + token() + '\n')  # template
+    (work / 'notes.txt').write_text('no secret here\n')
+    state = state_of(m, work)
+    assert state['secrets'] == ['config/deep/app.yml', 'id_ed25519_sk', 'rotated.pem']
+    assert sorted(state['changed']) == ['.env.example', 'notes.txt']  # committed.env is history already
+
+
+def test_a_failed_gitleaks_scan_is_an_error_not_a_clean_tree(m, tmp_path):
+    with pytest.raises(subprocess.SubprocessError, match='gitleaks failed'):
+        m.gitleaks('--source', str(tmp_path), '--log-opts', 'no-such-revision')
 
 
 def test_only_secrets_left_counts_as_merged(m, tmp_path):
     work, _, main = with_main(tmp_path)
-    (work / '.env').write_text('TOKEN=x')
+    (work / '.env').write_text('GITHUB_TOKEN=' + token() + '\n')
     (result, row) = decide(m, work, main)
-    assert result == ('delete', 'merged: no local-only commits') and row['secrets'] == 1
+    assert result == ('delete', 'merged: in origin default branch') and row['secrets'] == 1
 
 
-def test_save_secrets_copies_with_0600_and_keeps_local_out_of_git(m, tmp_path):
+def test_save_secrets_copies_with_0600_and_keeps_its_directory_out_of_git(m, tmp_path):
     work, _, main = with_main(tmp_path)
     (work / 'sub').mkdir()
-    (work / 'sub' / '.env').write_text('TOKEN=x')
-    state = m.git_state(m.canonical(str(work)))
+    (work / 'sub' / '.env').write_text('GITHUB_TOKEN=' + token() + '\n')
+    state = state_of(m, work)
     row = {'path': m.canonical(str(work)), 'main': m.canonical(str(main))}
     target = m.save_secrets(row, state, '20261222')
     assert target == m.canonical(str(main / '.local' / 'devcloud-secrets' / '20261222' / 'work'))
     saved = Path(target) / 'sub' / '.env'
-    assert saved.read_text() == 'TOKEN=x' and stat.S_IMODE(saved.stat().st_mode) == 0o600
+    assert saved.read_text().startswith('GITHUB_TOKEN=') and stat.S_IMODE(saved.stat().st_mode) == 0o600
     assert (work / 'sub' / '.env').exists()  # copied; the tree itself is removed later
-    assert git(main, 'status', '--porcelain') == ''  # .local is excluded from the main workspace
+    assert git(main, 'status', '--porcelain', '--untracked-files=all') == ''
+    assert not (main / '.git' / 'info' / 'exclude').exists() or '.local' not in (main / '.git' / 'info' / 'exclude').read_text()
     assert m.save_secrets(row, state, '20261222').startswith(target + '-')  # a second copy never overwrites
 
 
 def test_archive_commit_holds_everything_but_secrets_and_is_repeatable(m, tmp_path):
     work, _ = repo(tmp_path)
-    (work / 'tracked.env').write_text('committed')
-    (work / '.env').write_text('placeholder')
+    (work / 'tracked.env').write_text('placeholder\n')
     git(work, 'add', '-A')
     git(work, 'commit', '-qm', 'env')
     stashed = stash(work)
     (work / 'a.txt').write_text('edited\n')
     (work / 'untracked.txt').write_text('u\n')
-    (work / '.env').write_text('TOKEN=real')
-    (work / 'new.pem').write_text('PRIVATE KEY')
-    state = m.git_state(str(work))
+    (work / 'tracked.env').write_text('GITHUB_TOKEN=' + token() + '\n')
+    (work / 'new.pem').write_text(private_key())
+    state = state_of(m, work)
     first, second = m.archive_commit(str(work), state), m.archive_commit(str(work), state)
     assert first == second
     assert git(work, 'show', first + ':a.txt') == 'edited'
     assert git(work, 'show', first + ':untracked.txt') == 'u'
-    assert git(work, 'show', first + ':.env') == 'placeholder'  # the committed version, not the secret
+    assert git(work, 'show', first + ':tracked.env') == 'placeholder'  # the committed version, not the secret
     assert 'new.pem' not in git(work, 'ls-tree', '--name-only', first)
     assert state['stashes'] == [stashed] and git(work, 'rev-parse', first + '^2') == stashed
-    assert git(work, 'status', '--porcelain') == 'M .env\n M a.txt\n?? new.pem\n?? untracked.txt'
+    assert git(work, 'status', '--porcelain') == 'M a.txt\n M tracked.env\n?? new.pem\n?? untracked.txt'
+
+
+def test_archive_keeps_content_that_exists_only_in_the_index(m, tmp_path):
+    """oc-legacy-profile-fix-20261024: no commits, files staged and then deleted from disk."""
+    work = tmp_path / 'staged-only'
+    git(tmp_path, 'init', '-q', str(work))
+    (work / 'kept.txt').write_text('only in the index\n')
+    git(work, 'add', 'kept.txt')
+    (work / 'kept.txt').unlink()
+    state = state_of(m, work)
+    assert state['head'] is None and state['changed'] == ['kept.txt']
+    sha = m.archive_commit(str(work), state)
+    assert git(work, 'show', sha + '^1:kept.txt') == 'only in the index'
+    assert 'kept.txt' not in git(work, 'ls-tree', '--name-only', sha)  # the working tree, as it is
+
+
+def test_staged_version_differing_from_the_file_is_kept_too(m, tmp_path):
+    work, _ = repo(tmp_path)
+    (work / 'a.txt').write_text('staged\n')
+    git(work, 'add', 'a.txt')
+    (work / 'a.txt').write_text('on disk\n')
+    sha = m.archive_commit(str(work), state_of(m, work))
+    assert git(work, 'show', sha + ':a.txt') == 'on disk'
+    assert git(work, 'show', sha + '^2:a.txt') == 'staged'
+
+
+def test_linked_tree_does_not_carry_its_repository_s_stashes_or_branches(m, tmp_path):
+    work, _ = repo(tmp_path)
+    stash(work)
+    git(work, 'branch', 'other')
+    linked = tmp_path / 'linked'
+    git(work, 'worktree', 'add', '-q', '--detach', str(linked))
+    state = state_of(m, linked)
+    assert state['stashes'] == [] and state['branches'] == []
+    assert m.archive_commit(str(linked), state) == state['head']  # nothing of its own to save
+
+
+def test_upload_scan_reads_stashes_and_other_parents(m, tmp_path):
+    work, _ = repo(tmp_path)
+    base = git(work, 'rev-parse', 'HEAD')
+    (work / 'clean.txt').write_text('nothing\n')
+    clean = m.archive_commit(str(work), state_of(m, work))
+    assert m.upload_findings(str(work), clean, base) == []
+    (work / 'leak.txt').write_text('GITHUB_TOKEN=' + token() + '\n')
+    git(work, 'add', 'leak.txt')
+    tree = git(work, 'write-tree')
+    git(work, 'rm', '-q', '--cached', 'leak.txt')
+    (work / 'leak.txt').unlink()
+    index = git(work, 'commit-tree', tree, '-p', 'HEAD', '-m', 'index on main')
+    wip = git(work, 'commit-tree', tree, '-p', 'HEAD', '-p', index, '-m', 'WIP on main')
+    git(work, 'update-ref', '--create-reflog', '-m', 'WIP on main', 'refs/stash', wip)
+    sha = m.archive_commit(str(work), state_of(m, work))
+    assert {f['File'] for f in m.upload_findings(str(work), sha, base)} == {'leak.txt'}
 
 
 # --- archive branches -------------------------------------------------------
@@ -422,6 +580,18 @@ def test_push_reuses_a_branch_with_the_same_sha_and_avoids_name_clashes(m, tmp_p
     other = m.archive_commit(str(work), m.git_state(str(work)))
     clash = m.push_archive(str(work), other, '20261221')
     assert clash.startswith(branch + '-') and git(origin, 'rev-parse', clash) == other
+
+
+def test_push_reads_back_from_the_push_url(m, tmp_path):
+    work, origin = repo(tmp_path)
+    mirror = tmp_path / 'push-target.git'
+    git(tmp_path, 'clone', '-q', '--bare', str(origin), str(mirror))
+    git(work, 'remote', 'set-url', '--push', 'origin', str(mirror))
+    (work / 'a.txt').write_text('edited\n')
+    sha = m.archive_commit(str(work), state_of(m, work))
+    branch = m.push_archive(str(work), sha, '20261222')
+    assert git(mirror, 'rev-parse', branch) == sha
+    assert git(origin, 'for-each-ref', 'refs/heads/devcloud-archive') == ''
 
 
 def test_local_archive_goes_into_the_main_workspace(m, tmp_path):
@@ -450,14 +620,18 @@ def test_local_archive_of_a_linked_tree_is_a_branch_of_its_repository(m, tmp_pat
 
 # --- removal ----------------------------------------------------------------
 
+def remove(m, path, kind, saved=None, trees=None):
+    row = {'path': m.canonical(str(path)), 'kind': kind}
+    m.remove(row, trees if trees is not None else {row['path']: kind}, saved or m.git_state(row['path']), evidence(m))
+
+
 def test_dirty_linked_worktree_is_removed_through_git_after_saving(m, tmp_path):
     work, _ = repo(tmp_path)
     linked = tmp_path / 'linked'
     git(work, 'worktree', 'add', '-q', '--detach', str(linked))
     (linked / 'dirty.txt').write_text('saved elsewhere first')
     age(tmp_path)
-    row = {'path': m.canonical(str(linked)), 'kind': 'linked'}
-    m.remove(row, {row['path']: 'linked'}, time.time(), m.Paths([]))
+    remove(m, linked, 'linked')
     assert not linked.exists() and git(work, 'worktree', 'list').count('\n') == 0
 
 
@@ -467,9 +641,33 @@ def test_locked_linked_worktree_is_refused_by_git(m, tmp_path):
     git(work, 'worktree', 'add', '-q', '--detach', str(linked))
     git(work, 'worktree', 'lock', str(linked))
     age(tmp_path)
-    row = {'path': m.canonical(str(linked)), 'kind': 'linked'}
     with pytest.raises(m.Keep, match='locked'):
-        m.remove(row, {row['path']: 'linked'}, time.time(), m.Paths([]))
+        remove(m, linked, 'linked')
+    assert linked.exists()
+
+
+def test_linked_tree_with_a_foreign_registration_is_never_removed(m, tmp_path):
+    work, _ = repo(tmp_path)
+    linked = tmp_path / 'linked'
+    git(work, 'worktree', 'add', '-q', '--detach', str(linked))
+    other = tmp_path / 'other'
+    git(work, 'worktree', 'add', '-q', '--detach', str(other))
+    (work / '.git' / 'worktrees' / 'linked' / 'gitdir').write_text(str(other / '.git') + '\n')
+    age(tmp_path)
+    with pytest.raises(m.Keep, match='registration names another directory'):
+        remove(m, linked, 'linked')
+    assert linked.exists() and other.exists()
+
+
+def test_linked_tree_git_cannot_read_is_never_deleted_by_hand(m, tmp_path):
+    work, _ = repo(tmp_path)
+    linked = tmp_path / 'linked'
+    git(work, 'worktree', 'add', '-q', '--detach', str(linked))
+    saved = m.git_state(m.canonical(str(linked)))
+    shutil.rmtree(work / '.git' / 'worktrees' / 'linked')
+    age(tmp_path)
+    with pytest.raises(m.Keep, match='Git cannot read'):
+        remove(m, linked, 'linked', saved)
     assert linked.exists()
 
 
@@ -478,23 +676,47 @@ def test_main_repository_with_registered_worktrees_stays(m, tmp_path):
     git(work, 'worktree', 'add', '-q', '--detach', str(tmp_path / 'linked'))
     age(tmp_path)
     assert decide(m, work)[0] == ('keep', 'main workspace: has linked worktrees')
-    row = {'path': m.canonical(str(work)), 'kind': 'clone'}
     with pytest.raises(m.Keep, match='has linked worktrees'):
-        m.remove(row, {}, time.time(), m.Paths([]))
+        remove(m, work, 'clone', trees={})
     assert work.exists()
 
 
 def test_recheck_before_delete_ignores_own_git_writes_but_not_new_files(m, tmp_path):
     work, _ = repo(tmp_path)
     age(work)
+    saved = m.git_state(m.canonical(str(work)))
     git(work, 'update-ref', 'refs/remotes/origin/devcloud-archive/x', 'HEAD')  # what our push writes
     other, _ = repo(tmp_path, 'other')
     age(other)
     (other / 'late.txt').write_text('written after planning')
     with pytest.raises(m.Keep, match='modified within 14 days'):
-        m.remove({'path': m.canonical(str(other)), 'kind': 'clone'}, {}, time.time(), m.Paths([]))
-    m.remove({'path': m.canonical(str(work)), 'kind': 'clone'}, {}, time.time(), m.Paths([]))
+        remove(m, other, 'clone', trees={})
+    remove(m, work, 'clone', saved, trees={})
     assert not work.exists() and other.exists()
+
+
+def test_a_tree_that_changed_after_saving_stays(m, tmp_path):
+    work, _ = repo(tmp_path)
+    age(work)
+    saved = m.git_state(m.canonical(str(work)))
+    git(work, 'commit', '-q', '--allow-empty', '-m', 'committed while the round ran')
+    with pytest.raises(m.Keep, match='changed after it was saved'):
+        remove(m, work, 'clone', saved, trees={})
+    assert work.exists()
+
+
+def test_a_process_that_starts_during_the_round_keeps_the_tree(m, tmp_path):
+    work, _ = repo(tmp_path)
+    age(work)
+    saved = m.git_state(m.canonical(str(work)))
+    sleeper = subprocess.Popen(['sleep', '60'], cwd=work)
+    try:
+        with pytest.raises(m.Keep, match='in use: process'):
+            remove(m, work, 'clone', saved, trees={})
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+    assert work.exists()
 
 
 # --- plan, discovery and tmp ------------------------------------------------
@@ -547,6 +769,7 @@ def test_tmp_entries_are_measured_for_the_report_and_never_planned(m, tmp_path, 
     assert sorted(os.path.basename(p) for p in items) == ['file.log', 'plain']
     report = m.tmp_report(items)
     assert report['items'] == 2 and report['top'][0]['path'].endswith('file.log')
+    assert [r['path'] for r in report['list']] == [r['path'] for r in report['top']]
     assert (tmp / 'file.log').exists() and (tmp / 'plain').exists()
 
 
@@ -569,7 +792,7 @@ def test_main_repository_with_only_vanished_worktrees_is_decided_normally(m, tmp
     work, origin, main = with_main(tmp_path)
     git(work, 'worktree', 'add', '-q', '--detach', str(tmp_path / 'gone'))
     shutil.rmtree(tmp_path / 'gone')
-    assert decide(m, work, main)[0] == ('delete', 'merged: no local-only commits')
+    assert decide(m, work, main)[0] == ('delete', 'merged: in origin default branch')
 
 
 @pytest.mark.parametrize('url, expected', [

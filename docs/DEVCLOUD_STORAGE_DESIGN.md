@@ -222,10 +222,12 @@ lightspace 侧收窄；全机共享资源统一由本仓的 `go_cache_trim.py`�
 ### 3.5 Git 树
 
 Git 仓库（clone 与 linked worktree）由 `devcloud_sweep.py` 按 owner 2026-12-22 确认的流程逐个处理：
-14 天内有改动、有进程或对应 BB 线程有活动就不动（BB 只是辅助来源，没有 BB 也照常判断）；
-找不到主工作区的写进每日报告由 owner 决定；密钥先复制到主工作区 `.local`；已合并的删除；
-未合并的提交成 `devcloud-archive/` 分支推到 origin，推不上去或没有 origin 就写进主工作区本地分支，然后删除。
-不是 Git 仓库的目录不删；tmp 里的非 Git 东西只计量、列进每日报告。规则全文见
+14 天内有改动、有进程或有线程在里面活动就不动（线程只看工作目录和最后活动时间，来源目前是 BB；没有 BB 也照常判断）；
+找不到主工作区的写进每日报告由 owner 决定；gitleaks 认出的密钥文件先复制到主工作区 `.local`；
+进了 origin 默认分支（实时核对）的删除；其余提交成 `devcloud-archive/` 分支推到 origin，
+推不上去、没有 origin 或要上传的提交里扫出密钥，就写进主工作区本地分支，然后删除。
+不是 Git 仓库的目录不删；tmp 里的非 Git 东西只计量、列进每日报告。方案原文与 owner 决策见
+[Git 树清理 Spec](DEVCLOUD_GIT_SWEEP_SPEC.md)，规则全文见
 [storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)，
 任务与部署见 [DEVCLOUD_AUTOMATION](DEVCLOUD_AUTOMATION.md)。
 
@@ -234,7 +236,7 @@ Git 仓库（clone 与 linked worktree）由 `devcloud_sweep.py` 按 owner 2026-
 - `/root/.bb` 在系统盘，放 `bb.db`（2026-11-14 约 12.7 GB）、artifacts、插件和部署检查点；
   `/root/.bb/thread-storage` 软链到 `/data/bb-data/thread-storage`，放线程产物和共享缓存。
   BB 自有数据（主库、artifacts）不在自动清理范围。
-- 存储清理器不删除 BB 环境；对应 BB 线程 14 天内有活动或正在运行的环境路径按「Git 树清理」视为在用。
+- 存储清理器不删除 BB 环境；线程 14 天内有活动的工作目录按「Git 树清理」视为在用（是否归档、是否运行不看）。
   BB 本身的环境生命周期仍由 BB 管理，不由存储清理器代管。
 - 升级备份：`/data/bb-data/thread-storage/<thread>/upgrade-*` 只有在新版本稳定、owner 同意、
   且 `who-uses` 无引用、最新 mtime 早于升级窗口时才删。2026-11-14 已删 0.47 的
@@ -319,8 +321,9 @@ Git 仓库（clone 与 linked worktree）由 `devcloud_sweep.py` 按 owner 2026-
 | Docker 每小时均 skipped，缓存超过10GB | 与 repair-queue 同时抢锁，非阻塞立即跳过且 quiet 无输出，实际没有跑 prune | 等锁最多60秒；超时明确输出；execute 后复测10GB，超限/未测报警；不能把正常退出当成清理有效 | `docker_leftovers.py`；每日检查 |
 | BuildKit 14 天规则只回收 130 B | `until` 按 last-used，条目都在窗口内 | 这是正常结论；不为凑数放宽门槛或改用创建时间 | storage-rules「Docker」；`docker_leftovers.py` |
 | 旧标签镜像被误当“很久没用” | 镜像不记录 last-used，`Created` 不是使用时间 | 2026-11-28 改为旧提交/版本批次 >24h + 无引用；保留最新整批/固定别名/保护标签 | storage-rules「2026-11-28 owner 修订：带提交/版本标签的镜像按构建批次保留」；`docker_leftovers.py` |
-| 删 worktree 可能丢唯一 `.env` | `git status` 不显示 ignored 文件 | 新增、修改或被忽略的凭据类文件先复制到主工作区 `.local/devcloud-secrets/`，不进任何分支 | storage-rules「Git 树清理」 |
-| 删 worktree 后 BB 子线程无法继续对话 | BB 子线程绑定 worktree 目录；目录删除后 resume 请求全部失败 | 对应 BB 线程 14 天内有活动或正在运行即在用，不删；14 天没动静的推分支后删 | storage-rules「Git 树清理」 |
+| 删 worktree 可能丢唯一 `.env` | `git status` 不显示 ignored 文件 | gitleaks 认出、尚未进 Git 历史（新增、修改或被忽略）的密钥文件先复制到主工作区 `.local/devcloud-secrets/`，不进任何分支；要上传的提交里扫出密钥就只存本地分支 | storage-rules「Git 树清理」 |
+| 删 worktree 后 BB 子线程无法继续对话 | BB 子线程绑定 worktree 目录；目录删除后 resume 请求全部失败 | 线程 14 天内有活动的工作目录即在用，不删；14 天没动静的，已合并的删，其余推分支后删 | storage-rules「Git 树清理」 |
+| 首版清理差点删错树、丢暂存内容 | 删除目标取自 gitdir 反向登记而未核对；归档用 `git add -A` 覆盖了暂存区；本地远程跟踪引用过期仍判已合并 | 删除前核对登记指回自身、状态与保存时一致；暂存区作父提交保存；已合并只认实时 origin 默认分支 | [Git 树清理 Spec](DEVCLOUD_GIT_SWEEP_SPEC.md) |
 | Codex 沙箱写不了 `~/.cache/go-build` | 可写根不含缓存目录（只有工作区、TMPDIR、Git 目录和 thread-storage） | 为当前 Codex home 配置标准缓存路径的 `writable_roots` | 本文件 3.1；`go_cache_trim.py`；BB `runtimeWorkspaceWriteRoots` |
 | 当前 pnpm 清不到旧版本 store | v3/v10/v11 是不同格式 | 按版本用 pnpm 9/10/12；显式共同根；版本不可得跳过 | storage-rules「pnpm store 每周日 05:30 owner prune」；`pnpm_store_prune.py` |
 | `npm exec vite` 被当成包安装阻塞 | 它不是 pnpm store 写入命令 | 只拦 pnpm 写 store 子命令；npm/npx/vite/pnpm run 不拦 | `pnpm_store_prune.py`；`test_pnpm_only_store_writers_block` |

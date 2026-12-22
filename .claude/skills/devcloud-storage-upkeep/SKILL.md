@@ -50,10 +50,9 @@ description: 本机（Linux DevCloud）数据盘的长期存储维护：查清�
 ```bash
 python3 -I <本技能根>/scripts/docker_leftovers.py            # 预演；确认后加 --execute
 python3 -I <本技能根>/scripts/go_cache_trim.py               # 预演；确认后加 --execute
-# Git 树与 tmp：先绑定运行中服务端 CLI，绑定失败不开始扫描；默认预演
+# Git 树：能绑定 BB CLI 就带上线程证据，绑定不到照常按文件和进程判断；默认预演
 (
-  BB_CLI="$(/usr/bin/python3 -I <本技能根>/scripts/git_tree_sweep_bb_cli.py)" || exit 1
-  export BB_CLI
+  BB_CLI="$(/usr/bin/python3 -I <本技能根>/scripts/git_tree_sweep_bb_cli.py)" && export BB_CLI
   cd / && python3 -I <本技能根>/scripts/devcloud_sweep.py --state-dir <dir>
 )
 python3 -I <本技能根>/scripts/pnpm_store_prune.py             # 发现的各 store 大小；可回收量只有 prune 后才能知道
@@ -61,7 +60,7 @@ python3 -I <本技能根>/scripts/pnpm_store_prune.py             # 发现的各
 
 - Git 树与 tmp 按 storage-rules「Git 树清理」处理。预演看报告 `summary`；提前执行用 launcher `scripts/devcloud_sweep_run.sh --execute`（与 06:30 定时相同）。
 - 删 worktree 之后再跑一次 `docker_leftovers.py --execute`，只清没人用的 Docker 残留。pnpm 按 storage-rules「pnpm store 每周日 05:30 owner prune」发现各根，再逐个存在版本调用 `--store-dir <共同根> store prune`；实测选择 pnpm 9→v3、10→v10、12→v11，当前版本匹配用现有 pnpm，否则通过 `npx --yes pnpm@<major>` 获取。先核 major 与显式根下的 store path 精确匹配，不可得或未知版本则跳过记原因；不能用当前 pnpm 去冒充旧格式。仅可能写 store 的 pnpm 子命令阻塞（含 ci/install-test、create/pipeline、pnpx/pnx 及别名；recursive/multi/m/pm 按内层命令判断，消费 pnpm/Node 前置选项与 `--`），npm/npx/yarn/Vite 及 pnpm run/exec/start/脚本不阻塞；`/proc` unknown 仍跳过。默认预演，执行在命令边界再查一次进程，JSONL 逐版本记录前后占用；真实 prune 失败记账并继续其余版本，最终非零。预演不能推算 pnpm 未引用对象大小，不把整个 store 大小报成可回收量。逐个目录 `du` 的合计会明显大于实际能腾出的空间，回收量以执行前后的 `df` 为准。
-- 保留下来的项都写有原因：`in use: ...` 和 `push failed; retry next round` 下一轮自然处理；`credential-like file changed` 需要 owner 处理那个文件。
+- 保留下来的项都写有原因：`in use: ...` 下一轮自然处理；`report` 类（找不到主工作区、Git 读不了、登记指向别处）列进每日报告由 owner 决定。
 
 完成条件：执行前后的 `df`、按项目统计的删除和归档数量、每一类保留原因都已记录；失败项给出原因和下一步。
 
@@ -76,13 +75,13 @@ python3 -I <本技能根>/scripts/pnpm_store_prune.py             # 发现的各
 ## 易错点
 
 - `/tmp` 是 `/data/system-tmp` 的 bind mount：清 `/tmp` 腾的是数据盘，不是系统盘。
-- 全局 gitignore 会隐藏凭据，clean status 不能证明没有私有状态；被忽略文件里的凭据类文件名同样阻止推送和删除。
-- 归档只推该树自己的 origin，不推其他远端（如 mono2 指向公开 GitHub 的 `gh-public`）；推送被拒（如 committer-check）就保留，下一轮再试。
-- 本机推 GitHub 没有 SSH agent（`Permission denied (publickey)`），要走 `gh` 的 https 凭据。推送失败（含 GitHub 偶发 500）的项保留，下一轮重跑。
+- 全局 gitignore 会隐藏凭据，clean status 不能证明没有私有状态；密钥由 gitleaks 扫整棵树（含被忽略文件）认定，先复制到主工作区 `.local/devcloud-secrets/` 再删。
+- 归档只推该树自己的 origin，不推其他远端（如 mono2 指向公开 GitHub 的 `gh-public`）；推送被拒（如 committer-check）、失败或要上传的提交里扫出密钥，就写进主工作区的本地分支再删。
+- 本机推 GitHub 没有 SSH agent（`Permission denied (publickey)`），要走 `gh` 的 https 凭据。
 - 停进程用 PID。`pkill -f <模式>` 会匹配到执行它的 shell 自己的命令行，把自己也杀掉。
 - 在其他机器或共用生产宿主上复用这套清理（大量删树、全盘遍历、与发布共存）前，先读[设计文档 6.1](../../../docs/DEVCLOUD_STORAGE_DESIGN.md#61-共用生产宿主上的大规模删除2026-12-08opencraft-team)。要点：ext4 上删文件不加 cgroup `io.max` 或过紧的 `MemoryMax`，改用 rename 进回收站加用户态分批慢删；不开无内存上限的高并发 `systemd-run --collect` 遍历；发布锁只读 `/proc/locks`，不试探加锁；远端大目录探针加 `timeout` 并确认没有残留。
-- 清理器按恢复契约分工。`/data/system-tmp`、`/var/tmp` 顶层项与 Git 树同一规则；一直有新运行写入的容器目录（opencraft 本地 smoke）仍由创建任务自己收尾。
+- 清理器按恢复契约分工。`/data/system-tmp`、`/var/tmp` 里的 Git 树按 Git 树规则处理，非 Git 的顶层项只计量、不删；一直有新运行写入的容器目录（opencraft 本地 smoke）仍由创建任务自己收尾。
 - Go/lint 缓存恢复到 `/root/.cache/go-build` 和 `/root/.cache/golangci-lint`。新机器的 Codex 配置与验证见自动化手册第 6 节。
 - systemd-tmpfiles 已不再清理 /tmp（`/etc/tmpfiles.d/tmp.conf` 不再按年龄删），破坏闲置 worktree 的原因见[设计文档 3.2](../../../docs/DEVCLOUD_STORAGE_DESIGN.md#32-临时目录)。
 - 定时任务以 `bb automation list/show` 为准；Git 树清理的快照、部署与读回见自动化手册第 2 节，仅更新相关任务，不改其他维护任务的快照。
-- launcher 用 `git_tree_sweep_bb_cli.py` 解析 `BB_CLI`：BB script 注入优先，缺省由 bb-dev-server.service MainPID 的安装包推导；不回落 PATH 的 bb，绑定失败给出原因并退出。
+- launcher 用 `git_tree_sweep_bb_cli.py` 解析 `BB_CLI`：BB script 注入优先，缺省由 bb-dev-server.service MainPID 的安装包推导；不回落 PATH 的 bb。绑定失败时不带 `BB_CLI` 照常启动。
