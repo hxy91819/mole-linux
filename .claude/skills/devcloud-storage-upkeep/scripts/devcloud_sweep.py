@@ -691,7 +691,7 @@ def decide(row, state, destinations):
             return 'report', 'no main workspace found (same origin or shared root commit)'
     row['main'] = main
     if state['index'] is None:
-        return 'keep', 'unreadable: the index cannot be saved (unresolved conflicts?)'
+        return 'report', 'Git cannot read this tree: the index cannot be written (missing objects or unresolved conflicts)'
     scan_secrets(row['path'], state)
     if state['secrets']:
         row['secrets'] = len(state['secrets'])
@@ -723,6 +723,9 @@ def plan(trees, evidence, processes, now):
                 row['action'], row['reason'] = decide(row, state, destinations)
                 if state and state['origin']:
                     row['origin'] = redact(state['origin'])
+        except subprocess.CalledProcessError as exc:  # Git failed on this tree: lost objects, a broken .git
+            said = (exc.stderr or '').strip().splitlines()
+            row.update(action='report', reason=redact('Git cannot read this tree: ' + (said[-1] if said else str(exc)))[:300])
         except (OSError, subprocess.SubprocessError) as exc:
             row.update(action='keep', reason=redact(f'unreadable: {exc}'))
         rows.append(row)

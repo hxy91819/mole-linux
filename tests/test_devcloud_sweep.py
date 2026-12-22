@@ -523,6 +523,22 @@ def test_unreadable_git_tree_is_reported(m, tmp_path):
     assert decide(m, broken)[0] == ('report', 'Git cannot read this tree (broken .git or main repository gone)')
 
 
+def test_a_tree_whose_git_objects_are_gone_is_reported(m, tmp_path, monkeypatch):
+    """oc-core-followup-public: tmp aging had deleted its pack files; only the working files are left."""
+    work, _, main = with_main(tmp_path)
+    (work / 'wip.txt').write_text('only copy\n')
+    git(work, 'add', 'wip.txt')
+    git(work, 'gc', '-q')
+    for pack in (work / '.git' / 'objects' / 'pack').glob('*.pack'):
+        pack.unlink()
+    age(tmp_path)
+    monkeypatch.setattr(m, 'CODE_ROOT', m.canonical(str(tmp_path / 'code')))
+    c = lambda p: m.canonical(str(p))
+    rows = {r['path']: r for r in m.plan({c(work): 'clone', c(main): 'clone'}, evidence(m), m.Paths([]), time.time())}
+    assert rows[c(work)]['action'] == 'report' and rows[c(work)]['reason'].startswith('Git cannot read this tree')
+    assert (work / 'wip.txt').exists()
+
+
 def test_linked_worktree_main_is_its_main_repository(m, tmp_path):
     work, _ = repo(tmp_path)
     linked = tmp_path / 'linked'
