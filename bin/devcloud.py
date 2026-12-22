@@ -5,11 +5,6 @@ The default mode follows Mole's safe workflow: inspect first, classify
 candidates, and print commands for an operator to review; it never removes
 files or calls Docker prune, package-manager cleanup, or database maintenance
 by itself.
-
-The one exception is `clean-tmp`, a bounded age-based cleanup for the /tmp
-bind mount and /var/tmp on this host (owner-approved policy: E2E debris otherwise
-accumulates forever). It stays dry-run by default, refuses protected roots,
-and re-scans live process state immediately before deleting.
 """
 
 from __future__ import annotations
@@ -382,16 +377,46 @@ def audit(deep: bool = False) -> dict:
     }
 
 
-def cmd_clean_tmp(argv: list[str]) -> int:
-    from devcloud_tmp import main as clean_tmp_main
-
-    return clean_tmp_main(argv)
-
-
 def proc_path_refs(target: str) -> list[dict]:
-    from devcloud_tmp import process_snapshot
+    """Live processes whose cwd, exe, open files or mapped files are target or below it.
+    A process that exits mid-scan is skipped; any other unreadable entry raises."""
+    prefix = target.rstrip("/") + "/"
 
-    return process_snapshot(Path(target), time.monotonic() + 30)["processes"]
+    def hit(value: str) -> bool:
+        value = value.removesuffix(" (deleted)")
+        return value == target or value.startswith(prefix)
+
+    rows = []
+    for pid in sorted((p for p in os.listdir("/proc") if p.isdigit()), key=int):
+        if int(pid) == os.getpid():
+            continue
+        base = f"/proc/{pid}"
+        via = []
+        try:
+            for name in ("cwd", "exe"):
+                try:
+                    if hit(os.readlink(f"{base}/{name}")):
+                        via.append(name)
+                except FileNotFoundError:
+                    pass  # kernel threads have no exe
+            for fd in os.listdir(f"{base}/fd"):
+                try:
+                    if hit(os.readlink(f"{base}/fd/{fd}")):
+                        via.append("fd")
+                        break
+                except FileNotFoundError:
+                    continue
+            for line in Path(f"{base}/maps").read_text().splitlines():
+                parts = line.split(None, 5)
+                if len(parts) == 6 and hit(parts[5]):
+                    via.append("maps")
+                    break
+            cmdline = Path(f"{base}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # exited during the scan
+        if via:
+            rows.append({"pid": int(pid), "via": via, "cmdline": cmdline[:300]})
+    return rows
 
 
 def cmd_who_uses(argv: list[str]) -> int:
@@ -699,8 +724,6 @@ def cmd_projects(argv: list[str]) -> int:
 
 
 def main() -> None:
-    if len(sys.argv) > 1 and sys.argv[1] == "clean-tmp":
-        raise SystemExit(cmd_clean_tmp(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "who-uses":
         raise SystemExit(cmd_who_uses(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "projects":

@@ -1,4 +1,4 @@
-"""Behavioral regressions for the devcloud-storage-upkeep worktree sweep.
+"""Behavioral regressions for devcloud-storage-upkeep scripts (Docker, Go, pnpm, brake, growth, Cursor, OpenCraft).
 
 Run: python3 -m pytest tests/test_devcloud_storage_upkeep.py -q
 Builds throwaway repos with a local bare remote; never touches /data/code or a real remote.
@@ -19,14 +19,6 @@ import unittest
 from unittest import mock
 import pytest
 
-
-SPEC = importlib.util.spec_from_file_location(
-    'worktree_sweep',
-    Path(__file__).resolve().parents[1] / '.claude/skills/devcloud-storage-upkeep/scripts/worktree_sweep.py')
-assert SPEC and SPEC.loader
-m = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(m)
-
 _REAL_STORAGE_RUN = subprocess.run
 _REAL_STORAGE_POPEN = subprocess.Popen
 DOCKER_DF_STUB = '\n'.join(json.dumps({'Type': name, 'Size': '0B'}) for name in
@@ -37,729 +29,6 @@ OLD = time.time() - 3 * 86400
 
 def sh(*args, cwd=None):
     return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
-
-
-class WorktreeSweepTests(unittest.TestCase):
-    def setUp(self):
-        example_site = Path(__file__).resolve().parents[1] / 'devcloud.example.gitconfig'
-        self.enterContext(mock.patch.dict(os.environ, {'MOLE_DEVCLOUD_SITE': str(example_site)}))
-        self.temp = tempfile.TemporaryDirectory(prefix='wt-sweep-test-', dir='/var/tmp')
-        self.addCleanup(self.temp.cleanup)
-        self.process_ids = []
-        real_listdir = os.listdir
-
-        def listdir(path):
-            # A non-root runner cannot inspect unrelated system processes.
-            # Only scan children started by this test.
-            return self.process_ids if path == '/proc' else real_listdir(path)
-
-        self.enterContext(mock.patch.object(m.os, 'listdir', side_effect=listdir))
-        root = Path(self.temp.name)
-        self.code, self.bare, self.state = root / 'code', root / 'remote.git', root / 'state'
-        self.main = self.code / 'proj'
-        self.code.mkdir()
-        sh('git', 'init', '-q', '--bare', '-b', 'main', str(self.bare))
-        sh('git', 'init', '-q', '-b', 'main', str(self.main))
-        # core.excludesFile: keep the host's global ignores (which include .env) out of the test.
-        for key, value in (('user.name', 'T'), ('user.email', 't@example.com'), ('core.excludesFile', '/dev/null')):
-            sh('git', 'config', key, value, cwd=self.main)
-        (self.main / '.gitignore').write_text('node_modules/\n')
-        (self.main / 'a.txt').write_text('a\n')
-        sh('git', 'add', '.', cwd=self.main)
-        sh('git', 'commit', '-qm', 'init', cwd=self.main)
-        sh('git', 'remote', 'add', 'origin', str(self.bare), cwd=self.main)
-        sh('git', 'push', '-q', 'origin', 'main', cwd=self.main)
-        sh('git', 'fetch', '-q', 'origin', cwd=self.main)
-        sh('git', 'remote', 'set-head', 'origin', 'main', cwd=self.main)
-        # Local remotes have no host; treat origin as the archive destination.
-        patch = mock.patch.object(m.Repo, '_archive_destination', lambda _self, _logins: 'origin')
-        patch.start()
-        self.addCleanup(patch.stop)
-
-    def add_process(self, cwd):
-        proc = subprocess.Popen(['sleep', '60'], cwd=cwd)
-        self.process_ids.append(str(proc.pid))
-        self.addCleanup(proc.wait)
-        self.addCleanup(proc.kill)
-
-    def add_worktree(self, name, *, commit=None, ignored=True):
-        path = self.code / 'proj-worktrees' / name
-        sh('git', 'worktree', 'add', '-q', '-b', name, str(path), 'main', cwd=self.main)
-        if commit:
-            (path / f'{name}.txt').write_text(commit)
-            sh('git', 'add', '.', cwd=path)
-            sh('git', 'commit', '-qm', commit, cwd=path)
-        if ignored:
-            (path / 'node_modules').mkdir()
-            (path / 'node_modules' / 'dep.js').write_text('x')
-        return path
-
-    def age(self, path):
-        gitdir = sh('git', 'rev-parse', '--path-format=absolute', '--git-dir', cwd=path)
-        for target in (Path(gitdir) / 'HEAD', Path(gitdir) / 'index', Path(gitdir) / 'logs' / 'HEAD', path):
-            if target.exists():
-                os.utime(target, (OLD, OLD))
-
-    def sweep(self, *extra):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc = m.main(['--root', str(self.code), '--no-bb', '--state-dir', str(self.state), *extra])
-        return rc, out.getvalue()
-
-    def remote_refs(self):
-        return sh('git', 'for-each-ref', '--format=%(refname) %(objectname)', cwd=self.bare)
-
-    def test_dry_run_changes_nothing(self):
-        merged = self.add_worktree('merged')
-        self.age(merged)
-        rc, out = self.sweep('--idle-hours', '1')
-        self.assertEqual(rc, 0)
-        self.assertIn('remove ×1', out)
-        self.assertTrue(merged.exists())
-
-    def test_merged_clean_worktree_is_removed_with_its_ignored_files(self):
-        merged = self.add_worktree('merged')
-        self.age(merged)
-        rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(merged.exists())
-        self.assertTrue(self.main.exists())
-        self.assertNotIn('archive/worktree', self.remote_refs())
-
-    def test_merged_worktree_is_proven_without_a_local_origin_head(self):
-        # Repos pushed after a local `git init` have no refs/remotes/origin/HEAD.
-        merged = self.add_worktree('old-main')
-        (self.main / 'later.txt').write_text('later')
-        sh('git', 'add', '.', cwd=self.main)
-        sh('git', 'commit', '-qm', 'later', cwd=self.main)
-        sh('git', 'push', '-q', 'origin', 'main', cwd=self.main)
-        sh('git', 'remote', 'set-head', 'origin', '-d', cwd=self.main)
-        sh('git', 'update-ref', '-d', 'refs/remotes/origin/main', cwd=self.main)
-        self.age(merged)
-        rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(merged.exists())
-        self.assertNotIn('archive/worktree', self.remote_refs())
-
-    def test_local_only_commit_is_pushed_to_archive_branch_before_removal(self):
-        local = self.add_worktree('local', commit='only here')
-        head = sh('git', 'rev-parse', 'HEAD', cwd=local)
-        self.age(local)
-        rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(local.exists())
-        self.assertRegex(self.remote_refs(), rf'refs/heads/archive/worktree/local-\S+ {head}')
-
-    def test_uncommitted_changes_are_archived_as_a_wip_commit(self):
-        dirty = self.add_worktree('dirty')
-        (dirty / 'a.txt').write_text('edited\n')
-        (dirty / 'new.txt').write_text('untracked\n')
-        rc, out = self.sweep('--idle-hours', '0', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(dirty.exists())
-        ref = [line.split()[0] for line in self.remote_refs().splitlines() if 'archive/worktree/dirty' in line][0]
-        self.assertEqual(sh('git', 'show', f'{ref}:a.txt', cwd=self.bare), 'edited')
-        self.assertEqual(sh('git', 'show', f'{ref}:new.txt', cwd=self.bare), 'untracked')
-        self.assertNotIn('node_modules', sh('git', 'ls-tree', '-r', '--name-only', ref, cwd=self.bare))
-
-    def test_secret_like_untracked_file_keeps_the_worktree(self):
-        dirty = self.add_worktree('withenv')
-        (dirty / '.env').write_text('TOKEN=x\n')
-        rc, out = self.sweep('--idle-hours', '0', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(dirty.exists())
-        self.assertIn('keep: archive would push risky files ×1', out)
-        self.assertNotIn('archive/worktree', self.remote_refs())
-
-    def test_worktree_used_by_a_process_is_kept(self):
-        busy = self.add_worktree('busy')
-        self.age(busy)
-        self.add_process(busy)
-        rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(busy.exists())
-        self.assertIn('keep: in use ×1', out)
-
-    def test_internal_archive_commits_with_the_global_identity(self):
-        # git.example.invalid rejects WIP commits whose committer is the repo-local GitHub identity.
-        gitconfig = Path(self.temp.name) / 'global.gitconfig'
-        gitconfig.write_text('[user]\n\tname = corp\n\temail = corp@corp.example\n')
-        sh('git', 'config', 'user.email', 'personal@proton.example', cwd=self.main)
-        for patch in (mock.patch.object(m, 'parse_remote', lambda _url: ('git.example.invalid', 'team')),
-                      mock.patch.object(m, 'ENV', dict(m.ENV, GIT_CONFIG_GLOBAL=str(gitconfig)))):
-            patch.start()
-            self.addCleanup(patch.stop)
-        dirty = self.add_worktree('identity')
-        (dirty / 'a.txt').write_text('edited\n')
-        rc, out = self.sweep('--idle-hours', '0', '--execute')
-        self.assertEqual(rc, 0, out)
-        ref = [line.split()[0] for line in self.remote_refs().splitlines() if 'archive/worktree/identity' in line][0]
-        self.assertEqual(sh('git', 'log', '-1', '--format=%cn <%ce>', ref, cwd=self.bare), 'corp <corp@corp.example>')
-
-    def test_same_named_worktrees_get_distinct_archive_branches(self):
-        first = self.add_worktree('one', commit='first')
-        second = self.code / 'other' / 'one'
-        sh('git', 'worktree', 'add', '-q', '-b', 'one-b', str(second), 'main', cwd=self.main)
-        (second / 'b.txt').write_text('b')
-        sh('git', 'add', '.', cwd=second)
-        sh('git', 'commit', '-qm', 'second', cwd=second)
-        for path in (first, second):
-            self.age(path)
-        rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(first.exists() or second.exists())
-        self.assertEqual(self.remote_refs().count('refs/heads/archive/worktree/one-'), 2)
-
-    def test_github_ssh_remotes_are_pushed_over_https(self):
-        self.assertEqual(m.transport_url('git@github.com:hxy91819/bb.git'), 'https://github.com/hxy91819/bb.git')
-        self.assertEqual(m.transport_url('ssh://git@github.com/o/r'), 'https://github.com/o/r.git')
-        self.assertEqual(m.transport_url('git@git.example.invalid:wisp/mono2.git'), 'git@git.example.invalid:wisp/mono2.git')
-
-    def test_committer_check_rejection_pushes_one_snapshot_and_keeps_exact_commits_locally(self):
-        hook = self.bare / 'hooks' / 'pre-receive'
-        hook.write_text('#!/bin/sh\nwhile read old new ref; do\n'
-                        '  for c in $(git rev-list "$new" --not --all); do\n'
-                        '    [ "$(git log -1 --format=%ce "$c")" = corp@corp.example ] || '
-                        '{ echo "Rejected by committer-check" >&2; exit 1; }\n'
-                        '  done\ndone\n')
-        hook.chmod(0o755)
-        gitconfig = Path(self.temp.name) / 'global.gitconfig'
-        gitconfig.write_text('[user]\n\tname = corp\n\temail = corp@corp.example\n')
-        for patch in (mock.patch.object(m, 'parse_remote', lambda _url: ('git.example.invalid', 'team')),
-                      mock.patch.object(m, 'ENV', dict(m.ENV, GIT_CONFIG_GLOBAL=str(gitconfig)))):
-            patch.start()
-            self.addCleanup(patch.stop)
-        sh('git', 'config', 'user.email', 'personal@proton.example', cwd=self.main)
-        local = self.add_worktree('personal', commit='made with the personal identity')
-        head = sh('git', 'rev-parse', 'HEAD', cwd=local)
-        self.age(local)
-        rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(local.exists())
-        ref = [line.split()[0] for line in self.remote_refs().splitlines() if 'archive/worktree/personal' in line][0]
-        self.assertEqual(sh('git', 'log', '-1', '--format=%ce', ref, cwd=self.bare), 'corp@corp.example')
-        self.assertEqual(sh('git', 'rev-parse', f'{ref}^{{tree}}', cwd=self.bare),
-                         sh('git', 'rev-parse', f'{head}^{{tree}}', cwd=self.main))
-        self.assertEqual(sh('git', 'rev-parse', ref, cwd=self.main), head)
-
-    def test_push_rejection_reason_survives_server_noise(self):
-        stderr = ('remote: \nremote: Processing pre-receive: ref-rules: 1        \n'
-                  'remote: \x1b[31m[push-check] commit message must start with a type\x1b[0m\n'
-                  'remote: +-------+\nremote: | To create a merge request |\n'
-                  ' ! [remote rejected] abc -> archive/worktree/x (pre-receive hook declined)\n')
-        reason = m.failure_text(subprocess.CalledProcessError(1, ['git', 'push'], '', stderr))
-        self.assertIn('commit message must start with a type', reason)
-        self.assertIn('pre-receive hook declined', reason)
-        self.assertNotIn('Processing pre-receive', reason)
-        self.assertNotIn('\x1b', reason)
-
-    def test_recent_activity_keeps_the_worktree(self):
-        fresh = self.add_worktree('fresh')
-        rc, out = self.sweep('--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(fresh.exists())
-        self.assertIn('keep: active within 24h ×1', out)
-
-
-    def test_opencraft_app_is_a_personal_login(self):
-        self.assertIn('opencraft-app', m.DEFAULT_LOGINS)
-
-    def test_deleted_tracked_npmrc_does_not_block_archive(self):
-        path = self.add_worktree('npmrc')
-        (path / '.npmrc').write_text('registry=https://example.invalid\n')
-        sh('git', 'add', '.npmrc', cwd=path)
-        sh('git', 'commit', '-qm', 'track npmrc', cwd=path)
-        (path / '.npmrc').unlink()
-        self.age(path)
-        rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(path.exists(), out)
-        self.assertIn('archive/worktree', self.remote_refs())
-
-    def test_untracked_npmrc_still_blocks_archive(self):
-        path = self.add_worktree('npmrcnew')
-        (path / '.npmrc').write_text('registry=https://example.invalid\n')
-        self.age(path)
-        rc, out = self.sweep('--idle-hours', '0', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(path.exists(), out)
-        self.assertIn('risky files', out)
-        self.assertNotIn('archive/worktree', self.remote_refs())
-
-    def test_recent_head_mtime_keeps_without_status(self):
-        path = self.add_worktree('freshhead')
-        self.age(path)
-        gitdir = Path(sh('git', 'rev-parse', '--path-format=absolute', '--git-dir', cwd=path))
-        now = time.time()
-        os.utime(gitdir / 'HEAD', (now, now))
-
-        def status_paths(_path):
-            raise AssertionError('status should not run')
-
-        with mock.patch.object(m, 'status_paths', side_effect=status_paths):
-            rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(path.exists(), out)
-        self.assertIn('keep: active within 1h ×1', out)
-
-    def test_time_budget_keeps_the_directory_and_records_the_reason(self):
-        path = self.add_worktree('budget')
-        self.age(path)
-        real = m.time.time
-        state = {'start': None}
-
-        def fake():
-            now = real()
-            if state['start'] is None:
-                state['start'] = now
-                return now
-            return state['start'] + 3600
-
-        with mock.patch.object(m.time, 'time', side_effect=fake):
-            rc, out = self.sweep('--idle-hours', '1', '--budget-minutes', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(path.exists(), out)
-        self.assertIn('time budget reached', out)
-        logged = list(Path(self.state).glob('worktree-sweep-*.jsonl'))
-        self.assertTrue(logged)
-        self.assertIn('"result": "kept"', logged[0].read_text())
-        self.assertIn('time budget reached', logged[0].read_text())
-
-    def _quiet(self, *extra):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = m.main(['--root', str(self.code), '--no-bb', '--state-dir', str(self.state), '--quiet', *extra])
-        return rc, out.getvalue(), err.getvalue()
-
-    def test_quiet_is_silent_when_nothing_is_removed(self):
-        path = self.add_worktree('quiet')
-        rc, out, err = self._quiet()
-        self.assertEqual(rc, 0)
-        self.assertEqual(out, '')
-        self.assertEqual(err, '')
-        self.assertTrue(path.exists())
-
-    def test_quiet_reports_a_removal_and_the_log(self):
-        path = self.add_worktree('qremove')
-        self.age(path)
-        rc, out, err = self._quiet('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out + err)
-        self.assertFalse(path.exists())
-        self.assertIn('removed ×1', out)
-        self.assertIn('log:', out)
-        self.assertEqual(err, '')
-
-    def _ignore(self, line):
-        gitignore = self.main / '.gitignore'
-        gitignore.write_text(gitignore.read_text() + line)
-        sh('git', 'add', '.gitignore', cwd=self.main)
-        sh('git', 'commit', '-qm', 'ignore', cwd=self.main)
-
-    def test_ignored_env_missing_from_main_keeps_the_worktree(self):
-        self._ignore('.env\n')
-        path = self.add_worktree('withignored')
-        (path / '.env').write_text('TOKEN=only-here\n')
-        self.age(path)
-        rc, out = self.sweep('--idle-hours', '1', '--execute', '--json')
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(path.exists(), out)
-        self.assertIn('ignored secret-like file not in main checkout: .env', out)
-        self.assertNotIn('archive/worktree', self.remote_refs())
-
-    def test_ignored_env_with_different_contents_keeps_the_worktree(self):
-        self._ignore('.env\n')
-        (self.main / '.env').write_text('TOKEN=main\n')
-        path = self.add_worktree('diffenv')
-        (path / '.env').write_text('TOKEN=other\n')
-        self.age(path)
-        rc, out = self.sweep('--idle-hours', '1', '--execute', '--json')
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(path.exists(), out)
-        self.assertIn('ignored secret-like file not in main checkout: .env', out)
-
-    def test_ignored_env_identical_to_main_is_removed(self):
-        self._ignore('.env\n')
-        (self.main / '.env').write_text('TOKEN=same\n')
-        path = self.add_worktree('sameenv')
-        (path / '.env').write_text('TOKEN=same\n')
-        self.age(path)
-        rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(path.exists(), out)
-
-    def test_secret_inside_ignored_directory_not_in_main_keeps_the_worktree(self):
-        self._ignore('secret-dir/\n')
-        path = self.add_worktree('secretdir')
-        directory = path / 'secret-dir'
-        directory.mkdir()
-        (directory / 'credentials.json').write_text('{"a": 1}\n')
-        self.age(path)
-        rc, out = self.sweep('--idle-hours', '1', '--execute', '--json')
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(path.exists(), out)
-        self.assertIn('ignored secret-like file not in main checkout: secret-dir/credentials.json', out)
-
-    def test_secrets_inside_node_modules_or_venvs_do_not_block(self):
-        self._ignore('venv/\n')
-        path = self.add_worktree('deps')
-        (path / 'node_modules' / '.npmrc').write_text('token=x\n')
-        venv = path / 'venv'
-        venv.mkdir()
-        (venv / 'pyvenv.cfg').write_text('home = /usr\n')
-        (venv / '.env').write_text('TOKEN=venv\n')
-        self.age(path)
-        rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(path.exists(), out)
-
-    def test_process_scan_permission_error_keeps_all_candidates(self):
-        path = self.add_worktree('scan')
-        self.age(path)
-        self.add_process(self.temp.name)
-        real = os.readlink
-
-        def readlink(target):
-            if str(target).startswith('/proc/') and str(target).endswith('/cwd'):
-                raise PermissionError(13, 'Permission denied', target)
-            return real(target)
-
-        with mock.patch.object(m.os, 'readlink', side_effect=readlink):
-            rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(path.exists(), out)
-        self.assertIn('process scan incomplete', out)
-
-    def test_process_maps_permission_error_keeps_all_candidates(self):
-        path = self.add_worktree('maps')
-        self.age(path)
-        self.add_process(self.temp.name)
-        real_open = open
-
-        def fake_open(file, *args, **kwargs):
-            if str(file).startswith('/proc/') and str(file).endswith('/maps'):
-                raise PermissionError(13, 'Permission denied', file)
-            return real_open(file, *args, **kwargs)
-
-        with mock.patch('builtins.open', side_effect=fake_open):
-            rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(path.exists(), out)
-        self.assertIn('process scan incomplete', out)
-
-    def test_process_fd_permission_error_keeps_all_candidates(self):
-        path = self.add_worktree('fds')
-        self.age(path)
-        self.add_process(self.temp.name)
-        real = os.listdir
-
-        def listdir(target):
-            if str(target).startswith('/proc/') and str(target).endswith('/fd'):
-                raise PermissionError(13, 'Permission denied', target)
-            return real(target)
-
-        with mock.patch.object(m.os, 'listdir', side_effect=listdir):
-            rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(path.exists(), out)
-        self.assertIn('process scan incomplete', out)
-
-    def test_missing_proc_entry_still_removes_an_idle_worktree(self):
-        path = self.add_worktree('goneproc')
-        self.age(path)
-        self.add_process(self.temp.name)
-        real = os.readlink
-
-        def readlink(target):
-            if str(target).startswith('/proc/') and str(target).endswith('/exe'):
-                raise FileNotFoundError(2, 'No such file', target)
-            return real(target)
-
-        with mock.patch.object(m.os, 'readlink', side_effect=readlink):
-            rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(path.exists(), out)
-
-    def _docker_failure(self, failing):
-        path = self.add_worktree(failing)
-        self.age(path)
-        real_run, real_which = m.run, m.shutil.which
-
-        def which(cmd):
-            if cmd == 'docker':
-                return '/usr/bin/docker'
-            return real_which(cmd)
-
-        def run(cmd, *args, **kwargs):
-            check = kwargs.get('check', True)
-            if cmd[:2] == ['docker', 'ps']:
-                if failing == 'ps':
-                    if check:
-                        raise subprocess.CalledProcessError(1, cmd, '', 'down')
-                    return subprocess.CompletedProcess(cmd, 1, '', 'down')
-                return subprocess.CompletedProcess(cmd, 0, 'cid\n', '')
-            if cmd[:2] == ['docker', 'inspect']:
-                if check:
-                    raise subprocess.CalledProcessError(1, cmd, '', 'down')
-                return subprocess.CompletedProcess(cmd, 1, '', 'down')
-            return real_run(cmd, *args, **kwargs)
-
-        with mock.patch.object(m.shutil, 'which', side_effect=which), mock.patch.object(m, 'run', side_effect=run):
-            rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(path.exists(), out)
-        self.assertIn('process scan incomplete', out)
-
-    def test_docker_ps_failure_keeps_all_candidates(self):
-        self._docker_failure('ps')
-
-    def test_docker_inspect_failure_keeps_all_candidates(self):
-        self._docker_failure('inspect')
-
-    def test_unreachable_archive_destination_is_kept_without_push(self):
-        local = self.add_worktree('gone-remote', commit='only here')
-        self.age(local)
-        sh('git', 'remote', 'set-url', 'origin', str(Path(self.temp.name) / 'missing.git'), cwd=self.main)
-        rc, out = self.sweep('--idle-hours', '1', '--execute', '--json')
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(local.exists(), out)
-        self.assertIn('archive destination unreachable: origin', out)
-        self.assertNotIn('archive/worktree', self.remote_refs())
-
-    def test_push_rejection_still_fails_the_run(self):
-        hook = self.bare / 'hooks' / 'pre-receive'
-        hook.write_text('#!/bin/sh\necho rejected on purpose >&2\nexit 1\n')
-        hook.chmod(0o755)
-        local = self.add_worktree('rejected', commit='only here')
-        self.age(local)
-        rc, out = self.sweep('--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 1, out)
-        self.assertTrue(local.exists(), out)
-        self.assertIn('failed', out)
-
-    def test_measure_reports_total_size_for_a_repo_with_only_kept_worktrees(self):
-        kept = self.add_worktree('kept')
-        (kept / 'blob.bin').write_bytes(b'\0' * (100 * 1024 * 1024))
-        rc, out = self.sweep('--idle-hours', '1', '--measure')
-        self.assertEqual(rc, 0, out)
-        line = next(row for row in out.splitlines() if row.startswith('proj ['))
-        seg = line.split('[', 1)[1].split(']', 1)[0]
-        self.assertIn('GiB to free', seg)
-        self.assertGreater(float(seg.split(' GiB, ', 1)[0]), 0.0, out)
-        self.assertNotIn('unmeasured', seg)
-        self.assertTrue(kept.exists(), out)
-
-    def _install_fake_bb_and_git(self, state_file, *, fail_mode=''):
-        bindir = Path(self.temp.name) / 'fake-bin'
-        bindir.mkdir(exist_ok=True)
-        real_git = shutil.which('git')
-        assert real_git
-        git_wrapper = bindir / 'git'
-        git_wrapper.write_text(
-            '#!/usr/bin/env python3\n'
-            'import json, os, subprocess, sys\n'
-            'log_path = os.environ.get("FAKE_GIT_LOG")\n'
-            'if log_path:\n'
-            '    with open(log_path, "a", encoding="utf-8") as fh:\n'
-            '        fh.write(json.dumps(sys.argv[1:]) + "\\n")\n'
-            f'os.execv("{real_git}", ["{real_git}"] + sys.argv[1:])\n'
-        )
-        git_wrapper.chmod(0o755)
-        bb = bindir / 'bb'
-        bb.write_text(
-            '#!/usr/bin/env python3\n'
-            'import json, os, sys\n'
-            'state_path = os.environ["FAKE_BB_STATE"]\n'
-            'fail_mode = os.environ.get("FAKE_BB_FAIL", "")\n'
-            'with open(state_path, "r", encoding="utf-8") as fh:\n'
-            '    state = json.load(fh)\n'
-            'args = sys.argv[1:]\n'
-            'state.setdefault("calls", []).append(args)\n'
-            'with open(state_path, "w", encoding="utf-8") as fh:\n'
-            '    json.dump(state, fh)\n'
-            'if args[:3] == ["thread", "list", "--include-hidden"]:\n'
-            '    print(json.dumps(state.get("threads", [])))\n'
-            '    sys.exit(0)\n'
-            'if args[:2] == ["environment", "list"]:\n'
-            '    if fail_mode == "env_list":\n'
-            '        sys.stderr.write("bb server unreachable\\n")\n'
-            '        sys.exit(1)\n'
-            '    print(json.dumps([e for e in state.get("environments", []) if e.get("status") != "destroyed"]))\n'
-            '    sys.exit(0)\n'
-            'if args[:2] == ["environment", "delete"]:\n'
-            '    if fail_mode == "env_delete":\n'
-            '        sys.stderr.write("bb rpc timeout\\n")\n'
-            '        sys.exit(1)\n'
-            '    env_id = args[2]\n'
-            '    for env in state.get("environments", []):\n'
-            '        if env["id"] == env_id:\n'
-            '            if env.get("refuse"):\n'
-            '                sys.stderr.write(env["refuse"] + "\\n")\n'
-            '                sys.exit(1)\n'
-            '            env["status"] = "destroyed"\n'
-            '            with open(state_path, "w", encoding="utf-8") as fh:\n'
-            '                json.dump(state, fh)\n'
-            '            print(json.dumps({"ok": True}))\n'
-            '            sys.exit(0)\n'
-            '    sys.stderr.write("Environment not found\\n")\n'
-            '    sys.exit(1)\n'
-            'sys.stderr.write(f"unexpected bb command: {args}\\n")\n'
-            'sys.exit(2)\n'
-        )
-        bb.chmod(0o755)
-        env = dict(
-            m.ENV,
-            PATH=str(bindir) + os.pathsep + m.ENV.get('PATH', os.environ.get('PATH', '')),
-            FAKE_BB_STATE=str(state_file),
-            FAKE_BB_FAIL=fail_mode,
-            FAKE_GIT_LOG=str(Path(self.temp.name) / 'fake-git-calls.jsonl'),
-        )
-        return env
-
-    def _sweep_with_bb(self, env, *extra):
-        out = io.StringIO()
-        with mock.patch.object(m, 'ENV', env), contextlib.redirect_stdout(out):
-            rc = m.main(['--root', str(self.code), '--state-dir', str(self.state), *extra])
-        return rc, out.getvalue()
-
-    def _jsonl_rows(self):
-        logs = sorted(Path(self.state).glob('worktree-sweep-*.jsonl'))
-        self.assertTrue(logs)
-        return [json.loads(line) for line in logs[-1].read_text().splitlines() if line.strip()]
-
-    def test_matching_bb_environment_is_deleted_with_recovery_command_after_worktree_removal(self):
-        wt = self.add_worktree('bb-clean')
-        head = sh('git', 'rev-parse', 'HEAD', cwd=wt)
-        self.age(wt)
-        state_file = Path(self.temp.name) / 'bb-state.json'
-        state_file.write_text(json.dumps({
-            'threads': [],
-            'environments': [
-                {'id': 'env_match', 'name': 'clean-env', 'path': str(wt), 'status': 'ready'},
-                {'id': 'env_already', 'name': 'old-env', 'path': str(wt), 'status': 'destroyed'},
-            ],
-        }))
-        env = self._install_fake_bb_and_git(state_file)
-        rc, out = self._sweep_with_bb(env, '--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(wt.exists())
-        saved = json.loads(state_file.read_text())
-        by_id = {e['id']: e for e in saved['environments']}
-        self.assertEqual(by_id['env_match']['status'], 'destroyed')
-        delete_calls = [c for c in saved['calls'] if c[:2] == ['environment', 'delete']]
-        self.assertEqual([c[2] for c in delete_calls], ['env_match'])
-        git_calls = [
-            json.loads(line)
-            for line in Path(env['FAKE_GIT_LOG']).read_text().splitlines()
-            if line.strip()
-        ]
-        self.assertTrue(any('worktree' in c and 'remove' in c and str(wt) in c for c in git_calls))
-        rows = self._jsonl_rows()
-        self.assertEqual(len(rows), 1)
-        row = rows[0]
-        self.assertEqual(row['result'], 'removed')
-        self.assertIn('git fetch ', row.get('recovery_command', ''))
-        self.assertIn(f'git worktree add ', row['recovery_command'])
-        self.assertIn(str(wt), row['recovery_command'])
-        self.assertIn(head, row['recovery_command'])
-        self.assertEqual(row.get('bb_environments'), [{'id': 'env_match', 'action': 'delete', 'result': 'deleted'}])
-
-    def test_non_exact_bb_environment_paths_are_untouched(self):
-        wt = self.add_worktree('exact')
-        self.age(wt)
-        state_file = Path(self.temp.name) / 'bb-nonexact.json'
-        state_file.write_text(json.dumps({
-            'threads': [],
-            'environments': [
-                {'id': 'env_parent', 'name': 'parent', 'path': str(wt.parent), 'status': 'ready'},
-                {'id': 'env_child', 'name': 'child', 'path': str(wt / 'sub'), 'status': 'ready'},
-                {'id': 'env_sibling', 'name': 'sibling', 'path': str(wt) + '-2', 'status': 'ready'},
-                {'id': 'env_main', 'name': 'main', 'path': str(self.main), 'status': 'ready'},
-            ],
-        }))
-        env = self._install_fake_bb_and_git(state_file)
-        rc, out = self._sweep_with_bb(env, '--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(wt.exists())
-        saved = json.loads(state_file.read_text())
-        self.assertEqual([c[2] for c in saved['calls'] if c[:2] == ['environment', 'delete']], ['env_child', 'env_sibling'])
-        for item in saved['environments']:
-            self.assertEqual(item['status'], 'destroyed' if item['id'] in ('env_child', 'env_sibling') else 'ready')
-        row = self._jsonl_rows()[0]
-        self.assertEqual(row.get('bb_environments'), [])
-        self.assertIn('git worktree add ', row.get('recovery_command', ''))
-
-    def test_refused_bb_environment_delete_is_logged_and_not_retried(self):
-        wt = self.add_worktree('bb-refused', commit='local work')
-        self.age(wt)
-        state_file = Path(self.temp.name) / 'bb-refused.json'
-        state_file.write_text(json.dumps({
-            'threads': [],
-            'environments': [
-                {
-                    'id': 'env_live',
-                    'name': 'live-env',
-                    'path': str(wt),
-                    'status': 'ready',
-                    'refuse': 'Environment still has live threads',
-                },
-            ],
-        }))
-        env = self._install_fake_bb_and_git(state_file)
-        rc, out = self._sweep_with_bb(env, '--idle-hours', '1', '--execute')
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(wt.exists())
-        saved = json.loads(state_file.read_text())
-        delete_calls = [c for c in saved['calls'] if c[:2] == ['environment', 'delete']]
-        self.assertEqual(len(delete_calls), 1)
-        self.assertEqual(saved['environments'][0]['status'], 'ready')
-        row = self._jsonl_rows()[0]
-        self.assertEqual(row['result'], 'removed')
-        self.assertIn('refs/heads/archive/worktree/bb-refused-', row.get('recovery_command', ''))
-        self.assertIn(row['recovery']['sha'], row['recovery_command'])
-        envs = row.get('bb_environments') or []
-        self.assertEqual(len(envs), 1)
-        self.assertEqual(envs[0]['id'], 'env_live')
-        self.assertEqual(envs[0]['result'], 'refused')
-        self.assertIn('Environment still has live threads', envs[0].get('reason', ''))
-
-    def test_bb_failure_does_not_block_worktree_deletion_and_logs_error(self):
-        for fail_mode in ('env_list', 'env_delete', 'missing_binary'):
-            with self.subTest(fail_mode=fail_mode):
-                wt = self.add_worktree(f'bb-down-{fail_mode}')
-                self.age(wt)
-                state_file = Path(self.temp.name) / f'bb-down-{fail_mode}.json'
-                state_file.write_text(json.dumps({
-                    'threads': [],
-                    'environments': [
-                        {'id': 'env_down', 'name': 'down-env', 'path': str(wt), 'status': 'ready'},
-                    ],
-                }))
-                env = self._install_fake_bb_and_git(state_file, fail_mode=fail_mode)
-                if fail_mode == 'missing_binary':
-                    orig_execute = m.execute_item
-                    no_bb_path = os.pathsep.join(
-                        p for p in os.environ.get('PATH', '').split(os.pathsep)
-                        if not (Path(p) / 'bb').exists()
-                    )
-
-                    def remove_bb_during_execute(repo, item, stamp, bb_envs=None):
-                        (Path(self.temp.name) / 'fake-bin' / 'bb').unlink(missing_ok=True)
-                        env['PATH'] = str(Path(self.temp.name) / 'fake-bin') + os.pathsep + no_bb_path
-                        return orig_execute(repo, item, stamp, bb_envs)
-
-                    with mock.patch.object(m, 'execute_item', side_effect=remove_bb_during_execute):
-                        rc, out = self._sweep_with_bb(env, '--idle-hours', '1', '--execute')
-                else:
-                    rc, out = self._sweep_with_bb(env, '--idle-hours', '1', '--execute')
-                self.assertEqual(rc, 0, out)
-                self.assertFalse(wt.exists())
-                row = [r for r in self._jsonl_rows() if r.get('path') == str(wt)][0]
-                self.assertEqual(row['result'], 'removed')
-                self.assertIn('git worktree add ', row.get('recovery_command', ''))
-                has_err = bool(row.get('bb_environment_error')) or any(
-                    e.get('result') == 'failed' for e in (row.get('bb_environments') or [])
-                )
-                self.assertTrue(has_err, row)
 
 
 def _load_docker_leftovers():
@@ -1531,164 +800,6 @@ def load_upkeep(name):
 
 
 @pytest.fixture
-def clone_case(tmp_path, monkeypatch):
-    c = load_upkeep('tmp_clone_sweep')
-    root = tmp_path / 'tmp'
-    root.mkdir()
-    repo = root / 'clone'
-    (repo / '.git').mkdir(parents=True)
-    (repo / 'a').write_text('source')
-    state = tmp_path / 'state.json'
-    state.write_text(json.dumps({'path': str(repo), 'sha': 'a' * 40}))
-    bindir = tmp_path / 'bin'
-    bindir.mkdir()
-    fake = bindir / 'git'
-    fake.write_text(r"""#!/usr/bin/env python3
-import fcntl, json, os, sys
-p = os.environ['CLONE_STATE']
-lock = open(p + '.lock', 'a'); fcntl.flock(lock, fcntl.LOCK_EX)
-s = json.load(open(p)); a = sys.argv[3:]; path = sys.argv[2]
-s.setdefault('calls', []).append(a); json.dump(s, open(p, 'w'))
-h = s['sha']; cmd = a[0]
-if s.get('fail') == cmd: sys.exit(1)
-if cmd == 'rev-parse': print(str(path) + '/.git' if '--git-common-dir' in a or '--git-dir' in a else h)
-elif cmd == 'remote':
-    if len(a) == 1: print('origin')
-    else: print(s.get('url', 'https://github.com/hxy91819/example.git'))
-elif cmd == 'config': print('remote.origin.url ' + s.get('url', 'https://github.com/hxy91819/example.git'))
-elif cmd == 'status': print(s.get('dirty', ''), end='')
-elif cmd == 'stash': print(s.get('stash', ''), end='')
-elif cmd == 'worktree': print('worktree ' + path + '\nHEAD ' + h + '\n' + s.get('extra_worktree', ''))
-elif cmd == 'ls-files': print(s.get('ignored', ''), end='')
-elif cmd == 'for-each-ref':
-    print('refs/heads/main ' + h)
-    if s.get('local_branch'): print('refs/heads/local ' + 'b' * 40)
-    if s.get('tag'): print('refs/tags/local ' + 'c' * 40)
-elif cmd == 'ls-remote':
-    if s.get('offline'): sys.exit(1)
-    if a[-1].startswith(('refs/heads/archive/', 'refs/tags/archive/')):
-        print(s.get('pushed', 'WRONG') + '\t' + a[-1])
-    else:
-        if not s.get('unpublished'): print(h + '\trefs/heads/main')
-        for ref, sha in s.get('archives', {}).items(): print(sha + '\t' + ref)
-elif cmd == 'push':
-    if s.get('reject'): sys.exit(1)
-    s.setdefault('archives', {})[a[-1].split(':', 1)[1]] = a[-1].split(':')[0]; s['pushed'] = a[-1].split(':')[0]; json.dump(s, open(p, 'w'))
-elif cmd in ('merge-base', 'cat-file', 'symbolic-ref'): sys.exit(1)
-else: sys.exit(2)
-""")
-    fake.chmod(0o755)
-    monkeypatch.setattr(c.ws, 'ENV', dict(c.ws.ENV, PATH=str(bindir) + ':' + os.environ['PATH'], CLONE_STATE=str(state)))
-    for target in (repo / 'a', repo / '.git', repo): os.utime(target, (OLD, OLD))
-    return c, repo, root, state
-
-
-def execute_single_clone(c, item, roots, references, stamp):
-    c.prepare_clone(item, roots, references, stamp)
-    c.remove_prepared(item, roots, c.reference_index(roots, [item['path']]))
-
-
-def clone_plan(case, **changes):
-    c, repo, root, state = case
-    s = json.loads(state.read_text()); s.update(changes); state.write_text(json.dumps(s))
-    return c.plan_clone(str(repo), [str(root)], {}, {})
-
-
-@pytest.mark.parametrize('change,reason', [
-    ({'dirty': '?? local.txt\n'}, 'dirty'),
-    ({'stash': 'stash@{0}'}, 'stash'),
-    ({'extra_worktree': 'worktree /somewhere/linked\n'}, 'linked worktrees'),
-    ({'ignored': '.env\0'}, 'ignored credential'),
-    ({'offline': True, 'unpublished': True}, 'unreachable'),
-    ({'unpublished': True, 'url': 'https://github.com/other/upstream.git'}, 'no personal or internal remote'),
-    ({'fail': 'status'}, 'check failed'),
-])
-def test_tmp_clone_guards_fail_closed(clone_case, change, reason):
-    row = clone_plan(clone_case, **change)
-    assert row['action'] == 'keep'
-    assert reason in row['reason']
-
-
-@pytest.mark.parametrize('guard', ['process', 'unknown', 'container', 'bb', 'recent', 'nested', 'remote_reference', 'alternate_reference', 'symlink', 'outside'])
-def test_tmp_clone_filesystem_and_usage_guards(clone_case, guard, tmp_path):
-    c, repo, root, state = clone_case
-    anchors, refs, error = {}, {}, None
-    if guard in ('process', 'container', 'bb'): c.ws.add_anchor(anchors, str(repo / 'child'), guard)
-    if guard == 'unknown': error = 'process scan incomplete'
-    if guard == 'recent': os.utime(repo / 'a', None)
-    if guard == 'nested': (repo / 'inner' / '.git').mkdir(parents=True)
-    if guard.endswith('_reference'): refs[str(repo)] = guard
-    if guard == 'symlink':
-        link = root / 'alias'; link.symlink_to(repo, target_is_directory=True); repo = link
-    if guard == 'outside': root = tmp_path / 'other'; root.mkdir()
-    row = c.plan_clone(str(repo), [str(root)], anchors, refs, scan_error=error)
-    assert row['action'] == 'keep', row
-    expected = {
-        'process': 'in use', 'container': 'in use', 'bb': 'in use',
-        'unknown': 'process scan incomplete', 'recent': 'active within',
-        'nested': 'nested .git', 'remote_reference': 'remote_reference',
-        'alternate_reference': 'alternate_reference', 'symlink': 'symlink', 'outside': 'outside',
-    }
-    assert expected[guard] in row['reason']
-
-
-def test_tmp_clone_all_refs_need_live_proof(clone_case):
-    assert clone_plan(clone_case)['action'] == 'remove'
-    for change in ({'local_branch': True}, {'tag': True}, {'unpublished': True}):
-        row = clone_plan(clone_case, **change)
-        assert row['action'] == 'archive+remove'
-        assert row['archive_objects']
-
-
-@pytest.mark.parametrize('failure', ['reject', 'wrong_proof', 'busy_again', 'unknown_again', 'changed_again', 'delete_error'])
-def test_tmp_clone_sink_failure_keeps_clone(clone_case, monkeypatch, failure):
-    c, repo, root, state = clone_case
-    row = clone_plan(clone_case, unpublished=True, reject=failure == 'reject')
-    row['bytes'] = 4096
-    anchors = {}
-    if failure == 'busy_again': c.ws.add_anchor(anchors, str(repo), 'process new')
-    def usage():
-        if failure == 'unknown_again': raise c.ws.ScanIncomplete('process scan incomplete')
-        if failure == 'changed_again': os.utime(repo / 'a', None)
-        return anchors
-    monkeypatch.setattr(c, 'usage_anchors', usage)
-    if failure == 'wrong_proof':
-        original = c.ws.git
-        def wrong(path, *args, **kw):
-            if args[0] == 'ls-remote' and args[-1].startswith('refs/heads/archive/'):
-                return subprocess.CompletedProcess([], 0, 'WRONG\t' + args[-1] + '\n', '')
-            return original(path, *args, **kw)
-        monkeypatch.setattr(c.ws, 'git', wrong)
-    if failure == 'delete_error': monkeypatch.setattr(c.shutil, 'rmtree', mock.Mock(side_effect=PermissionError('denied')))
-    expected = {'reject': 'push', 'wrong_proof': 'does not match', 'busy_again': 'in use', 'unknown_again': 'scan incomplete', 'changed_again': 'active within', 'delete_error': 'denied'}[failure]
-    with pytest.raises(Exception, match=expected): execute_single_clone(c, row, [str(root)], {}, 'test')
-    assert repo.exists()
-    calls = json.loads(state.read_text()).get('calls', [])
-    assert not any('--force' in call or '-f' in call for call in calls if call[0] == 'push')
-
-
-def test_tmp_clone_archive_logs_exact_refs_and_unlinks_no_symlink_target(clone_case, monkeypatch, tmp_path):
-    c, repo, root, state = clone_case
-    outside = tmp_path / 'outside'; outside.mkdir(); (outside / 'keep').write_text('keep')
-    (repo / 'link').symlink_to(outside, target_is_directory=True)
-    os.utime(repo, (OLD, OLD)); os.utime(repo / 'link', (OLD, OLD), follow_symlinks=False)
-    row = clone_plan(clone_case, local_branch=True, tag=True); row['bytes'] = 4096
-    monkeypatch.setattr(c, 'usage_anchors', lambda: {})
-    execute_single_clone(c, row, [str(root)], {}, 'test')
-    assert not repo.exists() and (outside / 'keep').exists()
-    assert row['result'] == 'removed'
-    assert len(row['archives']) == 2
-    assert row['head'] == 'a' * 40 and row['urls'] and row['bytes'] == 4096
-
-
-def test_tmp_clone_mono2_never_archives_to_github(clone_case):
-    c, repo, root, state = clone_case
-    (repo / '.git' / 'config').write_text('mono2')
-    row = clone_plan(clone_case, unpublished=True, url='https://github.com/hxy91819/mono2.git')
-    assert row['action'] == 'keep' and 'mono2' in row['reason']
-
-
-@pytest.fixture
 def pnpm_case(tmp_path, monkeypatch):
     p = load_upkeep('pnpm_store_prune')
     monkeypatch.setattr(p.local, 'mounts', lambda: {str(tmp_path): 'ext4'})
@@ -1710,9 +821,9 @@ elif a == ['store', 'prune']: Path(os.environ['PNPM_STORE'], 'cached').unlink(mi
 else: sys.exit(2)
 """)
     fake.chmod(0o755)
-    monkeypatch.setattr(p.ws, 'ENV', dict(p.ws.ENV, PATH=str(bindir) + ':' + os.environ['PATH'], PNPM_STORE=str(store), PNPM_CALLS=str(tmp_path / 'calls')))
+    monkeypatch.setattr(p, 'ENV', dict(p.ENV, PATH=str(bindir) + ':' + os.environ['PATH'], PNPM_STORE=str(store), PNPM_CALLS=str(tmp_path / 'calls')))
     monkeypatch.setattr(p, 'package_process_state', lambda: (1, 'idle'))
-    monkeypatch.setattr(p, 'installed_pnpm', lambda: [str(fake)] if p.ws.ENV['PATH'] != '/nonexistent' else [])
+    monkeypatch.setattr(p, 'installed_pnpm', lambda: [str(fake)] if p.ENV['PATH'] != '/nonexistent' else [])
     monkeypatch.setattr(p, 'discovery_paths', lambda failures: [])
     monkeypatch.setattr(p.Path, 'home', classmethod(lambda cls: tmp_path / 'home'))
     (tmp_path / 'home').mkdir()
@@ -1748,8 +859,8 @@ def test_pnpm_executes_owner_command_and_records_sizes(pnpm_case):
 def test_pnpm_failures_are_reported(pnpm_case, monkeypatch, failure, capsys):
     p, store, root = pnpm_case
     if failure == 'measure': monkeypatch.setattr(p, 'store_bytes', lambda path: (_ for _ in ()).throw(RuntimeError('du failed')))
-    elif failure == 'missing': monkeypatch.setitem(p.ws.ENV, 'PATH', '/nonexistent')
-    else: monkeypatch.setitem(p.ws.ENV, 'PNPM_FAIL', failure)
+    elif failure == 'missing': monkeypatch.setitem(p.ENV, 'PATH', '/nonexistent')
+    else: monkeypatch.setitem(p.ENV, 'PNPM_FAIL', failure)
     assert p.main(['--execute', '--quiet', '--state-dir', str(root / 'log')]) == 1
     assert capsys.readouterr().err
 
@@ -1766,72 +877,6 @@ def test_pnpm_proc_permission_is_unknown(tmp_path, monkeypatch):
         assert p.package_process_state()[0] == 2
 
 
-@pytest.mark.parametrize('execute', [False, True])
-def test_worktree_missing_environments_swept_even_without_worktrees(tmp_path, execute):
-    # Reuse the fake bb binary, not the real BB service.
-    helper = WorktreeSweepTests('test_dry_run_changes_nothing'); helper.setUp()
-    try:
-        state = tmp_path / 'bb.json'
-        state.write_text(json.dumps({'environments': [
-            {'id': 'gone', 'path': str(tmp_path / 'gone'), 'status': 'ready'},
-            {'id': 'refused', 'path': str(tmp_path / 'gone2'), 'status': 'ready', 'refuse': 'Environment still has live threads'},
-            {'id': 'existing', 'path': str(helper.main), 'status': 'ready'},
-            {'id': 'destroyed', 'path': str(tmp_path / 'old'), 'status': 'destroyed'}]}))
-        env = helper._install_fake_bb_and_git(state)
-        rc, out = helper._sweep_with_bb(env, *(['--execute'] if execute else []))
-        assert rc == 0
-        calls = [x for x in json.loads(state.read_text())['calls'] if x[:2] == ['environment', 'delete']]
-        assert [x[2] for x in calls] == (['gone', 'refused'] if execute else [])
-        if execute:
-            rows = helper._jsonl_rows()
-            assert any(x.get('bb_environments', [{}])[0].get('result') == 'refused' for x in rows)
-    finally: helper.doCleanups()
-
-
-def test_tmp_clone_reference_index_reads_remote_and_alternates(clone_case, monkeypatch):
-    c, repo, root, state = clone_case
-    other = root / 'other'
-    (other / '.git' / 'objects' / 'info').mkdir(parents=True)
-    original = c.ws.git
-    def fake_config(path, *args, **kw):
-        if args[0] == 'config':
-            return subprocess.CompletedProcess([], 0, f'remote.origin.url file://{repo}\n', '')
-        return original(path, *args, **kw)
-    monkeypatch.setattr(c.ws, 'git', fake_config)
-    assert 'remote URL reference' in c.reference_index([str(root)], [str(repo)])[str(repo)]
-    def empty_config(path, *args, **kw):
-        if args[0] == 'config': return subprocess.CompletedProcess([], 1, '', '')
-        return original(path, *args, **kw)
-    monkeypatch.setattr(c.ws, 'git', empty_config)
-    (other / '.git' / 'objects' / 'info' / 'alternates').write_text(str(repo / '.git' / 'objects') + '\n')
-    assert 'alternates reference' in c.reference_index([str(root)], [str(repo)])[str(repo)]
-
-
-def test_tmp_clone_local_remote_aliases_and_tilde_are_resolved(clone_case, monkeypatch):
-    c, repo, root, state = clone_case
-    monkeypatch.setenv('HOME', str(root))
-    assert c.local_path('~/clone', str(root / 'other')) == str(repo)
-
-
-def test_tmp_clone_still_checks_usage_after_archive(clone_case, monkeypatch):
-    c, repo, root, state = clone_case
-    row = clone_plan(clone_case, unpublished=True)
-    calls = []
-    def usage():
-        calls.append(1)
-        anchors = {}
-        if len(calls) > 1: c.ws.add_anchor(anchors, str(repo), 'process after push')
-        return anchors
-    monkeypatch.setattr(c, 'usage_anchors', usage)
-    with pytest.raises(c.ws.Keep, match='in use'): execute_single_clone(c, row, [str(root)], {}, 'test')
-    assert repo.exists() and row['archives']
-
-
-@pytest.mark.parametrize('failure', ['status', 'stash', 'worktree', 'ls-files', 'for-each-ref', 'rev-parse'])
-def test_tmp_clone_git_failure_never_deletes(clone_case, failure):
-    assert clone_plan(clone_case, fail=failure)['action'] == 'keep'
-
-
 def test_pnpm_rechecks_processes_after_sizing(pnpm_case, monkeypatch):
     p, store, root = pnpm_case
     monkeypatch.setattr(p, 'package_process_state', mock.Mock(side_effect=[(1, 'idle'), (0, 'new installer')]))
@@ -1846,82 +891,18 @@ def test_pnpm_process_title_is_detected():
     assert p.installing(['node', '--no-warnings', '/usr/bin/pnpm.cjs', 'install'])
 
 
-def test_tmp_clone_real_git_preserves_unpublished_branch_and_annotated_tag(tmp_path, monkeypatch):
-    c = load_upkeep('tmp_clone_sweep')
-    root = tmp_path / 'clones'; root.mkdir()
-    repo = root / 'repo'; remote = tmp_path / 'remote.git'
-    sh('git', 'init', '-q', '--bare', '-b', 'main', str(remote))
-    sh('git', 'init', '-q', '-b', 'main', str(repo))
-    sh('git', 'config', 'user.name', 'T', cwd=repo)
-    sh('git', 'config', 'user.email', 't@example.com', cwd=repo)
-    sh('git', 'config', 'core.excludesFile', '/dev/null', cwd=repo)
-    (repo / 'a').write_text('published')
-    sh('git', 'add', '.', cwd=repo); sh('git', 'commit', '-qm', 'published', cwd=repo)
-    sh('git', 'remote', 'add', 'origin', str(remote), cwd=repo)
-    sh('git', 'push', '-q', 'origin', 'main', cwd=repo)
-    sh('git', 'checkout', '-qb', 'local', cwd=repo)
-    (repo / 'a').write_text('only local')
-    sh('git', 'commit', '-qam', 'local', cwd=repo)
-    sh('git', 'tag', '-am', 'local tag', 'local-tag', cwd=repo)
-    tag = sh('git', 'rev-parse', 'refs/tags/local-tag', cwd=repo)
-    head = sh('git', 'rev-parse', 'HEAD', cwd=repo)
-    for target in (repo / 'a', repo): os.utime(target, (OLD, OLD))
-    monkeypatch.setattr(c.ws.Repo, '_archive_destination', lambda *a: 'origin')
-    monkeypatch.setattr(c, 'usage_anchors', lambda: {})
-    row = c.plan_clone(str(repo), [str(root)], {}, {})
-    assert row['action'] == 'archive+remove', row
-    execute_single_clone(c, row, [str(root)], {}, 'real')
-    assert not repo.exists()
-    refs = sh('git', 'for-each-ref', '--format=%(objectname)', cwd=remote).splitlines()
-    assert tag in refs and head in refs
-
-
-def test_tmp_clone_discovery_does_not_include_linked_worktree_or_symlink(clone_case, monkeypatch, tmp_path, capsys):
-    c, repo, root, state = clone_case
-    linked = root / 'linked'; linked.mkdir(); (linked / '.git').write_text('gitdir: somewhere')
-    (root / 'alias').symlink_to(repo, target_is_directory=True)
-    monkeypatch.setattr(c, 'ROOTS', (str(root),))
-    monkeypatch.setattr(c, 'usage_anchors', lambda: {})
-    monkeypatch.setattr(c, 'reference_index', lambda *a: {})
-    assert c.main(['--quiet', '--state-dir', str(tmp_path / 'logs')]) == 0
-    assert repo.exists() and not capsys.readouterr().out
-    rows = [json.loads(x) for x in next((tmp_path / 'logs').glob('tmp-clone-sweep-*.jsonl')).read_text().splitlines()]
-    assert len(rows) == 1 and rows[0]['path'] == str(repo)
-
-
-def test_tmp_clone_proc_unknown_refuses_whole_run(clone_case, monkeypatch, tmp_path, capsys):
-    c, repo, root, state = clone_case
-    monkeypatch.setattr(c, 'ROOTS', (str(root),))
-    monkeypatch.setattr(c, 'usage_anchors', mock.Mock(side_effect=c.ws.ScanIncomplete('process scan incomplete')))
-    assert c.main(['--execute', '--quiet', '--state-dir', str(tmp_path / 'logs')]) == 1
-    assert repo.exists() and 'scan incomplete' in capsys.readouterr().err
-
-
 def test_pnpm_failure_after_prune_records_after_size(pnpm_case, monkeypatch):
     p, store, root = pnpm_case
-    original = p.ws.run
+    original = p.run
     def fail_after_deletion(cmd, **kw):
         result = original(cmd, **kw)
         if cmd[-2:] == ['store', 'prune']:
             raise subprocess.CalledProcessError(1, cmd, '', 'partial prune failed')
         return result
-    monkeypatch.setattr(p.ws, 'run', fail_after_deletion)
+    monkeypatch.setattr(p, 'run', fail_after_deletion)
     assert p.main(['--execute', '--state-dir', str(root / 'logs')]) == 1
     row = json.loads(next((root / 'logs').glob('pnpm*.jsonl')).read_text().splitlines()[-1])
     assert row['after_bytes'] < row['before_bytes']
-
-
-def test_tmp_clone_reference_scan_handles_non_git_cache_markers(clone_case, monkeypatch):
-    c, repo, root, state = clone_case
-    fixture = root / 'fixture'; fixture.mkdir(); (fixture / '.git').write_text('not a gitfile')
-    original = c.ws.git
-    def config_only(path, *args, **kw):
-        if str(path) == str(fixture):
-            raise subprocess.CalledProcessError(128, ['git'], '', 'fatal: invalid gitfile format')
-        if args[0] == 'config': return subprocess.CompletedProcess([], 1, '', '')
-        return original(path, *args, **kw)
-    monkeypatch.setattr(c.ws, 'git', config_only)
-    assert c.reference_index([str(root)], [str(repo)]) == {}
 
 
 @pytest.mark.parametrize('args', [
@@ -1933,207 +914,14 @@ def test_pnpm_installers_with_flags_and_process_titles(args):
     assert p.installing(args)
 
 
-def test_tmp_clone_partial_du_is_not_a_reclaimable_size(monkeypatch):
-    c = load_upkeep('tmp_clone_sweep')
-    monkeypatch.setattr(c.ws, 'run', lambda *a, **kw: subprocess.CompletedProcess([], 1, '123 /incomplete\n', 'permission denied'))
-    rows = [{'path': '/unused'}]
-    c.ws.measure(rows)
-    assert rows[0]['bytes'] is None
-
-
-@pytest.mark.parametrize('kind', ['bb', 'bb-failed', 'docker-unknown', 'proc-unknown'])
-def test_tmp_clone_usage_probes_reserve_environment_paths(clone_case, monkeypatch, kind):
-    c, repo, root, state = clone_case
-    bindir = Path(c.ws.ENV['PATH'].split(':')[0])
-    bb = bindir / 'bb'
-    bb.write_text('#!/usr/bin/env python3\nimport sys, json\n' +
-        ('sys.exit(1)\n' if kind == 'bb-failed' else f'print(json.dumps([{{"id":"env","path":{str(repo / "child")!r},"status":"ready"}}]))\n'))
-    bb.chmod(0o755)
-    monkeypatch.setattr(c.ws, 'process_anchors', mock.Mock(side_effect=c.ws.ScanIncomplete('process unknown')) if kind == 'proc-unknown' else lambda a: None)
-    monkeypatch.setattr(c.ws, 'docker_anchors', mock.Mock(side_effect=c.ws.ScanIncomplete('docker unknown')) if kind == 'docker-unknown' else lambda a: None)
-    if kind == 'bb':
-        assert 'BB environment' in c.ws.anchored(c.usage_anchors(), str(repo))
-    else:
-        with pytest.raises(Exception): c.usage_anchors()
-
-
-def test_tmp_clone_missing_proc_root_is_unknown(monkeypatch):
-    c = load_upkeep('tmp_clone_sweep')
-    monkeypatch.setattr(c.ws.os, 'listdir', mock.Mock(side_effect=FileNotFoundError('/proc unavailable')))
-    with pytest.raises(c.ws.ScanIncomplete): c.ws.process_anchors({})
-
-
-def test_tmp_clone_reference_scan_skips_dead_linked_gitfiles(clone_case, monkeypatch):
-    c, repo, root, state = clone_case
-    dead = root / 'dead'; dead.mkdir(); (dead / '.git').write_text('gitdir: /does-not-exist/gitdir\n')
-    original = c.ws.git
-    def fake(path, *args, **kw):
-        if str(path) == str(dead): raise subprocess.CalledProcessError(128, ['git'], '', 'not a git repository')
-        if args[0] == 'config': return subprocess.CompletedProcess([], 1, '', '')
-        return original(path, *args, **kw)
-    monkeypatch.setattr(c.ws, 'git', fake)
-    assert c.reference_index([str(root)], [str(repo)]) == {}
-
-
-def test_tmp_clone_reference_scan_handles_empty_git_directory(clone_case, monkeypatch):
-    c, repo, root, state = clone_case
-    fixture = root / 'empty'; (fixture / '.git').mkdir(parents=True)
-    original = c.ws.git
-    def fake(path, *args, **kw):
-        if str(path) == str(fixture) and args[0] == 'rev-parse':
-            return subprocess.CompletedProcess([], 128, '', 'fatal: not a git repository') if kw.get('check') is False else (_ for _ in ()).throw(subprocess.CalledProcessError(128, ['git'], '', 'fatal: not a git repository'))
-        if args[0] == 'config': return subprocess.CompletedProcess([], 1, '', '')
-        return original(path, *args, **kw)
-    monkeypatch.setattr(c.ws, 'git', fake)
-    assert c.reference_index([str(root)], [str(repo)]) == {}
-
-
-def test_tmp_clone_last_network_window_cannot_hide_new_write(clone_case, monkeypatch):
-    c, repo, root, state = clone_case
-    row = clone_plan(clone_case)
-    original = c.ws.git
-    calls = []
-    def write_during_last_proof(path, *args, **kw):
-        result = original(path, *args, **kw)
-        if args[0] == 'ls-remote':
-            calls.append(1)
-            if len(calls) == 2: (repo / 'a').write_text('new work while remote was queried')
-        return result
-    monkeypatch.setattr(c.ws, 'git', write_during_last_proof)
-    monkeypatch.setattr(c, 'usage_anchors', lambda: {})
-    monkeypatch.setattr(c, 'reference_index', lambda *a: {})
-    try:
-        execute_single_clone(c, row, [str(root)], {}, 'test')
-    except c.ws.Keep as exc:
-        assert 'active within' in str(exc)
-    if len(calls) >= 2:
-        assert repo.exists()  # a late network query introduced real new work
-    else:
-        assert row['result'] == 'removed'  # no late query, so the mutation never occurred
-
-
-def test_tmp_clone_new_reference_during_archive_is_rechecked(clone_case, monkeypatch):
-    c, repo, root, state = clone_case
-    row = clone_plan(clone_case, local_branch=True)
-    monkeypatch.setattr(c, 'usage_anchors', lambda: {})
-    def refreshed(*args):
-        assert json.loads(state.read_text()).get('archives')
-        return {str(repo): 'objects alternates reference: newly changed repo'}
-    monkeypatch.setattr(c, 'reference_index', refreshed)
-    with pytest.raises(c.ws.Keep, match='alternates reference'): execute_single_clone(c, row, [str(root)], {}, 'test')
-    assert repo.exists()
-
-
-@pytest.mark.parametrize('incomplete', [False, True])
-def test_tmp_clone_batch_refreshes_after_all_network_and_fails_closed(clone_case, monkeypatch, tmp_path, capsys, incomplete):
-    c, repo, root, state = clone_case
-    second = root / 'clone2'; (second / '.git').mkdir(parents=True); (second / 'a').write_text('source')
-    for p in (second, second / 'a'): os.utime(p, (OLD, OLD))
-    monkeypatch.setattr(c, 'ROOTS', (str(root),))
-    monkeypatch.setattr(c, 'usage_anchors', lambda: {})
-    prepared = []
-    original = c.prepare_clone
-    def prepare(*args):
-        original(*args)
-        prepared.append(args[0]['path'])
-    monkeypatch.setattr(c, 'prepare_clone', prepare)
-    scans = []
-    def refs(*args):
-        scans.append(1)
-        if len(scans) == 1: return {}
-        assert len(prepared) == 2
-        if incomplete: raise c.ws.ScanIncomplete('reference unknown')
-        return {str(repo): 'remote URL reference: changed while archiving'}
-    monkeypatch.setattr(c, 'reference_index', refs)
-    result = c.main(['--execute', '--quiet', '--state-dir', str(tmp_path / 'logs')])
-    assert repo.exists() and second.exists() is incomplete
-    assert len(scans) == 2
-    assert result == (1 if incomplete else 0)
-    if incomplete: assert 'reference unknown' in capsys.readouterr().err
-
-
-def test_tmp_clone_remote_inside_clone_is_not_a_recovery_copy(clone_case):
-    c, repo, root, state = clone_case
-    row = clone_plan(clone_case, url=str(repo / '.git' / 'remote.git'))
-    assert row['action'] == 'keep' and 'no personal or internal remote' in row['reason']
-
-
-def test_tmp_clone_bare_repository_alternate_is_a_reference(clone_case, monkeypatch):
-    c, repo, root, state = clone_case
-    bare = root / 'bare.git'
-    (bare / 'objects' / 'info').mkdir(parents=True); (bare / 'refs').mkdir()
-    (bare / 'HEAD').write_text('ref: refs/heads/main\n'); (bare / 'config').write_text('[core]\n bare = true\n')
-    (bare / 'objects' / 'info' / 'alternates').write_text(str(repo / '.git' / 'objects') + '\n')
-    original = c.ws.git
-    def fake(path, *args, **kw):
-        if str(path) == str(bare) and args[0] == 'rev-parse': return subprocess.CompletedProcess([], 0, str(bare), '')
-        if args[0] == 'config': return subprocess.CompletedProcess([], 1, '', '')
-        return original(path, *args, **kw)
-    monkeypatch.setattr(c.ws, 'git', fake)
-    assert 'alternates reference' in c.reference_index([str(root)], [str(repo)])[str(repo)]
-
-
-def test_tmp_clone_split_fetch_push_url_deletes_after_verified_archive(tmp_path, monkeypatch):
-    c = load_upkeep('tmp_clone_sweep')
-    helper = WorktreeSweepTests('test_dry_run_changes_nothing'); helper.setUp()
-    try:
-        repo = helper.main
-        fork = Path(helper.temp.name) / 'fork.git'
-        sh('git', 'init', '-q', '--bare', '-b', 'main', str(fork))
-        sh('git', 'remote', 'set-url', '--push', 'origin', str(fork), cwd=repo)
-        (repo / 'a.txt').write_text('only in local branch')
-        sh('git', 'commit', '-qam', 'local fork work', cwd=repo)
-        head = sh('git', 'rev-parse', 'HEAD', cwd=repo)
-        for parent, dirs, files in os.walk(repo):
-            dirs[:] = [x for x in dirs if x != '.git']
-            for name in files: os.utime(Path(parent) / name, (OLD, OLD))
-            os.utime(parent, (OLD, OLD))
-        monkeypatch.setattr(c.ws.Repo, '_archive_destination', lambda *a: 'origin')
-        monkeypatch.setattr(c, 'usage_anchors', lambda: {})
-        row = c.plan_clone(str(repo), [str(helper.code)], {}, {})
-        assert row['action'] == 'archive+remove'
-        execute_single_clone(c, row, [str(helper.code)], {}, 'split')
-        assert not repo.exists() and row['archives']
-        assert head in sh('git', 'for-each-ref', '--format=%(objectname)', cwd=fork).splitlines()
-        assert head not in sh('git', 'for-each-ref', '--format=%(objectname)', cwd=helper.bare).splitlines()
-    finally:
-        helper.doCleanups()
-
-
-@pytest.mark.parametrize('change,reason', [({'dirty': '?? new-work\n'}, 'dirty'), ({'ignored': '.env\0'}, 'ignored credential'), ({'stash': 'new stash'}, 'stash')])
-def test_tmp_clone_final_local_guards_run_after_reference_io(clone_case, monkeypatch, change, reason):
-    c, repo, root, state = clone_case
-    row = clone_plan(clone_case)
-    monkeypatch.setattr(c, 'usage_anchors', lambda: {})
-    def change_during_scan(*args):
-        s = json.loads(state.read_text()); s.update(change); state.write_text(json.dumps(s))
-        return {}
-    monkeypatch.setattr(c, 'reference_index', change_during_scan)
-    with pytest.raises(c.ws.Keep, match=reason): execute_single_clone(c, row, [str(root)], {}, 'test')
-    assert repo.exists()
-
-
-@pytest.mark.parametrize('name', ['tmp_clone_sweep.py', 'pnpm_store_prune.py'])
+@pytest.mark.parametrize('name', ['devcloud_sweep.py', 'pnpm_store_prune.py'])
 def test_storage_snapshot_help_does_not_write_bytecode(tmp_path, name):
     source = Path(__file__).resolve().parents[1] / '.claude/skills/devcloud-storage-upkeep/scripts'
-    # Both retired CLI names now delegate to the one full-disk entrypoint.
-    for f in dict.fromkeys((name, 'worktree_sweep.py', 'tmp_clone_sweep.py', 'git_tree_sweep.py', 'local_storage_inventory.py')):
+    for f in dict.fromkeys((name, 'git_tree_sweep_bb_cli.py', 'local_storage_inventory.py')):
         shutil.copy2(source / f, tmp_path / f)
     before = sorted(p.name for p in tmp_path.iterdir())
     subprocess.run(['python3', '-I', str(tmp_path / name), '--help'], check=True, capture_output=True, text=True)
     assert sorted(p.name for p in tmp_path.iterdir()) == before
-
-
-def test_tmp_clone_internal_origin_pushurl_cannot_cross_to_github(clone_case, monkeypatch):
-    c, repo, root, state = clone_case
-    original = c.ws.git
-    def split(path, *args, **kw):
-        if args[:2] == ('remote', 'get-url') and '--push' in args:
-            return subprocess.CompletedProcess([], 0, 'https://github.com/hxy91819/public-copy.git\n', '')
-        return original(path, *args, **kw)
-    monkeypatch.setattr(c.ws, 'git', split)
-    row = clone_plan(clone_case, unpublished=True, url='https://git.example.invalid/team/internal-project.git')
-    assert row['action'] == 'keep' and 'no personal or internal remote' in row['reason']
 
 
 @pytest.mark.parametrize('args,busy', [
@@ -2197,7 +985,7 @@ else:sys.exit(2)
 '''
     for name in ('pnpm','npx'):
         f=bindir/name;f.write_text(body);f.chmod(0o755)
-    monkeypatch.setattr(p.ws,'ENV',dict(p.ws.ENV,PATH=str(bindir)+':'+os.environ['PATH'],MULTI_ROOT=str(root),MULTI_STATE=str(state)))
+    monkeypatch.setattr(p,'ENV',dict(p.ENV,PATH=str(bindir)+':'+os.environ['PATH'],MULTI_ROOT=str(root),MULTI_STATE=str(state)))
     monkeypatch.setattr(p,'package_process_state',lambda:(1,'idle'))
     monkeypatch.setattr(p, 'installed_pnpm', lambda: [str(bindir / 'pnpm')])
     monkeypatch.setattr(p, 'discovery_paths', lambda failures: [])
@@ -2377,7 +1165,7 @@ def watermark_case(tmp_path, monkeypatch):
         calls.append(args)
         return '[]' if args[:2] == ('automation', 'runs') else '{}'
     monkeypatch.setattr(w, 'bb', fake_bb)
-    # No test can escape to the real clean-tmp launcher or any other command.
+    # No test can escape to a real command.
     monkeypatch.setattr(w.subprocess, 'run', mock.Mock(side_effect=AssertionError('unmocked command')))
     return w, calls
 
@@ -2390,8 +1178,8 @@ def test_watermark_thresholds(gib, expected):
 
 
 @pytest.mark.parametrize('disk,expected', [
-    ('/', ['auto_vad6yvkpdeq', '/var/tmp']),
-    ('/data', ['auto_1ih1erjpbqo', 'auto_hukidoavox0', 'auto_yfr5p14dvnc', '/data/system-tmp']),
+    ('/', ['auto_vad6yvkpdeq', 'auto_hukidoavox0']),
+    ('/data', ['auto_1ih1erjpbqo', 'auto_hukidoavox0', 'auto_yfr5p14dvnc']),
 ])
 def test_watermark_selects_only_low_disk_and_prints_trigger_summary(watermark_case, monkeypatch, capsys, disk, expected):
     w, calls = watermark_case
@@ -2427,11 +1215,11 @@ def test_watermark_cooldown_silent_and_expiry_retriggers(watermark_case, monkeyp
         assert w.main([]) == 0
         assert capsys.readouterr().out == ''
         assert w.STATE.read_bytes() == snapshot
-    assert len(calls) == 1 and len(fired) == 5
+    assert len(calls) == 1 and len(fired) == 4  # the sweep runs once for both disks
     now[0] = 100000 + 7200
     assert w.main([]) == 0
     assert capsys.readouterr().out == ''
-    assert len(calls) == 1 and len(fired) == 10
+    assert len(calls) == 1 and len(fired) == 8
     assert json.loads(w.STATE.read_text())['/data']['ts'] == now[0]
 
 
@@ -2566,86 +1354,6 @@ def test_watermark_internal_failure_is_nonzero(watermark_case, monkeypatch, caps
     assert 'failed (launcher failed)' in capsys.readouterr().out
 
 
-@pytest.fixture
-def runner_case(tmp_path, monkeypatch):
-    r = load_upkeep('clean_tmp_runner')
-    for name, path in [('LOCK', 'cleanup.lock'), ('LOG', 'ledger.jsonl'), ('STDERR', 'stderr.log')]:
-        monkeypatch.setattr(r, name, tmp_path / path)
-    monkeypatch.setattr(r.subprocess, 'run', mock.Mock(side_effect=AssertionError('real cleanup forbidden')))
-    monkeypatch.setattr(r.subprocess, 'Popen', mock.Mock(side_effect=AssertionError('real cleanup forbidden')))
-    return r
-
-
-def test_clean_tmp_busy_lock_skips_without_launch(runner_case, capsys):
-    import fcntl
-    r = runner_case
-    with r.LOCK.open('w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        assert r.main(['--launch', '--path', '/var/tmp']) == 0
-    assert json.loads(capsys.readouterr().out)['status'] == 'lock'
-    assert not r.LOG.exists() and r.subprocess.Popen.call_count == r.subprocess.run.call_count == 0
-
-
-def test_clean_tmp_dry_run_previews_both_roots_without_writing_ledger(runner_case, monkeypatch):
-    r = runner_case
-    run = mock.Mock(side_effect=[mock.Mock(returncode=2), mock.Mock(returncode=0)])
-    monkeypatch.setattr(r.subprocess, 'run', run)
-    assert r.main(['--dry-run']) == 2
-    commands = [call.args[0] for call in run.call_args_list]
-    assert [cmd[cmd.index('--path') + 1] for cmd in commands] == ['/var/tmp', '/data/system-tmp']
-    assert all(r.EXECUTOR in cmd and '--json' in cmd and '--execute' not in cmd for cmd in commands)
-    assert not any(path.exists() for path in (r.LOCK, r.LOG, r.STDERR))
-
-
-def test_clean_tmp_detached_child_keeps_inherited_lock(runner_case, monkeypatch, capsys):
-    import fcntl
-    r = runner_case
-    inherited = []
-    def launch(cmd, **kw):
-        assert kw['start_new_session'] is True
-        assert cmd[0] == '/usr/bin/timeout' and '1790' in cmd and '-I' in cmd
-        fd, = kw['pass_fds']
-        inherited.append(os.dup(fd))  # model the child inheriting the open file description
-        return mock.Mock(pid=42)
-    monkeypatch.setattr(r.subprocess, 'Popen', launch)
-    try:
-        assert r.main(['--launch', '--path', '/data/system-tmp']) == 0
-        assert json.loads(capsys.readouterr().out)['status'] == 'triggered'
-        with r.LOCK.open() as another:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(another, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    finally:
-        for fd in inherited:
-            os.close(fd)
-    with r.LOCK.open() as another:
-        fcntl.flock(another, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-def test_clean_tmp_cron_and_single_root_share_commands_budgets_and_ledger(runner_case, monkeypatch):
-    import fcntl
-    r = runner_case
-    calls = []
-    def run(cmd, **kw):
-        calls.append(cmd)
-        with r.LOCK.open() as another:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(another, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        assert kw['pass_fds'] and kw['timeout'] <= 1790
-        return subprocess.CompletedProcess(cmd, 0, '{"event":"summary","status":"ok"}\n', '')
-    monkeypatch.setattr(r.subprocess, 'run', run)
-    assert r.main([]) == 0
-    assert [c[3] for c in calls] == ['325', '1435']
-    assert all('-B' in c and '--execute' in c and '--json' in c for c in calls)
-    single = calls[1]
-    calls.clear()
-    assert r.main(['--path', '/data/system-tmp']) == 0
-    assert calls == [single]
-    rows = [json.loads(line) for line in r.LOG.read_text().splitlines()]
-    assert sum(row['event'] == 'runner_finish' for row in rows) == 3
-    assert all(row['returncode'] == 0 and 'summary' in row['output']
-               for row in rows if row['event'] == 'runner_finish')
-
-
 @pytest.mark.parametrize('failure', ['timeout', 'failed'])
 def test_growth_failed_measurement_is_unknown_without_bytes(monkeypatch, failure):
     g = load_upkeep('storage_growth_measure')
@@ -2762,48 +1470,6 @@ def test_growth_overall_budget_bounds_queued_roots(tmp_path, monkeypatch):
     assert any(row.get('error') == 'total budget exhausted' for row in result['rows'])
 
 
-def test_watermark_reports_shared_launcher_lock_skip(watermark_case, monkeypatch):
-    w, calls = watermark_case
-    launcher = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '{"status":"lock"}\n', ''))
-    monkeypatch.setattr(w.subprocess, 'run', launcher)
-    assert w.trigger('/var/tmp') == 'lock'
-    command = launcher.call_args.args[0]
-    assert command[0:2] == ['/usr/bin/python3', '-I']
-    assert command[-3:] == ['--launch', '--path', '/var/tmp']
-    assert command[2].endswith('/clean_tmp_runner.py') and not calls
-
-
-def test_watermark_both_disks_use_one_locked_worker(watermark_case, runner_case, monkeypatch, capsys):
-    import fcntl
-    w, calls = watermark_case
-    r = runner_case
-    monkeypatch.setattr(w, 'available', lambda _: 40 * w.GIB)
-    inherited, launches = [], []
-    def launch(cmd, **kw):
-        launches.append(cmd)
-        inherited.append(os.dup(kw['pass_fds'][0]))
-        return mock.Mock(pid=42)
-    monkeypatch.setattr(r.subprocess, 'Popen', launch)
-    def run_runner(cmd, **kw):
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            assert r.main(cmd[3:]) == 0
-        return subprocess.CompletedProcess(cmd, 0, out.getvalue(), '')
-    monkeypatch.setattr(w.subprocess, 'run', run_runner)
-    try:
-        assert w.main([]) == 0
-        assert len(launches) == 1 and '--path' not in launches[0]
-        output = capsys.readouterr().out
-        assert 'clean-tmp /var/tmp=triggered' in output
-        assert 'clean-tmp /data/system-tmp=triggered' in output
-        assert '=lock' not in output
-        with r.LOCK.open() as contender:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    finally:
-        for fd in inherited:
-            os.close(fd)
-
-
 def test_watermark_notification_failure_preserves_cooldown(watermark_case, monkeypatch, capsys):
     w, calls = watermark_case
     monkeypatch.setattr(w, 'available', lambda _: 40 * w.GIB)
@@ -2812,27 +1478,12 @@ def test_watermark_notification_failure_preserves_cooldown(watermark_case, monke
     monkeypatch.setattr(w, 'bb', mock.Mock(side_effect=subprocess.TimeoutExpired('notification-stub', 8)))
     with pytest.raises(subprocess.TimeoutExpired):
         w.main([])
-    assert w.STATE.exists() and len(fired) == 5
+    assert w.STATE.exists() and len(fired) == 4
     capsys.readouterr()
     snapshot = w.STATE.read_bytes()
     assert w.main([]) == 0
-    assert capsys.readouterr().out == '' and len(fired) == 5
+    assert capsys.readouterr().out == '' and len(fired) == 4
     assert w.STATE.read_bytes() == snapshot and w.bb.call_count == 1
-
-
-def test_clean_tmp_executor_preserves_same_directory_imports_without_pycache(runner_case, tmp_path, monkeypatch):
-    r = runner_case
-    executor = tmp_path / 'devcloud.py'
-    executor.write_text('from devcloud_tmp import value\nprint(value)\n')
-    (tmp_path / 'devcloud_tmp.py').write_text('value = "executor-dependency-ok"\n')
-    monkeypatch.setattr(r, 'EXECUTOR', str(executor))
-    # Use only our local harmless executor stub, never the real cleanup.
-    command = r.command('/var/tmp')
-    # subprocess is patched by runner_case; restore just for this harmless stub.
-    monkeypatch.setattr(r.subprocess, 'Popen', _REAL_STORAGE_POPEN)
-    result = _REAL_STORAGE_RUN(command, capture_output=True, text=True, check=True)
-    assert result.stdout == 'executor-dependency-ok\n'
-    assert not (tmp_path / '__pycache__').exists()
 
 
 def test_growth_plain_files_use_allocated_blocks_without_du(tmp_path, monkeypatch):
@@ -3482,7 +2133,7 @@ def test_growth_every_fingerprint_matches_an_owned_latest_metric(tmp_path, monke
     assert latest['fingerprint_coverage'] == {'missing_exact': [], 'unmatched_globs': []}
     rows = {row['root']: row for row in latest['rows']}
     assert rows['/data/opencraft-cd']['owner'] == 'opencraft Vela 复刻演练环境'
-    assert rows['/data/bb-archives']['owner'] == 'devcloud 存储维护的本地 git bundle 归档'
+    assert rows['/data/bb-archives']['owner'] == 'BB 旧 checkout 备份（legacy-checkout-*）'
     assert rows['/data/code/opencraft-wt']['bytes'] == 10
     assert rows['/data/code/opencraft-wt']['owner'] == 'opencraft linked worktrees（linked/clone sweep）'
     assert rows['/data/code/mono2/.worktrees']['bytes'] == 10

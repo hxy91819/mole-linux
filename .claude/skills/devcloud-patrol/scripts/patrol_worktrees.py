@@ -1628,7 +1628,7 @@ def main() -> int:
               f"（对象已保留并标注「凭据缺失」，未尝试猜测）")
     print("\n--- 基础设施 ---")
     c = infra["cleaner"]
-    print(f"  clean-tmp 连续失败 {c['consecutive_failures']} 天；最近 {c['last'].get('ts')} "
+    print(f"  devcloud-sweep 连续未完成 {c['consecutive_failures']} 轮；最近 {c['last'].get('ts')} "
           f"status={c['last'].get('status')} scan={c['last'].get('scan')} "
           f"deleted={c['last'].get('deleted')}")
     for ln in infra["docker_df"]:
@@ -1761,30 +1761,30 @@ def mirror_round(round_dir: str, mirror_root: str):
 
 
 def gather_infra() -> dict:
-    """执行器与基础设施健康：clean-tmp 连续失败、Docker 可回收、非白名单监听。"""
+    """执行器与基础设施健康：devcloud-sweep 连续未完成、Docker 可回收、非白名单监听。"""
     import glob
-    import gzip
 
     summaries = []
-    for p in sorted(glob.glob("/data/metrics/devcloud-clean-tmp.log*")):
+    for p in sorted(glob.glob("/root/.local/state/devcloud-storage-upkeep/devcloud-sweep-*.json")):
         try:
-            opener = gzip.open if p.endswith(".gz") else open
-            with opener(p, "rt", errors="replace") as fh:
-                for line in fh:
-                    if '"event": "summary"' in line:
-                        try:
-                            summaries.append(json.loads(line))
-                        except json.JSONDecodeError:
-                            continue
-        except OSError:
+            with open(p) as fh:
+                report = json.load(fh)
+        except (OSError, json.JSONDecodeError):
             continue
-    summaries.sort(key=lambda d: d.get("ts") or "")
+        if isinstance(report, dict) and report.get("mode") == "execute":
+            summaries.append(report)
     consecutive_failures = 0
     for d in reversed(summaries):
-        if d.get("status") == "ok" and d.get("scan") == "complete":
+        if d.get("complete") is True:
             break
         consecutive_failures += 1
-    last = summaries[-1] if summaries else {}
+    report = summaries[-1] if summaries else {}
+    last = {"ts": report.get("started"), "mode": report.get("mode"),
+            "status": None if not report else ("ok" if report.get("complete") else "incomplete"),
+            "scan": None if not report else ("complete" if report.get("complete") else "aborted"),
+            "deleted": sum(v.get("items", 0) for k, v in (report.get("summary") or {}).items()
+                           if k.startswith("removed ")) if report else None,
+            "error": report.get("error")}
 
     rc, out, _ = run(["docker", "system", "df"], timeout=60)
     docker_lines = [ln for ln in out.strip().splitlines() if ln.strip()]
@@ -1837,8 +1837,7 @@ def gather_infra() -> dict:
 
     return {
         "cleaner": {"consecutive_failures": consecutive_failures,
-                    "last": {k: last.get(k) for k in ("ts", "mode", "status", "scan",
-                                                      "deleted", "elapsed_seconds")},
+                    "last": last,
                     "summaries_seen": len(summaries)},
         "docker_df": docker_lines,
         "listeners": rows,
@@ -1887,7 +1886,7 @@ def render_audit(summary, executed, unreclaimed, by_reason, verify, failed) -> s
              f"累计回收 {fmt_bytes(summary['cumulative_reclaimed_bytes'])}"
              f"（自 {summary['cumulative_since']}）。")
     L.append("\n### 基础设施健康\n")
-    L.append(f"- clean-tmp 连续失败 {summary.get('cleaner_consecutive_failures', '?')} 天。")
+    L.append(f"- devcloud-sweep 连续未完成 {summary.get('cleaner_consecutive_failures', '?')} 轮。")
     L.append(f"- 非回环监听中未命中白名单 {summary.get('listeners_unknown', '?')} 个。")
     L.append(f"- 增量：测量 {summary['measured']} / 缓存复用 {summary['reused']}；"
              f"who-uses 串行 {summary['who_uses_probed']}。")

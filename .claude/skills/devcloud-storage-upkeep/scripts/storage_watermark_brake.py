@@ -17,11 +17,10 @@ PROJECT = 'proj_8d3wrcajxn'
 # Inspection reports go to the DSH report-only thread (user 2026-12-21).
 REPORT_THREAD = 'thr_fzszc4xf2h'
 STATE = Path(os.environ.get('MOLE_WATERMARK_STATE', '/var/lib/devcloud-storage-upkeep/watermark.json'))
+# devcloud_sweep (auto_hukidoavox0) covers Git trees and tmp on both disks.
 TASKS = {
-    '/data': [('docker', 'auto_1ih1erjpbqo'),
-              ('worktree', 'auto_hukidoavox0'),
-              ('pnpm', 'auto_yfr5p14dvnc'), ('clean-tmp /data/system-tmp', '/data/system-tmp')],
-    '/': [('go', 'auto_vad6yvkpdeq'), ('clean-tmp /var/tmp', '/var/tmp')],
+    '/data': [('docker', 'auto_1ih1erjpbqo'), ('sweep', 'auto_hukidoavox0'), ('pnpm', 'auto_yfr5p14dvnc')],
+    '/': [('go', 'auto_vad6yvkpdeq'), ('sweep', 'auto_hukidoavox0')],
 }
 
 
@@ -58,16 +57,6 @@ def running(aid):
 
 
 def trigger(aid):
-    if aid.startswith('/') or aid == 'clean-tmp-both':
-        command = ['/usr/bin/python3', '-I',
-                   str(Path(__file__).with_name('clean_tmp_runner.py')), '--launch']
-        if aid != 'clean-tmp-both':
-            command += ['--path', aid]
-        result = subprocess.run(command, text=True, capture_output=True, timeout=8, check=True)
-        status = json.loads(result.stdout)['status']
-        if status not in ('triggered', 'lock'):
-            raise ValueError('unknown clean-tmp launcher response')
-        return status
     active = running(aid)
     if active is None:
         return UNKNOWN
@@ -108,7 +97,7 @@ def main(argv=None):
         if old and now - old['ts'] < COOLDOWN and not escalated:
             continue
         plans.append((disk, avail, severity))
-    clean_result = None
+    triggered = {}
     for disk, avail, severity in plans:
         old = state.get(disk)
         outcomes = []
@@ -116,19 +105,15 @@ def main(argv=None):
         for label, aid in TASKS[disk]:
             if args.dry_run:
                 result = 'would trigger'
+            elif aid in triggered:
+                result = triggered[aid]  # one run serves both disks
             else:
                 try:
-                    if aid.startswith('/') and len(plans) == 2:
-                        if clean_result is None:
-                            clean_result = trigger('clean-tmp-both')
-                        result = clean_result
-                    else:
-                        result = trigger(aid)
+                    result = trigger(aid)
                 except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
                     result = f'failed ({error})'
-                    if aid.startswith('/') and len(plans) == 2:
-                        clean_result = result
                     failed = True
+                triggered[aid] = result
             dispatch_failed |= result == UNKNOWN or result.startswith('failed (')
             outcomes.append(f'{label}={result}')
         updated = {**(old or {}), 'level': severity, 'ts': now}

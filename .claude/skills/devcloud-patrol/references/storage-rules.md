@@ -1,21 +1,41 @@
 # DevCloud 存储清理规则
 
-linked 登记扫描不把 uv `sdists-vN` 目录中零字节的 `.git` 缓存占位文件当作登记失败；真实 Git 标记仍逐个核验。
-
-BB Git worktree 环境以 BB 为 owner。环境与线程清单必须显式翻页，并用独立线程总数及未归档线程引用的环境 ID
-核验完整性。清单异常必须报告并停止本轮删除；不能把缺失记录当成无线程。位于 BB worktree 环境根的路径按
-provider 实例目录解析线程 ID；只要原线程仍未归档，即使它已切到其他环境，原路径也保留。无法确认线程归档
-或环境归属时保留，交 BB owner 核对；独立 clone 清理不处理该 provider 存储。
-
-linked 先处理有远端证明的普通 Git remove，再处理限时归档。Git 登记使用的 bind mount 路径拼写须和实际 Git 管理指针一致，并证实主仓和 gitdir 身份不变；不得修写登记或绕过 Git 拒绝。删前继续刷新 BB 环境和活进程证据，匹配到仍存在的环境重新做全量归属检查；短清单不可视为无线程。clone 发现允许盘内子树并发，但不按父目录 mtime 跳过其后代，避免漏掉新的引用和嵌套仓库。
-
-增长计量对 linked worktree 使用 Git rev-parse --git-common-dir 归属主仓；工作树可以位于任意共享目录，不按所在路径推断 owner。普通目录仍按原指纹和项目源规则处理。
-
 本机存储调查沉淀的持久规则，按目标分组，是磁盘侧分类与清理的唯一规则源。
 设计原因、布局、决策和踩坑记录见
 [DEVCLOUD_STORAGE_DESIGN](../../../../docs/DEVCLOUD_STORAGE_DESIGN.md)；
 现行任务和复现见 [DEVCLOUD_AUTOMATION](../../../../docs/DEVCLOUD_AUTOMATION.md)。
 新规则按 [本机账本与晋升条件](../../../../docs/DEVCLOUD_STORAGE_DESIGN.md#linux-devcloud-audit-ledger) 记账并晋升到这里。
+
+## Git 树与 tmp 清理
+
+执行器：`devcloud_sweep.py`（`devcloud-storage-upkeep/scripts/`），由 `devcloud_sweep_run.sh --execute` 经 systemd `devcloud-sweep.service` 运行；每天 06:30 定时（auto_hukidoavox0），水位刹车对 `/` 和 `/data` 都触发同一任务。不带 `--execute` 为预演。报告：`~/.local/state/devcloud-storage-upkeep/devcloud-sweep-<UTC>.json(l)`。
+
+**范围**：`/` 与 `/data` 上每个含 `.git` 的目录（clone 和 linked worktree，含 `/data/system-tmp` 和 BB worktree 目录 `/root/.bb/plugins/environment-git-worktree/host-data/worktrees`）；`/data/system-tmp`、`/var/tmp` 的顶层项。其他工具的存储和数据（会话、记忆、备份、服务、其他用户）不归这里清，整棵不进入：
+- 系统与服务：`/proc /sys /dev /run`、`/var/lib`、`/data/docker`、`/data/opencraft-cd`（只计量）
+- 工具插件与缓存：`/root/.cache`、`/root/.npm`、Cargo registry/git、Go module cache（`/root/go/pkg/mod`、`/data/root-dev-cache/go-pkg-mod`）、`/root/.pyenv`、`/root/.tmux`、`/root/.codebuddy`、`/root/.factory`、`/root/.agentflow`、`/root/.deepseek`、`/root/.codexl`、`/root/.codexm`、`/root/.codexb`、`/root/.codex-profiles`、`/root/.gemini`、`/root/.copilot`，以及名为 `node_modules`、`.pnpm-store`、`.venv`、`site-packages` 的目录
+- BB 自己的数据：`/root/.bb`（上面的 worktree 目录除外）、`/data/bb-data`
+- 会话与记忆：`/data/codex`
+- 备份、状态、回收站：`/root/.local/state`、`/data/.Trash-0`、`/root/internal-agent-uninstall-backup-*`、`/root/tkc-backups`
+- 其他用户的 home：`/data/home/*`
+
+submodule 检出归父仓。tmp 里的系统会话项（`systemd-private-*`、`.X11-unix` 等、`tmux-*`）不动。
+
+**在用**（任一条即保留）：
+1. 有未归档 BB 线程绑定该环境或路径（含 BB worktree 目录 `thr_<id>-N`）。线程清单分页读全；读不全或有线程的环境不在清单里，整轮中止。
+2. 有进程的 cwd、可执行文件、打开的文件、映射文件、unix socket 或挂载点在树内。`/proc` 读取失败（进程退出除外），整轮中止。
+3. 树内任何文件或目录 3 天内修改过（Git 对象库除外；linked 树含它自己的 gitdir）。
+4. 树内含 BB 项目登记的源码目录。
+
+**不在用的 Git 树**：
+- 已合并上游 → 删除。已合并指工作区干净（无改动、无未跟踪文件、无 stash；被忽略的文件不算），且本地提交全在上游：没有本地独有提交，或都能从 origin 某分支到达，或对 origin 默认分支 `git cherry` 全部等价。
+- 未合并且有 origin → 把改动（含未跟踪文件、其他本地分支和 stash）提交到 `devcloud-archive/<日期>/<目录名>`，推送到该树自己的 origin，读回 SHA 一致后删除。推送失败则保留，下一轮再试。
+- 没有 origin（含 Git 已读不了的树）→ 删除。
+- 唯一例外：改动或被忽略的文件里有凭据类文件名（`.env*`、`*.pem`、`*.key`、`*.p12`、`*.pfx`、`credentials*.json`、`id_rsa` 类）→ 不推也不删。
+- linked worktree 用 `git worktree remove`（不加 `--force`），Git 拒绝就保留；clone 直接删目录。主仓还登记着 linked worktree 时先保留，等 linked 处理完下一轮再判。树内还有别的 Git 树时同样等内层先处理。
+
+**不在用的 tmp 非 Git 项** → 删除。
+
+删除前对每项再核一次进程和 3 天修改。
 
 ## BB 宿主机升级备份
 
@@ -25,13 +45,8 @@ linked 先处理有远端证明的普通 Git remove，再处理限时归档。Gi
 
 ## 保护规则的证据
 
-- linked 工作树使用自己的 Git index；主检出 `index.lock` 不阻断其他 linked 工作树。
-  工作树自己的 index 锁、其他既有 Git 操作保护照常；不删除或修改锁文件。
-
-- 临时目录中的 PEM 仅对 Python 安装包自带的 `certifi/cacert.pem` 和
-  `pip/_vendor/certifi/cacert.pem` 放行；须在对应包的物理 `RECORD` 中匹配路径、SHA-256 和大小，
-  且没有私钥。其他 PEM 和既有凭据保护不变。
-- 名称引用扫描不把 Chrome/Chromium 自带的 `ZxcvbnData` 文本词典作为配置；真实路径引用照查。
+- `/data/tmp` 和其他测试产物需要结合 owner、持久数据及活动证据逐项审查；
+  年龄和无进程引用不足以授权删除；目录叫 `tmp` 不构成可弃证据。
 
 Bazel output base 只在自身 `DO_NOT_BUILD_HERE` 指向的工作区已不存在、且该 output base
 没有 Bazel server 或 worker 进程时清理；孤儿 worker 先结束，再对该 base 提权写权限删除。
@@ -48,51 +63,13 @@ PID 或监听端口证据的非当前实例执行 named 删除，防止误删仍
 
 BB 原生库存优先用于盘点；只有能把删除范围绑定到已核实对象、并保住活进程的接口才自动执行。
 当前孤儿删除仅提供汇总预览，开发实例批量删除会停止进程，残留 worktree 重试会重新选择退休环境，
-都先纳入每日盘点。BB 的 external worktree 删除缺活 cwd、闲置和实时恢复证明，继续使用现有 linked 判据。
-
-## Git 本地 bundle 归档
-
-
-- 满 30 天且其他脏树保护通过时，若 Git attributes 可能改写内容，Git 归档保存 HEAD、暂存树和
-  stash；在本地 bundle 归档根的独立 `raw-*` 目录另存 `worktree.tar` 和回执。只打包通过
-  原凭据规则的已改动和非忽略未跟踪普通文件，回执逐路径记录已跳过的凭据名文件、删除清单及
-  SHA-256。先在临时目录试恢复并逐文件验 SHA-256，持久化后删前再核对源内容和归档身份。
-  遇到原规则必须保护的凭据，仍保留整树。该 tar 同样不自动清理；独立 Git bundle 路线的
-  linked 工作树仍不用 --force。
-
-- 无合规远端归档目标、工作副本闲置满 30 天且其余 Git 清理保护均通过时，使用
-  `/data/bb-archives/devcloud-git-bundles` 下的本地 bundle。该目录不自动清理。
-  有合规远端时仍优先走已有推送流程；网络、认证或推送失败不当作确认没有合规远端。
-  本地 bundle 不处理标记为备份、会话快照、Trash 的目录，也不处理工具自管的插件和包缓存 checkout；
-  这些 Git 副本属于恢复数据或工具库存，不能替换成仅保留 Git 内容的归档。
-  Issue Review、LightX Review、AgentFlow knowledge-cache 和 BMAD external-modules 的自管缓存也排除。
-- 保存未获远端恢复证明的 refs；没有远端时保存全部 refs。始终保存原 HEAD，bundle
-  自包含恢复所需历史。脏副本沿用临时 index 快照、stash 和原保护判据。
-- 在独立空仓用 `git bundle verify` 核验，再验证包内容和 refs；持久化相邻的
-  `receipt.json`（原路径、原 HEAD、refs、恢复命令）后才复核并移除。独立 clone
-  沿用现有删前复核和删除路径；本地 bundle 路线下 linked 只用普通 `git worktree remove`，
-  Git 拒绝脏工作树时保留已验证 bundle 和原树，不改动工作区或原 index。
-
-- 本地打包前，若所有待归档 refs（含原 HEAD 和脏树快照）都能从同一份已核验 bundle，
-  或另一仍保留且拥有独立对象存储的仓库恢复，则只保存 `*.reuse.json` 回执，记录已有副本、
-  引用与恢复命令。仓库副本用专用 refs 固定对象，并由 sweep 保留；删除原树前复核该副本。
-  无法证明全部覆盖时按原流程打包，`/data/system-tmp` 测试仓不因来源而排除。
-
-- **用户 2026-12-21 批准（仅 `/data/system-tmp` 下的 clone，不含根本身）**：
-  - 脏树和空仓的归档闲置门槛为 14 天，与规则 A 一致；干净但未推送的 clone 以及其他位置仍为 30 天。
-  - 未填充的子模块指针（gitlink 没有 checkout，也没有 `.git/modules`）随快照提交按原 commit ID 保存。已填充的子模块仍保留整树。
-  - 没有任何提交的空仓：用固定日期做一个无父的根提交，保存暂存区和工作区，同时保存仓里已有的 refs。恢复后是原来的未出生分支、暂存 index 和工作文件。
-  - 用 `git clone --shared` 借用稳定仓库对象的 clone：被借仓库须不在 tmp、自身没有 alternates、不是浅仓、没有 promisor。bundle 只打包该仓库没有的对象；作为前置的提交用 `refs/devcloud-retained/bundle/<key>/prereq-*` 固定在该仓库。验证仓只借用该仓库的对象。回执的恢复命令先从该仓库取固定 refs，再取 bundle。
-  - Git 不认的 `.git` 目录（缺 HEAD 或 config），以及 gitdir 已丢失的 gitfile，没有历史可保留，按普通目录处理。须同时满足：整树（含 `.git`）闲置 14 天，没有凭据名文件，没有 socket、FIFO 或设备文件，没有嵌套仓库。工作区文件（不含原 `.git`）打包到归档根下的 `plain-<key>/`，包含 `worktree.tar.gz`、带逐文件 SHA-256 的 manifest 和 receipt；回读逐项核对后才删除。没有文件的树直接删除。
-  - 删除前：所有候选共用一次 BB 项目源、未销毁环境、进程和挂载快照，每 60 秒刷新；每一项再逐个复核元数据摘要、目录身份和 Git 标记。
-  - 不变：含凭据改动的树保留，凭据不写入归档；活进程和未销毁 BB 环境的底线不变；归档永不自动删除。
-  - 本地归档和恢复验证逐项进行；每项开始前，归档盘可用空间须容纳该项恢复大小（du）加 20 GiB，否则顺延；试恢复目录验证完立即删除（用户 2026-12-21 追加）。
+都先纳入每日盘点。BB 的 external worktree 删除不用于自动清理；Git 树按「Git 树与 tmp 清理」处理。
 
 ## 本机可再生残留的长期授权
 
 - **owner 2026-11-03**：「所有不是近期在用、可恢复的东西都能清理。」按本机现有年龄及引用判据，
   自动处理须同时满足：非近期在用（至少 72 小时，完整检查待清对象与相关活动）以及恢复性已验证
-  （可重新下载、重新生成，或按已有 worktree 规则完成远端归档）。查询不明、扫描不完整或恢复校验失败时保留。
+  （可重新下载、重新生成，或按「Git 树与 tmp 清理」推送到 origin）。查询不明、扫描不完整或恢复校验失败时保留。
   授权长期有效，在范围内自主 preview、执行、逐对象记录，不重复请求批准。
 - 仍保护活跃/排队任务、共享引用、会话、凭据、唯一数据、受保护主 checkout、数据库及明确 retained/备份。
   活跃的 Go/npm/pnpm 混合缓存不能因为部分对象旧就整库清空；对象的恢复性不等于整个父目录都可删。
@@ -106,7 +83,7 @@ BB 原生库存优先用于盘点；只有能把删除范围绑定到已核实�
 
 owner 在 `thr_tikzbd34dg` 看过增长诊断后确认：紧急释放「可以」；worktree「可以，只在本地的，如果是我的
 fork或者我的个人项目，推送上去，以分支形式存在不就行了。我觉得worktree，除了当下正在用得，没啥不能推送
-上去的吧」；长期做法写成 `$devcloud-storage-upkeep` 技能。**底线（owner 2026-11-04 原话）**：
+上去的吧」（现行规则见「Git 树与 tmp 清理」）；长期做法写成 `$devcloud-storage-upkeep` 技能。**底线（owner 2026-11-04 原话）**：
 「如果是正在用的业务和 Agent 一定不要影响他们使用。这个是底线，我们要清理的那些是没有正在用的。」
 按恢复契约分三类：
 
@@ -165,100 +142,6 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
 - **匿名测试 DB 卷满 1 小时即清**：无任何容器引用、名称为 64 位十六进制且只带
   `com.docker.volume.anonymous` 标签、内容是 MySQL/PostgreSQL 数据目录或为空，创建满 1 小时即
   `docker volume rm <id>`。容器已删的匿名卷没有任何程序还能挂回去；命名卷、compose 卷与 retained 登记照旧。
-- **2026-11-18最新方向：linked 与独立clone分开判定**：每天06:30（Asia/Shanghai）的同一launcher先回收遗弃BB环境（5分钟），再运行 `worktree_sweep.py` 的Git登记路径（15分钟），再运行 `git_tree_sweep.py` 的全盘独立clone路径（预演/执行各30分钟）；systemd整体硬限为均53分钟。`tmp_clone_sweep.py` CLI转发独立clone路径，旧两个文件的helper仅供兼容。新规则预演后按owner授权直接执行一次，改动留工作区，不提交。
-  - **2026-11-19运行时CLI绑定**：launcher只接受BB script注入的BB_CLI，缺省时从bb-dev-server.service当前MainPID的exe安装包定位node_modules/bb-app/host-daemon/dist/bb；不存在或必需选项探测不通过，明确点名原因与下一步，拒绝启动，不使用PATH bb。以systemd --setenv传入worker；各Python阶段的command对bb重写为该绝对CLI，并覆盖陈旧子环境BB_CLI，禁止PATH兜底。JS入口的探针和阶段调用共用command_for，以同包bin/node启动，不依赖PATH的Node；缺解释器或非零探针保留具体错误。三份JSON/JSONL记录bb_cli，避免交互线程验证正确却在每日干净PATH下命中旧shim。
-  - **2026-11-18遗弃BB环境（linked/clone共用）**：完整读取含hidden和archived的线程库存。有任一未归档线程的环境始终保护；不能用idle线程状态代替archivedAt。全部归档或没有线程，且环境/线程最后活动满24h，才解除环境保护。年龄取createdAt、updatedAt、archivedAt、latestAttentionAt、lastReadAt的最大值；缺失必需时间、未来/无效时间、运行/排队活动、未知库存均保留。BB已接受异步回收且仍在running/removing时继续保护，让provider完成；拒绝/failed则按Git兜底。此解除同时适用于clone的环境anchor和项目unknown兜底中的环境路径，其他引用与判定不变。
-    每天先运行`bb_environment_sweep.py`（5分钟）再linked15分钟和clone30分钟，整体硬限53分钟。provider实际拥有路径（managed=true且有provider ID）时，用`bb environment cleanup <id> --json`请求BB回收，不加recover；BB自行执行teardown和目录/登记清理。该owner命令可能强制移除并停止cwd进程，因此调用前重读线程/环境，检查本地cwd、共享环境和工作文件至少24h未活动，避免影响活业务。路径型/managed=false（即使providerId=project-checkout）不调用cleanup，不直接改BB数据；BB拒绝回收的遗弃环境也不再提供保留证据，工作树仍过原linked/clone规则。
-    cleanup返回成功只表示请求已接受；show观察destroyed才报已回收，否则报pending并在后续检查读回。BB原生delete对无provider的路径环境可仅记destroyed而不删目录，故不用它冒充磁盘清理。遗弃判定每次删除前重新读取，不把预演结果做永久豁免清单。
-  - **linked worktree专用规则**：已知主仓库取BB项目source、BB环境所属仓库及最近一次完整两盘发现的Git路径（报告中的完整发现库存）；每轮重新向Git执行 `git worktree list --porcelain -z`，不在全盘通用判定里处理linked。完整clone扫描继续登记新发现的主仓库/linked marker，供下一次快速路径使用。
-    仅当未locked、不是仍受保护的BB环境（非遗弃或正在回收，含环境路径落在该树内）、没有活进程cwd落在该树内、当前分支/ detached HEAD已有实时远端分支证明或已按原SHA归档核验、闲置满24小时，才从主仓库执行 `git worktree remove -- <登记路径>`，不加 `--force`。预演用Git status报告dirty/untracked，最终以Git remove是否接受为准；Git拒绝即保留并记录原因，无原始目录删除fallback。
-    24小时活动证据只含工作树文件、它自己的gitdir及所在分支的ref/reflog；主仓库fetch或其他worktree的共同元数据活动不重置本树年龄。只证明当前分支/HEAD，不要求其他共享分支、tag或stash满足clone规则。归档仍使用允许的同主机个人/内部origin、`archive/git-tree/*`原SHA并远端核验，拒绝不改写历史；mono2不归档到GitHub。
-    BB环境/cwd/登记/HEAD/24h活动在每项网络IO后、Git remove前复核，未知保留。名称引用、项目兜底、嵌套、alternates、HOME/XDG、配置/容器等全盘clone保护不用于linked；Git对ignored条目和子模块按自身remove语义处理。理由：linked的所有权和状态由主仓库登记及上述实时证据决定，不让clone的通用范围保护阻止Git管理自己的副本。
-    每个主仓库随后执行 `git worktree prune --verbose`（预演加 `--dry-run`），仅由Git清理失效的登记；不直接删除残缺gitfile目录。无法解析的Git路径列为unresolved_mains/保留，主仓库自身仍走下面原clone保护。首次人工执行绑定专用完整预演 `--reviewed-preview`，报告schema_version=3、policy=linked。
-  - **2026-11-25 owner 批准的脏副本归档（linked/clone）**：有未提交改动、未跟踪文件或 stash，
-    且工作区、HEAD、index、reflog 的最新 mtime 距今至少 30 天（`/data/system-tmp` 下 14 天），才可走本例外；原有活跃保护照常适用。
-    锁、进行中的 Git 操作、凭据、嵌套仓库、
-    子模块（含残留的独立对象存储；`/data/system-tmp` 下未填充的子模块指针除外）、挂载、活进程、未销毁 BB 环境及 BB 项目源仍保留。原 index 不改；临时 index 保存暂存树
-    和当前工作树（含未跟踪、排除 ignored），所有 stash 保留原 SHA；不能无损归档时保留。
-    只推仓库自己的同一私有 origin（现场配置声明的内部 Git 主机，fetch/push 必须是同一仓库），
-    mono2 不推 GitHub。推 `refs/archive/devcloud/<host>/<日期>/<路径哈希>` 下的唯一 ref，
-    独立 `ls-remote` 核 SHA，报告写恢复命令。归档后复核树内容、登记、身份和活引用；
-    只有已核验的脏 linked 副本走 Git 的 `worktree remove --force`，且路径祖先须受信任。
-    干净 linked 仍不加 force；主仓共享的 stash 不会随干净 linked 副本删除。
-    首批先分别完整预演，再绑定各阶段预演清单；缺目的地、推送失败、校验失败或状态变化一律保留。
-  - **以下规则仅适用于独立clone，保持原严格策略不变**：全盘入口仍发现所有Git标记并把linked作为引用来源/已知主仓索引，但只把独立clone送入通用计划与删除路径；不套用旧131项路径白名单，自然闲置到期按原规则处理。
-  - **发现**：物理遍历 `/` 和 `/data`，每根 `-xdev`，按 device/inode 去重，不跟随软链，
-    跳过 `/proc /sys /dev /run`；没有深度、隐藏目录、项目路径或 BB thread-storage 排除。
-    `.git` 为目录是独立 clone，为文件是 linked/gitfile；发现仓库后仍扫描其后代，包含 ignored 下的仓库。
-    bare 仓库只作为引用来源。损坏 gitfile、gitdir 丢失、未登记 gitfile（含 submodule）均列出保留；`/data/system-tmp` 下 Git 不认的 `.git` 目录和 gitdir 丢失的 gitfile 例外，按「Git 本地 bundle 归档」中的普通目录规则处理。
-  - **仅排除 owner 存储**：Docker 实时 data root、containerd、Nix/Guix store、npm `_cacache`、
-    pnpm store、pip/uv 缓存、Cargo registry/git、Go module/VCS 与 Go/lint build 缓存；解析迁移软链的真实根。
-    依赖容器 `node_modules/vendor/.venv/venv/__pypackages__` 仅在 package.json、Go/Composer/Bundler/Cargo 元数据、pyvenv.cfg 或 PEP 582 布局等 owner 证据存在时裁剪，pnpm 按版本/files 布局确认；仅同名目录仍遍历。
-    理由：其中的 Git 结构是安装器/缓存的实现状态，生命周期归 owner 命令；整库删除会破坏依赖和工具复用。
-    `.pyenv`、`.nvm` 等工具安装本身不按名称排除，依赖实际使用引用保护。排除路径及理由写入报告。
-  - **占用保护**：BB 项目全部 source 路径、非遗弃或正在回收的未 destroyed 环境路径、原有忙碌/近期 BB 线程、
-    进程 cwd/exe/fd/maps 与 PATH、`*_HOME/*_ROOT/*_DIR`，容器（含 stopped）挂载、挂载点、外部软链，
-    shell 初始化文件、systemd 系统/用户单元、crontab、BB 自动化保存的命令引用，均保护包含该引用的工作树。
-    引用父容器本身不等于引用其中每个子 clone；不借引用保护恢复路径白名单。未成功物化、无 path/instance 的
-    error 环境不表示磁盘上有环境；有 provider input path 时仍保护该路径。其他 BB 路径未知整轮保留。
-    shell 不执行；保留引号内空格，展开 HOME、普通变量赋值、默认/必填/替代参数（:-、:=、:?、:+）和已有 glob 匹配，动态路径赋值传播 unknown；for 序列同样先展开，命令替换保留原单词字面前缀。
-    先替换已读取真实进程环境的全部可能值，以及自动化显式 env、确定的 BB 项目/环境 cwd；不臆造 BB 注入变量。
-    系统 profile 的固定 `$(/绝对路径/go env GOPATH)` / GOROOT 仅以同一 Go 可执行文件的只读 `go env -json` 元数据替换，其他命令替换保持未知。
-    **引用未知按可能范围保留**（暂停/过期一次性任务同样适用）：每个动态操作数分别取第一个未解析变量、glob 或命令替换之前的绝对字面前缀（纯 glob 无论有无匹配都建范围，无匹配 for 仍分析 body），
-    保留前缀下及包含前缀的所有 Git 树；目录名中途截断的前缀按字节前缀匹配，软链和 `/tmp` bind alias 先归一父目录；未完成的最后组件保留拼写，并补充已有物理目标的子树范围。
-    无前缀时，保留该自动化所属项目的 source checkout、未销毁环境 worktree，以及与Git源或项目元数据具有相同有效 remote URL 的 clone树；项目source为非Git容器时，只保护source点及项目登记环境的包含树，不保护容器后代，不从环境remote扩展其他项目。无source的remote-only项目仍按已知remote归属；source/环境/remote均无法定位才整体保留。
-    URL 比较（含项目元数据）应用 Git fetch/push 重写，并统一常见 SSH/HTTPS 表示及网络 `.git` 后缀；本地只按物理路径及 `/.git` 地址归一，不把不同目录 foo/foo.git 合并，不使用已缓存远端 ref 代替恢复证明。
-    只有既无前缀又无可定位项目时才因引用表达式未知整轮保留；完整库存/权限/进程扫描失败仍整轮保留。
-    缺 HEAD 等残缺树自身保留；其可读 remote/URL rewrite 配置可在自建临时 bare Git 上下文解析，不写原仓库。条件 include、不可读配置或仍无法解析均整轮保留，不静默丢弃引用。报告逐条记录 source、expression、scope、prefixes、project_id 和 protected_paths，
-    即使路径已被其他规则保护也列全；global_unresolved 点名全局阻断来源。scoped unknown 不使 complete=false，删除前所有复核复用相同范围策略。
-    Python3 自动化按声明的解释器用 AST 只读分析，不把 Python 数据循环当 shell 未知路径；跟踪字面 Path、文件调用、有限 glob 循环、已观测环境及 BB 实际 cwd。对标准json.load/json.loads从可证明路径读取的当前≤1MiB普通JSON文件，只读解析字段及get值；校验读取前后文件身份，缺失/字段未知/解码定制/值被不可证明修改时回到unknown，不执行脚本或导入。已知helper的*args逐参数传播；不透明展开仍unknown。动态文件操作数没有可证明前缀时仍按项目兜底；不得通过执行 Python/shell 求值。原子写入的 with_suffix/with_name 保留已知目录，datetime.replace 不当作文件替换。每条未知包含自动化ID、名称、启停、最后运行时间/状态和实际保护路径；暂停任务同样适用。
-  - **2026-11-17追加证据规则**：remote 的 owner/repo，或长度≥4且非通用词/纯版本号的目录名，出现在配置中即保留；
-    匹配大小写归一的完整名称/路径组件，网络 .git 后缀归一，同remote的副本中，若有树已因非名称证据保留，名称引用归属该树，其余副本继续全部条件判定；不以名称证据循环满足另一名称引用。没有非名称保留副本时仍全部按歧义保留，不设置路径豁免。报告记录satisfied_by、other_reason、protected_by_name。
-    配置范围为 passwd HOME 下一层 dotfiles、~/.config/**、/etc/** 的≤1MiB普通文本；跟随配置目录的软链并按物理目录去重，
-    二进制、大文件、shell/editor历史及历史临时副本不是此处配置来源。读取失败不消费部分结果。
-    活进程（含清理器自身）的cwd只保护包含cwd或根等于cwd的Git树，不保护cwd下面的树；HOME、XDG_*_HOME保护完整子树，若值为 /、挂载点（含物理别名）、或该进程真实 UID 的 passwd home，
-    则仅保护该目录及其包含树，不把保护扩散到后代。普通 home 的子目录（如 ~/.config、~/.cache）仍保护子树；UID无passwd记录时保留较大的子树范围。
-    清理器worker的cwd设为/；cwd=/data/code不再使该容器下全部仓库受保护，cwd位于某仓库内部仍保护该仓库。
-  - **本轮执行授权条件**：旧034c预演131项的子集核验已于11-17完成，用于验证当次规则变更没有扩大范围；不作为日常候选白名单。闲置自然到期不需审批；tmux-resurrect/continuum、实例HOME下codebuddy、异源dmca/upstream和evidence仍受保护。本轮11-18三项引用规则收窄按本节开头的owner追加授权判定。
-    满足本次规则来源核验即视为owner已审核通过：发布执行版、开启06:30并手动执行一次；发现其他规则被意外放宽时保留并回报。首批执行用 `--reviewed-preview <新完整预演>` 在任何归档/删除之前比较，
-    有新候选先整批不执行；自然到期可自主重做完整预演后继续，意外规则扩大才恢复预演并回报。此比较是本批授权核验，不成为日后按路径白名单清理；后续06:30按同一全盘证据规则运行。
-    owner核验的 account-limits/v0.3.2、devcloudtool/vim、bats-core-1.13.0 及 lighthouse-bak 不加路径例外；名称碰撞按上述同源归属规则处理；没有其他保留副本时才保留并说明。
-  - **本地全条件**：所有非 `.git` 条目及 Git 元数据（含 FETCH_HEAD、ORIG_HEAD、refs 与 reflog）最新 mtime 满 7 天（168h），所有位置统一；
-    用 Git porcelain 的 NUL 格式看全部 status。clone 仅当变动全部是未跟踪的可重建产物时，
-    才按 clean 继续判其余条件：`node_modules`、`.venv`、`.next` 安装或生成目录的普通文件，
-    以及 `dist`、`build`、`target` 内的已知编译制品、`__pycache__` 的字节码、
-    `coverage` 的已知报告、`*.egg-info` 的生成元数据。仅有宽目录名不能证明任意文件可重建。
-    Git 跟踪的变动、未跟踪源码/独有文件、凭据、软硬链接及类型未知项仍阻止删除；例如
-    `node_modules` 内的本地 workspace 链接可能指向源码，不能当作安装包。linked 仍用原判据和 Git 最终判断。
-    clone 还须无 stash、无进行中的 Git 操作/锁、无已填充子模块，
-    ignored 中无凭据；`node_modules`、`vendor`、`.venv`、`site-packages` 和 pnpm
-    `vN/{files,index}` 格式布局内的安装产物不参加 ignored 凭据探测，避免依赖自带测试证书锁住整树。
-    仓库自身的 `.env`、`id_*`、`*.key` 等仍保护；没有主 checkout 同内容豁免。
-    包含嵌套标记的父树仍保留；对子树，只有 `git rev-parse --show-toplevel` 证明
-    父目录是其自己的 Git 工作树才适用嵌套规则。探针未知时保留子树；Git 已明确否定的
-    标记单列报告，保留原标记，建议独立核查；不再把空 `.git` 当作拥有全部后代的仓库。
-    在有效父树内，Git 登记同主仓或有效 remote 同源的子树继续判定其余条件；异源、无 remote 或关系
-    未知仍保留以保护项目所有的克隆和取证快照。删前实时重验父 Git 根、common gitdir 和有效 fetch/push URL；
-    多层逐界判断，不能以多 remote 跨过异源父树。
-    主仓库还有登记 linked worktree 时保留；被其他发现仓库（含 bare）的 remote URL /
-    pushurl（含 Git insteadOf/pushInsteadOf 展开后的全部有效 URL）/ alternates 引用时保留。借用对象的一方自身存在 `objects/info/alternates` 不构成保留理由；删除仅作用于借用方自己的目录，不会删除外部对象库。借用方仍须满足干净、7天、所有refs实时远端证明或先归档核SHA等全部条件；借用配置文件的近期mtime仍计为Git活动。主 checkout 仅在这些保护下判定，不再按路径或身份一律排除。
-  - **恢复证明**：每个本地 branch、HEAD 和 tag 都要在实时远端上证明；tag 验 exact object SHA，
-    branch/HEAD 可验位于实时远端分支历史。网络超时在既有预算内重试一次；网络、认证或权限未知
-    仍保留且单列诊断。指向待删树自身/内部的 local/file remote 不算独立恢复证明；外部本地 remote 的
-    包含仓库由完整 URL 引用索引保护，bare 库只作引用源。已证实路径不存在的 local/file remote 没有
-    可恢复的 refs；排除后按未推送处理，不能用旧 tracking ref 代替实时证据。缺失 ref 只能向既有授权规则
-    选出的个人命名空间或内部 origin 的 `archive/git-tree/*`
-    推原始对象，逐 ref `ls-remote` 核 exact SHA；tag 用 tag ref，不能用压缩快照替代原历史，不 force push，
-    mono2 不推 GitHub，无目的地/归档失败均保留。预演只查询，不推送。
-  - **2026-11-19 owner 性能边界**：全盘发现、remote/alternates、配置/名称/容器/自动化引用库存在本轮完整建立一次并复用；报告global_inventory记开始、发现完成和引用完成的UTC时间。轮内新增但未活跃读取的全局消费者下轮发现；不做每树全盘重扫。owner确认候选已闲置7天，新增borrower仍可从已经证明/归档的远端恢复，接受此快照边界。
-    每棵clone删除前实时重查：该树的进程cwd/fd/argv（含git clone --shared/--reference的源操作数；同时保留exe/maps/环境保护）、git status含untracked、stash及锁、该树每个refs/HEAD的实时远端或原SHA归档证明、是否已成为受保护BB环境。每树重新查询远端，不能复用上一树的远端证明。所有网络操作后再次核本地状态，再扫进程，实时mountinfo还须证明候选根及其后代无挂载（包含同设备bind mount），最后核物理身份并再次检查截止时间才fd-based删除。
-    10 秒仍是性能目标；单棵删前复核用 120 秒上限，且不能超过剩余阶段预算。
-    超时或证据未知仍保留；超时另外列出路径、实占及单棵/整轮超时类型。递归删除开始后不因时限中途取消，delete耗时单列，不把已删除报为保留。全局进程快照在启动本轮du前取得，避免计量进程污染占用保护；du随后与无依赖的全局引用/配置工作并发，全部结果在执行前汇合；原始SHA同目的地批量push并逐ref核验，不能压缩/force。execution_timings与execution_subprocess_seconds分列阶段/子命令成本，total不重复相加。clone整轮预算30分钟；此修订替代之前每sink重扫全机的规定。
-  - **删除与复核**：按上述本轮快照和逐树实时证据执行；
-    unknown 或预算不足即保留。linked 必须从主 checkout 调 `git worktree remove -- <path>`，不加 `--force`；
-    文件系统根和挂载点只列出保留；clone 仅 fd-based 删除该目录，逐级打开 ancestor 时 O_NOFOLLOW，不跟随任何软链。预演与执行共用判定。
-    不删除 BB 环境。每对象 JSON/JSONL 包含路径、类型、实占（失败为 null）、
-    决定/原因、refs/SHA、归档证据和耗时；嵌套占用不相加冒充可回收量。完整发现或引用扫描失败整轮保留。
 - **pnpm store 每周日 05:30 owner prune**：2026-11-21 扩至本机发现的所有根。枚举 PATH、
   NVM、pnpm 自管理工具目录和 Corepack 已下载的 pnpm，分别在任务目录、HOME 和中立目录运行 `store path`；
   加入 HOME/XDG 默认 store、本地 npmrc 的 `store-dir` 和具有 CAS 桶与格式标记的物理 store，按真实路径及设备/inode 去重。
@@ -291,24 +174,22 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
 - **数据类不自动删**：会话（codex、bb-data）、凭据、在用数据库、命名卷、备份与迁移副本只列给 owner 决定。 `/data/opencraft-cd` 是 OpenCraft 的 Vela 复刻环境，内含会话与演练状态，仅计量，不列为自动清理目标。
 - **2026-11-25 owner 批准的 BB 保留策略**：部署检查点保留当前成功部署和上一次成功部署，以版本或部署记录确认身份；旧检查点须确认无进程、配置或软链引用才可清理。目录 `~/.bb/deployment-checkpoints` 的物理路径为 `/data/root-migrated/agent-state/bb-deployment-checkpoints`，核对时也要查部署流程记录的实际检查点位置。BB 线程闲置 30 天自动归档（`archiveAfterDays=30`），`deleteAfterDays=null`、`deleteStorageOnArchive=false`，用 `bb storage retention` 核对线上策略和运行结果。
 
-执行入口：`$devcloud-storage-upkeep` 的 `scripts/git_tree_sweep.py`、`scripts/docker_leftovers.py`、
-`scripts/go_cache_trim.py`、`scripts/pnpm_store_prune.py`，默认预演；全盘 Git 按本轮子集条件核验后开启执行。全盘回归 `tests/test_git_tree_sweep.py`；旧 helper 回归：`tests/test_devcloud_storage_upkeep.py`（已合并删除、仅本地提交归档、WIP 快照、
-凭据文件保留、进程占用保留、近期活动保留、凭据类 ignored 文件与主 checkout 不同内容则整树保留、
-node_modules/虚拟环境内凭据不阻塞、ls-remote 失败保留、/proc 非退出错误整轮保留、docker ps/inspect
-失败整轮保留、删除后同步处理精确匹配 BB 环境与拒绝/故障 fail-open、busy 锁跳过、retained_volumes 排除；go_cache_trim：`test_old_go_cache_entries_are_deleted`、
+执行入口：`$devcloud-storage-upkeep` 的 `scripts/devcloud_sweep.py`（规则见「Git 树与 tmp 清理」）、`scripts/docker_leftovers.py`、
+`scripts/go_cache_trim.py`、`scripts/pnpm_store_prune.py`，默认预演。回归：`tests/test_devcloud_sweep.py`、
+`tests/test_devcloud_sweep_acceptance.py`、`tests/test_devcloud_storage_upkeep.py`；go_cache_trim：`test_old_go_cache_entries_are_deleted`、
 `test_recent_go_cache_entries_are_kept`、`test_non_matching_go_cache_names_are_kept`、
 `test_go_cache_symlink_is_kept_and_target_is_untouched`、
 `test_missing_go_cache_readme_deletes_nothing_and_exits_1`、`test_go_cache_dry_run_deletes_nothing`、
-`test_go_cache_quiet_is_silent_when_nothing_is_deleted`）。定时任务现状以 `bb automation list` 为准。
+`test_go_cache_quiet_is_silent_when_nothing_is_deleted`。定时任务现状以 `bb automation list` 为准。
 
 ## 盘点的计量与只读要求
 
 ### 水位刹车与增长归因（2026-11-14）
 
 冷却避免同一波写入反复触发重扫，升到危险水位则及时重试。跳过运行中、查询结果未知和锁忙的任务，
-防止 cron 与水位同时清理同一批对象。旧 tmp clone 入口已经退役，水位不再派发这个空操作。
+防止定时任务与水位同时清理同一批对象。
 
-每 15 分钟读取 `/` 与 `/data` 的 `statvfs` 可用字节；低于 150 GiB 预警、低于 50 GiB 危险。首次越线、warning→danger 升级或两小时冷却结束后照常派发。每盘仅在首次预警、danger 的每次派发、触发或运行查询失败、可用空间较上次成功通知又降低至少 20 GiB 时通知 DSH 报告线程 `thr_fzszc4xf2h`（只报告不处理，用户 2026-12-21 起替代协调线程；每日检查同此收件人）；其余 warning 派发无输出、退出 0。运行中或查询未知的任务仍跳过；恢复到 160 GiB 或以上才清除该盘状态；150 GiB 至不足 160 GiB 保留状态，不派发、不通知。clean-tmp 与 cron 共用 `clean_tmp_runner.py`，非阻塞锁由后台执行链持有到结束，两盘同时越线合并为同一 worker 顺序执行两根；新入口用 `-I`，旧执行器仍用 `-B`（同目录依赖）。路径、timeout、预算与 JSONL 记账只有一个入口。派发后先保存冷却，通知成功后记可用字节；旧状态缺采样时以下次静默派发的值作为临时基线。通知失败仍非零退出。`--dry-run` 仅打印计划，不写状态、不调用 BB 或包装器。有通知时 stdout 输出一行摘要，正常/冷却完全静默。每日07:00以全轮最多8并发、ionice空闲级计量，优先安排已登记的拆分子项；单根最多780秒、全轮840秒，BB超时900秒，须在07:30检查前结束。/data/docker不du，改Docker system df分类数值比较（镜像、容器、卷、构建缓存）；/data顶层未测根单列data_top_unknown。超时/失败/缺类不当0比较，历史保留30天。
+每 15 分钟读取 `/` 与 `/data` 的 `statvfs` 可用字节；低于 150 GiB 预警、低于 50 GiB 危险。首次越线、warning→danger 升级或两小时冷却结束后照常派发。每盘仅在首次预警、danger 的每次派发、触发或运行查询失败、可用空间较上次成功通知又降低至少 20 GiB 时通知 DSH 报告线程 `thr_fzszc4xf2h`（只报告不处理，用户 2026-12-21 起替代协调线程；每日检查同此收件人）；其余 warning 派发无输出、退出 0。运行中或查询未知的任务仍跳过；恢复到 160 GiB 或以上才清除该盘状态；150 GiB 至不足 160 GiB 保留状态，不派发、不通知。派发任务：`/data` → Docker 残留 `auto_1ih1erjpbqo`、Git 树与 tmp 清理 `auto_hukidoavox0`、pnpm `auto_yfr5p14dvnc`；`/` → Go/Bazel 缓存 `auto_vad6yvkpdeq`、Git 树与 tmp 清理 `auto_hukidoavox0`（两盘同轮越线只派发一次）。派发后先保存冷却，通知成功后记可用字节；旧状态缺采样时以下次静默派发的值作为临时基线。通知失败仍非零退出。`--dry-run` 仅打印计划，不写状态、不调用 BB。有通知时 stdout 输出一行摘要，正常/冷却完全静默。每日07:00以全轮最多8并发、ionice空闲级计量，优先安排已登记的拆分子项；单根最多780秒、全轮840秒，BB超时900秒，须在07:30检查前结束。/data/docker不du，改Docker system df分类数值比较（镜像、容器、卷、构建缓存）；/data顶层未测根单列data_top_unknown。超时/失败/缺类不当0比较，历史保留30天。
 
 thread-storage由一次物理du遍历拆成共享go-build、共享golangci-lint、thr_*真实目录合计（bb:threads）、非线程条目合计（bb:non-thread）；后者排除两共享Go缓存，包含共享缓存其他项与目录元数据。各项按下表登记归属。/data/bb-data、thread-storage、/data/system-tmp、/data/code与/root/.cache父根只进Top5、不重复报警；/data/code和/data/system-tmp分别计量直接子项，父根汇总不叠加嵌套指纹；失败标为partial，只加已测子项，不参与比较。独立du可能重复计入跨子项硬链接。/root/.cache仍以单次du遍历输出子项；两共享Go缓存也只观察，由每日检查第2项核≤100GiB与无超过1520分钟的哈希条目。`/root/.cache/bb-ci` 是 BB fork 本地 CI（`bb-codex-home-package/scripts/ci-docker.mjs`）的缓存，owner 每次运行自限（turbo≤4GiB、pnpm-store≤20GiB且删30天以上、workspaces删24h以上），不纳入本仓清理、不按增长告警；每日检查第6项仅在合计>30GiB或 workspaces 有超过48h的条目（owner 清理未运行）时报。unknown分项只在本次与前两次三样本有效、严格递增、累计≥3GiB时告警；缺测/缺项中断连续性，不足三样本明示insufficient_samples。已登记分项仍按单日>20GiB告警；Docker 镜像只观察体积，清理成功后的重新盘点发现仍符合旧批删除规则的标签才告警。前次无指标的新子项以0作合成基线进Top5并标baseline=new，告警只用真实历史，不把前次unknown改成0。
 
@@ -318,6 +199,8 @@ thread-storage由一次物理du遍历拆成共享go-build、共享golangci-lint�
   路径实占相加不能称文件系统物理下界或独占可回收量。登记worktree按目标device区分主checkout、
   附加worktree及异盘，再与output/ops/tmp父scope去重。未完成扫描是unknown，不是recent；
   已闭合删除证明为0不表示实际可回收量为0。未来可处理时间只从本轮精确对象证据推导，历史批次日期不复用。
+- 增长计量对 linked worktree 使用 `git rev-parse --git-common-dir` 归属主仓；工作树可以位于任意共享目录，
+  不按所在路径推断 owner。普通目录仍按原指纹和项目源规则处理。
 - 只读Git盘点复用owner helper，或设置`GIT_OPTIONAL_LOCKS=0`/`git --no-optional-locks`；
   普通`git status`即使输出为空，也可能刷新stat cache及index mtime，制造虚假近期活动。
   2026-11-03父fixture已验证默认status刷时间、关闭optional locks不刷；生产index缺before快照时影响记unknown，
@@ -352,14 +235,6 @@ thread-storage由一次物理du遍历拆成共享go-build、共享golangci-lint�
   `auto_caovoqtwj9e` 于 2026-11-05 退役，不再有定时执行器；现行带标签镜像按上文
   2026-11-14 的 30 天规则。`dsh-*`、`tkc-*`、`hermes-m1a-*` 等未登记仓库仍不得套用；
   镜像不记录 last-used，不用 Created 冒充不活跃时间。历史原文见设计文档「决策记录」。
-
-## 历史执行器与旧报告
-
-- **历史 worktree 执行器**：旧 `auto_o3pwesztbpg` 及 fork-maintenance 09:00 闲置工作区
-  清理已于 2026-11-05 退役。72 小时/30 天门槛、分支治理、reflog 事件时间、总锁竞争、
-  引用树指纹、工蜂身份等实现细节只用于解读旧报告，已移到设计文档「决策记录」与
-  「经验教训」；现行 worktree 规则见上文 owner 2026-11-17 策略和 `git_tree_sweep.py`。
-  当前保护以 2026-11-17 规则为准；旧的全量主 checkout 豁免与删除 BB 环境已被替代。
 
 ## 数据库卷
 
@@ -444,7 +319,7 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
 | 路径指纹 | 归属 |
 |---|---|
 | `/data/itfs` | itfs |
-| `/data/bb-archives` | devcloud 存储维护的本地 git bundle 归档 |
+| `/data/bb-archives` | BB 旧 checkout 备份（legacy-checkout-*） |
 | `/data/.pnpm-store` | pnpm store (pnpm_store_prune.py) |
 | `/data/root-storage-20260912/root/.local/share/pnpm/store` | pnpm store (pnpm_store_prune.py) |
 | `/data/root-storage-20260912/root/.local/share/cursor-agent/versions` | agent-cli-updates 更新器 |
@@ -505,107 +380,6 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
   “看起来没人用”不构成证据。回归检查：who-uses 对活进程必须能报出引用
   （活体探针；卸载动作无法离线固化测试）。
 
-## 临时目录与 worktree
-
-- **owner 2026-11-14 批准**：`/tmp` 即 `/data/system-tmp` 的 bind mount（数据盘），
-  `/var/tmp` 是系统盘普通目录；两根普通项整树闲置 3 天、结构缓存满 24h，自动清理由
-  每日北京时间 03:30 cron 与水位刹车共用不可变快照内 `clean_tmp_runner.py`（crontab `# devcloud-clean-tmp` 行）。包装器持 `/var/lib/devcloud-storage-upkeep/clean-tmp.lock`，子进程继承 fd，锁忙不等待；外层 timeout 1790 秒，
-  顺序执行 `/usr/bin/python3 -B <执行器> clean-tmp --path <固定根> --execute --age-days 3 --json`，
-  先 `/var/tmp`（内部预算 300 秒、timeout 325 秒），再 `/data/system-tmp`（内部预算 1400 秒、timeout 1435 秒），
-  均 kill-after 10 秒，外层仍为 1790 秒。
-  包装器加 `--dry-run` 即预览，不接受其他路径。
-  `systemd-private-*`（及已有 `systemd-*`）始终跳过。普通项保留期 3 天。
-  **用户 2026-12-21 批准（规则 A）**：仅 `/data/system-tmp`，整树（含目录、链接）最新 mtime 超过 14 天、且无活进程/挂载/inotify 引用时，“database or SQL data”“credential or backup”两条文件名拦截不再保留该项（实测其中真正的 SQLite/`.bak` 只有 0.36 GiB，其余是 `.env.example`、补丁、迁移 SQL 与测试密钥）；Git 状态仍交 Git 清扫，`/var/tmp` 与 3 天保留期不变，Mole 保护照旧。唯一执行器为固定部署版
-  `/data/tools/devcloud-maintenance/releases/2c5c10d280dc648f/bin/devcloud.py`；上一版
-  `2825c1d66d4a55f2`、`64a16a707b7a1da1`、`cbb5caf329a61b57` 及旧版 `7ca528d7c5f3f004`、`df3e2b353d8e1c72`（仅 /tmp）、
-  `f1e330c325c73fd0`、`1c2d71d3ab21cc79` 保留作回滚。后续升级先验收新快照，再同步 cron、
-  水位入口与每日 DSH 检查，不执行共享工作区。
-- **systemd-tmpfiles 自 2026-11-04 起不再按年龄清理 `/tmp`**：`/etc/tmpfiles.d/tmp.conf` 为
-  `q /tmp 0700 root root -`（age 一栏为 `-`）。原 3d 规则逐个文件删除，曾把闲置 worktree 里的已跟踪
-  文件删掉（32 个 /tmp worktree 中 7 个受损）；遇到孤立 FIFO 时还会卡死，10-30 起整个 tmpfiles 清理
-  因此停过 4 天 20 小时。活体探针：`systemd-tmpfiles --cat-config | grep -E '^q /tmp '`。
-- 升级必须新建快照：目录名 = `manifest.json` 规范化内容的 sha256 前 16 位，全部文件逐项
-  记录 sha256 与 mode，目录/文件置只读；验收 = 清单复算 + 两根真实预览，再改 cron 与水位入口，
-  按需同步每日 DSH 检查（改完回读核对）。
-  回归：`tests/test_devcloud_cleanup.py::test_policy_shards_cover_every_candidate_exactly_once`
-  与 `::test_policy_shard_refusal_discards_the_whole_candidate_set`。
-- 2026-11-04 的分片吞吐验证、容量统计口径修正和旧快照升级过程只用于解读历史报告，
-  已移到设计文档「决策记录」和「经验教训」；现行预算、分片和容量规则见本节和
-  `/data/tools/devcloud-maintenance/releases/2c5c10d280dc648f/` 的部署清单。
-- 容量统计固定用 statvfs：总量 `f_blocks`、物理空闲 `f_bfree`、普通可用 `f_bavail`，
-  保留差额为 `f_bfree - f_bavail`；同时输出物理已用与含保留块的占用百分比，不能混用分母。
-  零、负或不一致容量拒绝；`used_percent` 兼容字段明确表示物理已用。
-- 策略阶段逐候选约 50ms（`validate_path_for_deletion` ~25ms + `should_protect_path` ~17ms），
-  候选数上千后**禁止**用「按大小取前缀」省时间：绝大多数候选会被策略拒绝，取前缀会让允许项
-  永远排不进来。只能分片并行（`POLICY_SHARDS`），任一分支片失败或超时必须整轮 fail-closed，
-  不得接受部分结果。
-- 清理器要求数据盘和别名身份正确，根及祖先为 root 所有且不对其他用户可写。
-  `/var/tmp` 是唯一例外：根本身允许 sticky 写权限，祖先仍须可信，必须在系统盘且不是挂载点；
-  所有候选仍须 root 所有且不对其他用户可写。隔离区分别为
-  `/data/metrics/devcloud-maintenance/` 和 `/var/lib/devcloud-maintenance/`，均在源文件系统且祖先可信。
-  完整扫描检查 cwd/exe/fd/maps、绝对 argv、各 mount namespace 和 inotify；
-  证据未知则拒绝。Mole 保护与用户 whitelist 同时约束原路径、/tmp 别名和删除入口。
-- **临时项目录和文件的证据**：
-  - 入口是软链时保留：该入口未绑定已批准物理子项。物理子树中的普通软链只解除链接、不访问目标；
-    `.git`、凭据名和近期 mtime 等仍按目录项本身检查。硬链接只 unlink 本目录项，不改其他名字或文件内容；
-    只有树内包含某 inode 的全部链接时才把它的块计一次，外部链接仍在时不申报它的块。
-  - 其他 UID 的对象保留，避免替其他账号删除数据；对组或其他用户可写的非软链保留，
-    避免在 root 扫描、隔离和删除期间被外部账号改写或替换。普通软链的 Linux mode 不是写权限。
-    挂载树保留，避免清理穿过文件系统或 bind 边界。
-  - FIFO、设备和 Unix socket 本身不证明有人使用。FIFO/设备用通常的进程引用及 inotify 检查；
-    socket 还以各可见活进程网络 namespace 的 Unix socket 内核表核 VFS 设备和 inode，
-    所以改名或临时路径别名不会漏掉仍绑定的地址。探针拒绝、截断或无法完成时保留该 socket 树；
-    隔离后及真实删除前重新检查。只 unlink 节点，不打开 FIFO 或设备、不跟随软链。
-  - `.git` 和 bare Git 标记继续保留，因为临时清理不能证明 refs 已恢复；由 06:30 的 linked/clone 路径判定。
-    凭据、备份、补丁和原始数据库或转储可能是唯一副本；`.db` / SQLite、journals 和 SQL 文件不因三天没开
-    就变成可重建内容。测试库如要自动清理，应由其生成器证明专用位置、可重建 schema/fixture 和运行状态，
-    不能用通用扩展名、目录名或 mtime 推断。pnpm v11 owner 索引仍用既有结构缓存契约。
-  - 普通树有近期写入时整树保留，避免删除仍跨多个文件工作的任务或破坏同一批产物；持续写入的生产者应自己
-    轮转自己的产物。系统私有运行目录、X11/ICE IPC 与 staging 收据也是独立生命周期，不交通用扫描。
-    Playwright 浏览器 profile 可能含 Cookie/会话库；DSH、CodeBuddy 的 daemon 以及 Node addon
-    运行目录仍由其生产者管理，不能因某次探针没看到打开文件就用通用清理替代。
-- **结构缓存按整目录闲置 24h**：仅两批准根的非符号链接直接物理子项可执行。普通项仍为 3 天；
-  精确匹配的 Go build cache、pnpm store、Node compile cache 以树内最新普通文件 mtime 判 24h，不用根 mtime。
-  Go 要求固定 README 首行、完整 00–ff 桶、对应哈希的 -a/-d 产物；pnpm 要求版本目录及 files、index/metadata
-  布局（v3 内嵌 *-index.json，v11 可为 SQLite index.db），校验桶、文件、已知元数据；Node 要求官方
-  版本–架构–V8 tag–uid 目录与 8 位十六进制文件。识别不出走原规则；混入仓库、凭据、未知内容或非空
-  pnpm 部分安装树则保留。软链、特殊文件不符合这些缓存的已知布局；普通文件硬链接可按上述规则解除。
-  foreign owner、外部可写内容、挂载、inotify 仍保留。
-- **批量 /proc 快照与吞吐**：每批最多 128 项共用一次完整 PID/starttime/引用快照，未知整批拒绝。
-  owner 2026-11-14 明确授权：隔离后和 Mole 最终 sink 逐项只增量检查新增或 starttime 变化的 PID；
-  既有 PID 的可变引用不重扫。所有新增探针 unknown 仍拒绝；每项删除前重核结构、年龄、物理身份与完整指纹，
-  仍经 Mole dry-run 和最终 guard。最多 8 项并发；取消信号停止排队、终止 Mole 子进程组、恢复在途隔离项再退出，
-  遗留隔离项阻止下一轮。完整计划扫描上限 240 秒，单普通树计划扫描 5 秒、隔离前复核 20 秒，
-  结构缓存树 60 秒。隔离前单项超时保留原路径并继续，整轮预算超时仍报错；不设数量上限，余项递延。
-  读取 /proc 时进程退出窗口错误只在有界复核证实消失、僵尸或 PID 重用时视为退出，证据仍不全则拒绝。
-- Git 工作树统一由每日 06:30 的 `git_tree_sweep.py`（模式按本轮授权条件），旧 06:45 任务停用；
-  不再补删 BB 环境，pnpm 每周日 05:30 逐版本 owner prune。
-- 每日账本 `/data/metrics/devcloud-clean-tmp.log`：intent/deleted/skipped/failed 事件与每根各一条
-  summary 分开，`path` 区分两个根；错误日志为同名 `.stderr.log`。summary 记录两盘前后容量和
-  部分失败，失败非零。复核发现活引用或候选变化时保留该项，已隔离项先恢复原名，再继续后续批次。
-  逐项记跳过原因，按 `skipped`/`skipped_reasons` 汇总，扫描阶段的过滤另记 `scan_skipped`。
-  Mole 拒绝、I/O 或恢复失败时逐项写错误，已发批次收尾后停止发下一批。summary 还记录 cache_roots（路径、类型、allocated bytes、
-  最新文件 mtime）、relaxed_candidates 及 deleted_bytes；删除事件用 relaxed_rules 标明放宽项，组合互斥汇总。logrotate 每日检查，保留 14 份/最长 30 天、
-  5 MiB 检查阈值，不截断活跃日志。回归：`tests/test_devcloud_cleanup.py`；本机
-  挂载与真实 Mole 路由另以专属测试文件验收，结果入 `storage-audit.log`。
-- 每日 DSH 检查只读两根 summary、比较容量并解释增长，必要时预览同一执行器；
-  没有第二套删除流程，也不执行迁移。当前告警线是 `/` 与 `/data` 普通可用都不少于
-  150 GiB；旧的 70% 报告线见设计文档「决策记录」。/tmp 清理释放数据盘，/var/tmp 释放系统盘。
-  `/etc/tmpfiles.d/tmp.conf` 继续遮蔽系统默认 `/var/tmp` 30 天规则，禁止恢复逐文件年龄清理。
-  每日 DSH 检查第 3 项分别核对两个根最近一次 03:30 后的 summary，均需 complete/ok、failed=0。
-- `/data/tmp` 和其他测试产物需要结合 owner、持久数据及活动证据逐项审查；
-  年龄和无进程引用不足以授权删除；目录叫 `tmp` 不构成可弃证据。
-
-### 历史 worktree 巡检规则（仅供解读旧报告）
-
-旧 `patrol_worktrees.py --execute` 和 `cleanup_worktrees.py` 的流程已退役；7 天/分支政策、
-工蜂 MR 核验、执行器 token、`--sweep-only` 等细节只用于解读旧报告，已移到设计文档
-「决策记录」和「经验教训」。现行入口是 `git_tree_sweep.py`，规则见上文 owner 2026-11-17
-策略；旧报告不构成删除授权。
-
-- 含 submodule 的工作树不进入自动执行：git 会拒绝非 `--force` 的 `worktree remove`。
-  不得改用 `--force`，也不得先 `git submodule deinit`——后者要先改动工作树，属 owner 决策。
-
 ## 日志
 
 - 每轮清理明细记录来源项目及归属证据（Git主checkout/远端项目、owner清单或制品标签），
@@ -630,5 +404,3 @@ BB/Codex 会话根与 pnpm 根按本机布局登记；混合根（如 `/data/cod
   `storage-audit.log`，不进规则。
 - 分析器默认只读；保持 Mole 工作流：inspect → classify → preview → 执行
   一个 owner 批准的动作。
-
-linked年龄补充：计算工作树文件/目录和自身gitdir的实际文件（index、HEAD、FETCH_HEAD、reflog等）mtime，不以Git管理目录自身mtime作为活动。实测3棵mono2树仅管理目录被临时锁/探针刷新，实际文件均旧于24h；目录mtime不应使它们永久刷活。此修正只用于linked，clone保持原7天全部元数据规则。

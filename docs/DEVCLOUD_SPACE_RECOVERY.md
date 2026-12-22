@@ -2,7 +2,7 @@
 
 适用主机：`/data` 挂载于 `/dev/vdb`、`/tmp` 是 `/data/system-tmp` 的 bind 别名的这台 Linux 开发机。首次核实于 2026-10-29；换机器或路径变化后先重新确认。
 
-**2026-11-04 起**：阈值与授权以 [存储规则](../.claude/skills/devcloud-patrol/references/storage-rules.md) 的「owner 2026-11-04 存储维护策略」一节为准（worktree、/tmp、工具缓存、Docker 残留的当前门槛都在那里，本手册不复述数字）；设计背景、布局和教训见 [存储设计](DEVCLOUD_STORAGE_DESIGN.md)；自动化现状见 [现行任务与复现](DEVCLOUD_AUTOMATION.md) 的「现行任务」表。
+**2026-11-04 起**：阈值与授权以 [存储规则](../.claude/skills/devcloud-patrol/references/storage-rules.md) 的「owner 2026-11-04 存储维护策略」一节为准（工具缓存、Docker 残留的当前门槛都在那里，Git 树与 /tmp 见「Git 树与 tmp 清理」，本手册不复述数字）；设计背景、布局和教训见 [存储设计](DEVCLOUD_STORAGE_DESIGN.md)；自动化现状见 [现行任务与复现](DEVCLOUD_AUTOMATION.md) 的「现行任务」表。
 
 这是**手工操作入口和故障排查手册**，不增加自动删除权限。对象规则以 [存储规则](../.claude/skills/devcloud-patrol/references/storage-rules.md) 为准；有单独保留声明的数据库、卷、备份继续保护。已授权范围按现有规则执行，不重复索取许可；未知对象先保留并查归属。
 
@@ -26,10 +26,10 @@ findmnt -T /tmp -o TARGET,SOURCE,FSTYPE,OPTIONS
 | 优先级 | 做什么 | 适用前提与收益 |
 | --- | --- | --- |
 | 1 | 查看 Docker owner 的缓存报告，按到期条件回收 | 不递归扫描 overlay2；构建缓存可能回收数 GiB，也可能正常返回 0B |
-| 2 | 清理已结束测试的专属生成物，再跑 worktree 归档工具 | 满足当前门槛（见文首 2026-11-04 指针）；源码、私有数据和远端证明必须分别检查 |
+| 2 | 清理已结束测试的专属生成物，再预演 Git 树与 tmp 清理（第 4 节） | 规则见 storage-rules「Git 树与 tmp 清理」 |
 | 3 | 检查 Go、npm、pnpm、Cargo 的专属缓存 | 公共开发缓存不自动清；确需手动清理，只能在确认没有进程在用时进行（见第 6 节） |
 | 4 | 对确认重复 pack 的闲置测试 Git 库做保留对象的压缩 | 历史上曾减少约 34.6 GiB；不会凭目录名删除整个 Git 库，当前未必还有收益 |
-| 5 | 运行 tmp 清理器预演 | 每日 03:30 任务已覆盖执行（见 DEVCLOUD_AUTOMATION.md「当前任务」）；手动多用于预演 |
+| 5 | 预演 Git 树与 tmp 清理 | 每日 06:30 任务已覆盖执行（见第 8 节）；手动多用于预演 |
 
 执行一个动作后马上重新 `df -h /data`，空间够用就停止扩大范围。不能保证每次都有几十 GiB 到期可回收；满 3 天或运行状态检查不通过时，保留对象，不改成 `--days 0`。
 
@@ -39,7 +39,7 @@ findmnt -T /tmp -o TARGET,SOURCE,FSTYPE,OPTIONS
 
 | 路径 | 内容 | 处理方式 |
 | --- | --- | --- |
-| `/data/code/mono2-worktrees`、各项目 `.worktrees` | 源码、依赖、生成缓存及可能唯一的本地状态 | 使用归档工具；不能整棵按日期删 |
+| `/data/code/mono2-worktrees`、各项目 `.worktrees` | 源码、依赖、生成缓存及可能唯一的本地状态 | 由 Git 树与 tmp 清理处理（第 4 节）；不能整棵按日期删 |
 | `/data/system-tmp` | 手动 worktree、每轮测试目录、缓存、日志 | 先定位具体 run；共享父目录持续有新运行，不代表每个旧子项都在用 |
 | `/data/cache-migrated`、`/data/.pnpm-store`、`/data/root-dev-cache` | 下载和构建缓存，也可能有混合工具状态 | 确认实际 owner 路径，再按工具支持的方式回收 |
 | `/data/cache-migrated/.cache/claude-ollama-bb-task/backup` | BB 发布切换的数据库回滚备份，含 `bb.db`、WAL/SHM 与旧配置 | 按备份保护整族；owner metadata 位于同任务 `state.json`，不按 cache 目录名或年龄清空 |
@@ -108,73 +108,12 @@ PY
 
 该命令退出 0/1/2 分别代表未发现引用/有引用/未知；1、2 均保留。还要查关联 BB 线程、Git 操作和该资源的消费者。年龄检查、无打开文件都不能证明某个数据库、备份或私有文件可删除。实际执行应在最后边界复查身份、年龄及引用；不要隔几小时复用检查结果。
 
-## 4. Worktree：走原归档工具
+## 4. Git 树：交给每日清理
 
-大量历史worktree已经合并或推送，优先核对已有保存证明：
-
-| 实际内容状态 | 处理路径 |
-| --- | --- |
-| 主干或其他实时远端ref已包含需保存的HEAD，且本地无未保存工作 | 满足当前门槛（见文首 2026-11-04 指针）且引用/保护检查通过后，复用远端ref/SHA，走owner直接移除，无需再创建WIP归档 |
-| 已推送但尚未合并，需保存内容已在远端 | 同样可复用实时远端证明；“尚未合并”本身不要求继续占用本地worktree |
-| 仍有需保存的本地改动或无有效远端证明 | 原工具先归档、推送并核验；失败保留 |
-| 只被可再生ignored依赖/构建缓存阻塞 | 先按现有规则清理这些生成物，再重新盘点，不把整树无限保留 |
-| 活跃/共享引用、唯一ignored数据或子模块独有工作未保存 | 按保护原因保留，不由“已合并”覆盖这些事实 |
-
-需核实际HEAD、暂存/工作区内容及远端当前ref，不只看分支名、旧MR状态或过期本地tracking ref。每个成功项仍记录恢复位置。
-
-历史归档工具入口 `/data/code/worktree-cleanup` 当前只用于盘点；其 `core.py` 仍使用 force 移除且引用检查范围未覆盖现役要求，不作为本机当前受测删除入口。实际清理入口已切换到 `$devcloud-storage-upkeep` 的 `worktree_sweep.py`（每日定时任务，门槛见 storage-rules 2026-11-04 策略），沿用原授权，无需新增用户审批。历史工具说明见该项目 `README.md`。2026-10-29 每日任务实际传 `--days 3`；11-01 已由 `/data/code/fork-maintenance/scheduled.py idle-cleanup` 接管，11-01 曾采用 30 天，owner 11-02 明确要求恢复，当日门槛为连续闲置 3 天（72 小时）。实时状态与保留期修正见 [清理效果复盘](WORKTREE_CLEANUP_REVIEW.md)；以下命令是原授权的手工入口，不是当前调度命令，不能在现役执行器并发运行时混用。项目 CLI 默认仍为 7，参数须显式核对。扫描也会更新盘点状态，但不提交、推送或删除源码：
-
-```bash
-cd /data/code/worktree-cleanup
-python3 -m worktree_cleanup scan \
-  --root /data/code --state-dir /data/code/.worktree-cleanup/state --days 3 --bb
-```
-
-检查报告中的主 checkout、保留原因、真实线程/进程状态和归档目的地。工蜂私有项目只允许归档到适合的私有远端；同时配置工蜂与公开 GitHub mirror 的仓库，必须核对执行器的远端选择，不能默认加 `--owner` 后直接批量推公开 fork。输出 remote URL 前脱敏，不把 HTTPS URL 内的 token 写报告。
-
-09:00 原 owner 入口（`auto_o3pwesztbpg`，已于 2026-11-05 退役）的保护修复已本地提交`fork-maintenance@8d87f7a`：未验证依赖显式保留，worktree使用非force移除，并在最后引用检查后重新核ignored/源状态与根身份。源码仍dirty或留有唯一数据时保留。新依赖原型和缓存reset未启用；本机没有该owner仓库远端，提交未push；真实周期回收效果待后续验证。
-
-维护命令的进程收尾另有本机提交`d7aa3eb`：正常结束及中断后检查自有session，按身份与期限收尾残留写入者。当前部署和适用范围仍以监督state、验收回执及唯一存储规则源为准；该控制修复的真实周期容量收益尚待验证。
-
-扫描卡住时先看原任务日志和匹配 token 的归档，不再仅凭 launcher 返回 pending/0 判断清理有效：
-
-```bash
-tail -n 80 /root/.local/share/fork-maintenance/state/job-idle-cleanup.log
-```
-
-`fork-maintenance@c1db93e` 已补立即写入的阶段 JSONL（stderr，原单 JSON stdout 保留），可区分 discover、共享依赖、逐仓活动及 apply；具体规则与验收见唯一存储规则源。旧09:00日志仍为0B，新事件需等真实新轮次观察。原扫描仍先遍历所有 Git 登记的 peer；传 `--root` 不能当作已有分仓预算，阶段正常结束也不等于对象可删除或空间已回收。
-
-共享引用扫描的重复路径计算已由受测提交 `934f1ad` 优化，部署后列出的555个peer完成只读扫描。恢复删除前仍须重新执行完整计划与末端检查；性能基准、引用图完成和实际回收分别验收。当前部署与后续真实日任务结果见监督state及唯一规则源。
-
-执行前从监督state和当轮部署回执核对现役入口、已验收源码版本及完整fresh计划；由同一owner锁下的受测程序执行，不调用旧工具apply或复制旧批次计划。代码修补中、恢复/年龄/引用证据缺失的能力保留；条件完整的已授权能力自主执行，不增加人审步骤。
-
-`--root /data/code` 不覆盖登记在 `/tmp` 下的工作区。需要补盘点 `/tmp` 时，先核对是否有另一管家正在处理，采用独立且固定复用的历史盘点状态目录：
-
-```bash
-python3 -m worktree_cleanup scan \
-  --root /tmp --state-dir /data/code/.worktree-cleanup/state-tmp --days 3 --bb
-```
-
-这里的scan结果只作线索；实际动作仍由覆盖该物理root、经过验证的现役owner程序重建fresh计划后处理。
-
-同一范围始终使用同一状态目录；遇锁占用就停止本轮，不删除锁文件。即使进程检查无引用，也要等另一个清理执行器完成，避免交叉删除。
-
-遇 `unarchived_local_data` 时，先列出 ignored 文件：
-
-```bash
-git --no-optional-locks -C "$cleanup_candidate" ls-files \
-  --others --ignored --exclude-standard --directory --no-empty-directory
-```
-
-它可能只是 16 KiB 的 Ruff 缓存，也可能是唯一的 `.env`、会话或子模块数据。只对归属明确、满 3 天的生成缓存建立**本次**删除计划，经 Mole dry-run、白名单和最终引用检查回收，再由现役owner重新盘点。目前这一步尚未集成到长期执行器；不能用 `git clean -fdx`、手动强删或复用历史 apply 计划代替。该宿主运维工具的授权不改变 Mole 产品“不自动删除 worktree”的边界。
-
-成功报告在 `state/runs/`，含 `recovery.url/ref/sha`。恢复时从报告抄录值，使用适当私有 SSH 远端，不抄令牌：
-
-```bash
-git -C "${main_checkout:?填写主 checkout}" fetch "${recovery_remote:?填写恢复远端}" "${recovery_ref:?填写恢复 ref}"
-git -C "${main_checkout:?}" cat-file -t "${recovery_sha:?填写报告中的 SHA}"
-git -C "${main_checkout:?}" worktree add -b "${recovered_branch:?填写新分支}" "${recovered_path:?填写新路径}" "${recovery_sha:?}"
-```
+clone 与 linked worktree 由每天 06:30 的 `devcloud_sweep.py` 处理，规则见
+[storage-rules「Git 树与 tmp 清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树与-tmp-清理)。
+紧急时先跑预演（命令见 [DEVCLOUD_AUTOMATION.md](DEVCLOUD_AUTOMATION.md) 第 1 节），看报告的 `summary`；需要提前执行时用同一 launcher
+`devcloud_sweep_run.sh --execute`，不手工删 Git 树。推送过的树从其 origin 的报告 `pushed[].branch` 分支恢复。
 
 ## 5. Docker：优先 owner 缓存，精确对象删除
 
@@ -247,25 +186,11 @@ git -C "${reviewed_test_repo:?}" fsck --connectivity-only --no-dangling
 
 中间任一命令失败就停止，保留输出查原因；不删 `.git`、不可达对象或 reflog，不改用 `--prune=now`。重打包会临时占空间，磁盘极满时先选择别的到期对象。
 
-## 8. 通用 tmp 清理：默认预览，失败不执行
+## 8. 通用 tmp 清理
 
-日常执行已由每天 03:30 的定时任务覆盖（参数与部署版本见 [DEVCLOUD_AUTOMATION.md](DEVCLOUD_AUTOMATION.md)「当前任务」表）；以下命令用于手动预演与补救，`--age-days` 的当前值以部署任务为准：
-
-```bash
-/usr/bin/python3 -B "$DEVCLOUD_TOOL/bin/devcloud.py" clean-tmp --json \
-  > "$cleanup_run/tmp-preview.json" 2> "$cleanup_run/tmp-preview.err"
-```
-
-只有退出 0、JSON `status=ok` 且 `scan=complete`，并且处于既有授权范围，才运行同一入口加 `--execute`；它会重新扫描：
-
-```bash
-/usr/bin/python3 -B "$DEVCLOUD_TOOL/bin/devcloud.py" clean-tmp --execute --json \
-  > "$cleanup_run/tmp-apply.json" 2> "$cleanup_run/tmp-apply.err"
-```
-
-**历史**：2026-10-29 默认策略预算 90 秒仍曾超时，一次性延长预算得到完整预览并执行 50 项，也不代表定时版本已经修好。不要执行本手册证据中的旧计划，也不要手改只读 release、去掉保护或提高 force 级别。日志：`/data/metrics/devcloud-clean-tmp.log`；stderr 同目录；锁和隔离原件：`/data/metrics/devcloud-maintenance/`。
-
-发现 `item-*` 隔离原件时，先读它的 receipt 并核对原路径、身份和状态；原名被占用时不覆盖。保留原件及记录，按 receipt 的来源逐项恢复或处理，不能清空 staging 后继续跑。
+`/data/system-tmp` 与 `/var/tmp` 的顶层项由每天 06:30 的 Git 树与 tmp 清理处理，规则见
+[storage-rules「Git 树与 tmp 清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树与-tmp-清理)；
+预演命令见 [DEVCLOUD_AUTOMATION.md](DEVCLOUD_AUTOMATION.md) 第 1 节。
 
 ## 9. 收尾和长期防复发
 

@@ -12,13 +12,29 @@ import re
 import shutil
 import shlex
 import stat
+import subprocess
 import sys
 import time
 
-_spec = importlib.util.spec_from_file_location('pnpm_worktree', Path(__file__).with_name('worktree_sweep.py'))
-ws = importlib.util.module_from_spec(_spec)
+ENV = dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', LC_ALL='C')
+
+
+def run(cmd, cwd=None, timeout=300, check=True, env=None):
+    r = subprocess.run(cmd, cwd=cwd, env=env or ENV, capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode != 0:
+        raise subprocess.CalledProcessError(r.returncode, cmd, r.stdout, r.stderr)
+    return r
+
+
+def failure_text(exc):
+    """The lines that say why: no ANSI colour or server progress."""
+    raw = str(getattr(exc, 'stderr', '') or exc)
+    raw = re.sub(r'\x1b\[[0-9;]*m', '', raw).replace('\r', '\n')
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    return ' | '.join(lines)[:1500] or raw.strip()[:300]
+
+
 # Execute the hashed sibling source without writing or trusting a bytecode cache.
-exec(compile(Path(_spec.origin).read_bytes(), _spec.origin, 'exec'), ws.__dict__)
 _spec = importlib.util.spec_from_file_location('inventory', Path(__file__).with_name('local_storage_inventory.py'))
 local = importlib.util.module_from_spec(_spec)
 exec(compile(Path(_spec.origin).read_bytes(), _spec.origin, 'exec'), local.__dict__)
@@ -132,14 +148,14 @@ def available(path):
 
 
 def store_bytes(path):
-    result = ws.run(['du', '-sx', '-B1', path], timeout=1800)
+    result = run(['du', '-sx', '-B1', path], timeout=1800)
     return int(result.stdout.split()[0])
 
 
 def installed_pnpm():
     home = Path.home()
     for directory in dict.fromkeys([
-        *ws.ENV.get('PATH', '').split(os.pathsep),
+        *ENV.get('PATH', '').split(os.pathsep),
         *sorted(map(str, home.glob('.nvm/versions/node/*/bin'))),
         *sorted(map(str, home.glob('.local/share/pnpm/.tools/pnpm/*/bin'))),
     ]):
@@ -152,8 +168,8 @@ def installed_pnpm():
 
     # A Corepack shim is a dispatcher, not another installed pnpm. Probe the
     # concrete releases already cached on this host without downloading one.
-    corepack = Path(ws.ENV.get('COREPACK_HOME') or
-                    (Path(ws.ENV.get('XDG_CACHE_HOME') or home / '.cache') / 'node/corepack'))
+    corepack = Path(ENV.get('COREPACK_HOME') or
+                    (Path(ENV.get('XDG_CACHE_HOME') or home / '.cache') / 'node/corepack'))
     for binary in sorted(corepack.glob('v1/pnpm/*/bin/pnpm.cjs')):
         if binary.is_file() and os.access(binary, os.X_OK):
             yield str(binary)
@@ -210,7 +226,7 @@ def configured_stores(config):
         else:
             value = re.split(r'\s[;#]', value, 1)[0].rstrip()
         value = re.sub(r'\$\{([A-Za-z_][A-Za-z_0-9]*)\}',
-                       lambda m: ws.ENV.get(m[1], m[0]), value)
+                       lambda m: ENV.get(m[1], m[0]), value)
         if '$' in value or not value:
             raise RuntimeError(f'unresolved store-dir in {config}')
         yield config.parent / Path(value).expanduser()
@@ -245,8 +261,8 @@ def discover_roots(selected=None):
             roots.add(str(resolved))
 
     add(Path.home() / '.local/share/pnpm/store')
-    if ws.ENV.get('XDG_DATA_HOME'):
-        add(Path(ws.ENV['XDG_DATA_HOME']) / 'pnpm/store')
+    if ENV.get('XDG_DATA_HOME'):
+        add(Path(ENV['XDG_DATA_HOME']) / 'pnpm/store')
     if selected is not None and selected in roots:
         return [selected], errors  # The explicitly selected default has independent discovery evidence.
     binaries = list(installed_pnpm())
@@ -255,16 +271,16 @@ def discover_roots(selected=None):
     for binary in binaries:
         for cwd in dict.fromkeys([os.getcwd(), NEUTRAL_CWD, str(Path.home())]):
             try:
-                env = dict(ws.ENV, PATH=str(Path(binary).parent) + ':' + ws.ENV['PATH'],
+                env = dict(ENV, PATH=str(Path(binary).parent) + ':' + ENV['PATH'],
                            npm_config_manage_package_manager_versions='false',
                            COREPACK_ENABLE_NETWORK='0')
-                current = Path(ws.run([binary, 'store', 'path'], cwd=cwd, env=env,
+                current = Path(run([binary, 'store', 'path'], cwd=cwd, env=env,
                                       timeout=30).stdout.strip())
                 if not current.is_absolute() or not re.fullmatch(r'v[0-9]+', current.name):
                     raise RuntimeError('pnpm store path is not an absolute version directory')
                 add(current.parent)
             except Exception as exc:
-                errors.append(f'{binary} in {cwd}: {ws.failure_text(exc)}')
+                errors.append(f'{binary} in {cwd}: {failure_text(exc)}')
     configs = []
     layout_roots = set()
     failed_shards = []
@@ -280,9 +296,9 @@ def discover_roots(selected=None):
                 continue
             except OSError as exc:
                 failed_shards.append(([str(path)], str(exc)))
-    configs.extend(Path(ws.ENV[key]) for key in ('NPM_CONFIG_USERCONFIG', 'NPM_CONFIG_GLOBALCONFIG',
+    configs.extend(Path(ENV[key]) for key in ('NPM_CONFIG_USERCONFIG', 'NPM_CONFIG_GLOBALCONFIG',
                                                  'npm_config_userconfig', 'npm_config_globalconfig')
-                   if ws.ENV.get(key))
+                   if ENV.get(key))
     for config in dict.fromkeys(configs):
         try:
             for root in configured_stores(config):
@@ -341,11 +357,11 @@ def physical_store(path):
 
 def runner_for(major, native_major, root, target):
     prefix = ['pnpm'] if major == native_major else ['npx', '--yes', f'pnpm@{major}']
-    actual = ws.run([*prefix, '--version'], cwd=NEUTRAL_CWD, timeout=180).stdout.strip()
+    actual = run([*prefix, '--version'], cwd=NEUTRAL_CWD, timeout=180).stdout.strip()
     if not re.fullmatch(rf'{major}\.[0-9]+\.[0-9]+(?:[-+].*)?', actual):
         raise RuntimeError(f'expected pnpm {major}, got {actual!r}')
     command = [*prefix, '--store-dir', root, 'store']
-    resolved = ws.run([*command, 'path'], cwd=NEUTRAL_CWD, timeout=180).stdout.strip()
+    resolved = run([*command, 'path'], cwd=NEUTRAL_CWD, timeout=180).stdout.strip()
     if not os.path.isabs(resolved) or os.path.realpath(resolved) != target:
         raise RuntimeError(f'pnpm {major} resolves a different store: {resolved}')
     return [*command, 'prune']
@@ -393,7 +409,7 @@ def main(argv=None):
                     with open(log, 'a') as handle:
                         handle.write(json.dumps({'result': 'discovery-error', 'reason': reason}) + '\n')
             try:
-                native = ws.run(['pnpm', '--version'], cwd=NEUTRAL_CWD, timeout=120).stdout.strip()
+                native = run(['pnpm', '--version'], cwd=NEUTRAL_CWD, timeout=120).stdout.strip()
                 native_major = int(native.split('.', 1)[0])
             except Exception:
                 native_major = None  # npx may still provide each required version
@@ -419,7 +435,7 @@ def main(argv=None):
                                 identity = version_identity(path)
                                 command = runner_for(row['pnpm_major'], native_major, root, str(path))
                             except Exception as exc:
-                                row['reason'] = 'matching pnpm unavailable or mismatched: ' + ws.failure_text(exc)
+                                row['reason'] = 'matching pnpm unavailable or mismatched: ' + failure_text(exc)
                             else:
                                 row['command'] = command
                                 if not physical_store(path) or version_identity(path) != identity:
@@ -429,7 +445,7 @@ def main(argv=None):
                                     row['reason'] = reason
                                 elif args.execute:
                                     before_free = available(path)
-                                    ws.run(command, cwd=NEUTRAL_CWD, timeout=720)
+                                    run(command, cwd=NEUTRAL_CWD, timeout=720)
                                     row.update(result='pruned',
                                                filesystem_available_delta=available(path) - before_free)
                                 else:
@@ -438,12 +454,12 @@ def main(argv=None):
                         if row['result'] == 'pruned':
                             row['allocated_delta_bytes'] = row['before_bytes'] - row['after_bytes']
                 except Exception as exc:
-                    row.update(result='failed', reason=ws.failure_text(exc))
+                    row.update(result='failed', reason=failure_text(exc))
                     failed = True
                     try:
                         row['after_bytes'] = store_bytes(str(path))
                     except Exception as size_error:
-                        row['size_error'] = ws.failure_text(size_error)
+                        row['size_error'] = failure_text(size_error)
                     print('pnpm store prune: ' + row['reason'], file=sys.stderr)
                 with open(log, 'a') as handle:
                     handle.write(json.dumps(row, ensure_ascii=False) + '\n')
@@ -452,7 +468,7 @@ def main(argv=None):
                 if not args.quiet or row['result'] == 'pruned':
                     print(json.dumps(row, ensure_ascii=False), flush=True)
         except Exception as exc:
-            row = {'mode': 'execute' if args.execute else 'preview', 'result': 'failed', 'reason': ws.failure_text(exc)}
+            row = {'mode': 'execute' if args.execute else 'preview', 'result': 'failed', 'reason': failure_text(exc)}
             with open(log, 'a') as handle:
                 handle.write(json.dumps(row, ensure_ascii=False) + '\n')
             print('pnpm store prune: ' + row['reason'], file=sys.stderr)

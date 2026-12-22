@@ -10,7 +10,7 @@
 
 用户在thr_tikzbd34dg明确批准了Go build缓存和测试DB卷紧急回收、闲置24小时worktree远端归档，以及长期维护技能。原话副本见runs/20261104T181500/raw/owner-policy-user-excerpt.txt；最新对象策略见storage-rules.md“owner 2026-11-04 存储维护策略”。先读新技能/data/code/mole-linux/.claude/skills/devcloud-storage-upkeep/SKILL.md；原devcloud-space-recovery保留执行/检查分工。新策略中已单独授权的缓存/卷/24小时worktree不继续套用过期的72小时/7天政策；已部署旧入口仍按其受测条件运行，不能内部库绕过。数据、唯一ignored/.env、备份、retained及未知引用继续保护；可重建ignored与唯一私有文件必须区分，tracked-only归档不证明后者可弃。
 
-新的cache_caps.py/worktree_sweep.py在18:15独立隔离测试中仍有明确技术缺口：du失败当0、进程Permission当无引用、唯一ignored.env随worktree消失。它们在本监督保持hold，先修相应边界并正反回归、同owner锁、完整fresh计划及末端证据，再启用；这不是要求用户重新批准已授权策略。禁止与thr_tikzbd34dg的在途存储程序并行apply，不重复计其外部回收。
+Git 树与 tmp 的现行规则见 [storage-rules「Git 树与 tmp 清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树与-tmp-清理)。
 
 生产者修复优先：已定位lightspace多个/var/tmp复制路径内的Go进程真实写入/data的GOCACHE。两测试脚本的-v修复已来自外部合主干3404943，本监督仅把两处-v窄hunk部署至旧本机checkout，保留其他dirty；本监督新增回归在Draft MR!497，检查pending，不能说已合或全套通过。
 

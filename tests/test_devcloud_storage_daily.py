@@ -64,17 +64,33 @@ def test_growth_does_not_alert_on_new_baselines_and_preserves_missing_key_eviden
                              '6:growth:/known:daily', '6:growth:/unknown:continuous'}
 
 
-def test_tmp_uses_first_summary_after_cutoff(tmp_path):
-    log = tmp_path / 'clean.log'
-    stderr = tmp_path / 'stderr'
-    rows = [dict(event='summary', ts=NOW.replace(hour=h, minute=m, second=s).isoformat(),
-                 path='/var/tmp', failed=0, status=status, scan='complete')
-            for h, m, s, status in ((3, 29, 59, 'old'), (3, 30, 1, 'ok'), (5, 0, 0, 'failed'))]
-    log.write_text('\n'.join(map(json.dumps, rows)))
-    result = daily.tmp_probe(NOW, log, stderr)
-    assert result['summaries'] == {'/var/tmp': rows[1]}
-    c = daily.assess({'tmp': result}, NOW)
-    assert set(c.issues) == {'3:/data/system-tmp'}
+@pytest.mark.parametrize('case', ['ok', 'incomplete', 'stale', 'missing', 'old-launcher'])
+def test_daily_sweep_check_reads_the_latest_execute_report(tmp_path, monkeypatch, case):
+    monkeypatch.setattr(daily, 'STATE', tmp_path)
+    snap = tmp_path / 'releases' / ('a' * 16)
+    snap.mkdir(parents=True)
+    (snap / 'devcloud_sweep_run.sh').write_text('#!/bin/bash\n')
+    for path in (snap / 'devcloud_sweep_run.sh', snap):
+        path.chmod(0o555)
+    monkeypatch.setattr(daily, 'RELEASES', snap.parent)
+    started = NOW - timedelta(hours=30 if case == 'stale' else 1)
+    stamp = started.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    if case != 'missing':
+        (tmp_path / f'devcloud-sweep-{stamp}.json').write_text(json.dumps(dict(
+            mode='execute', started=stamp, complete=case != 'incomplete',
+            error='BB thread list incomplete: 1 listed, count says 2' if case == 'incomplete' else None,
+            summary={'removed delete: merged': {'items': 1, 'bytes': 10}}, pushed=[])))
+    (tmp_path / 'devcloud-sweep-29991231T000000Z.json').write_text(json.dumps(dict(mode='preview', started='x')))
+    script = f'exec /bin/bash {snap}/devcloud_sweep_run.sh' + ('' if case == 'old-launcher' else ' --execute')
+    task = {'show': {'execution': {'script': script}}, 'runs': []}
+    c = daily.Check()
+    daily.check_git(c, {'git': daily.sweep_probe(task, NOW)}, NOW)
+    expected = {'ok': [], 'incomplete': ['8:git:incomplete'], 'stale': ['8:git:stale'],
+                'missing': ['8:git:report'], 'old-launcher': ['1:git:deployment']}[case]
+    assert sorted(c.issues) == expected
+    for path in (snap, snap / 'devcloud_sweep_run.sh'):
+        path.chmod(0o755)
+
 
 
 def test_notice_uses_last_notification_not_last_observation_and_recovers():
@@ -131,61 +147,8 @@ def test_replay_reads_archive_without_probes_or_state(monkeypatch, tmp_path, cap
     assert list(json.loads(capsys.readouterr().out)['issues']) == ['5:/data']
 
 
-@pytest.mark.parametrize('fault', [None, 'later-incomplete', 'missing', 'mixed', 'late', 'none'])
-def test_daily_git_requires_one_complete_invocation_including_brake(fault):
-    start = NOW.replace(hour=6, minute=15)
-    inv = 'b70928c15d4e4b288fe24452527b34b9'
-    runs = [
-        dict(id='brake-git', trigger='manual', status='succeeded', startedAt=start.timestamp() * 1000,
-             output=f'Git tree execute launched; reports: example\ninvocation ID: {inv}\n'),
-        dict(id='scheduled', trigger='schedule', status='succeeded',
-             startedAt=(start + timedelta(minutes=15)).timestamp() * 1000,
-             output='Git tree sweep already running; skipped.'),
-    ]
-    launches = daily.git_launches(runs if fault != 'none' else runs[1:], NOW)
-    rows = []
-    for stage, offset, duration in [('bb-environments', 1, 25), ('linked', 27, 578), ('clones', 606, 1664)]:
-        prefix, schema, _ = daily.STAGES[stage]
-        row_inv = 'another-invocation' if fault == 'mixed' and stage == 'clones' else inv
-        path = f'/reports/{prefix}-20261212T221508Z.json'
-        if fault == 'none' or (fault == 'missing' and stage == 'clones'):
-            continue
-        if fault == 'late' and stage == 'clones':
-            duration = 2800
-        report = dict(schema_version=schema, policy=stage, complete=True, error=None, mode='execute',
-                      invocation_id=row_inv, bb_cli='/bin/bb', output=path, timings={'total_seconds': duration})
-        rows.append(daily.stage_record(stage, row_inv, start.timestamp() * 1000,
-                                       start + timedelta(seconds=offset), report, path + 'l'))
-    c = daily.Check()
-    daily.check_git(c, {'git': {'stages': rows, 'check': {}, 'launches': launches}}, NOW)
-    if fault == 'later-incomplete':
-        launches['later'] = {'start': NOW.replace(hour=7, minute=25).timestamp() * 1000, 'evidence': 'later'}
-        c = daily.Check()
-        daily.check_git(c, {'git': {'stages': rows, 'check': {}, 'launches': launches}}, NOW)
-    if fault in (None, 'later-incomplete'):
-        assert not c.issues
-        assert c.notes['git:stages']['invocation'] == inv
-    else:
-        assert list(c.issues) == ['1:git:daily-coverage']
-        message = daily.render(NOW, c.issues)
-        assert message.count('- 第 1 项') == 1
-        assert 'clone' in message and 'systemctl' not in message
-        if fault != 'none':
-            assert inv in message
-        if fault == 'late':
-            assert '/reports/git-tree-sweep-' in message
 
 
-def test_git_alert_notification_uses_chinese_labels_deduplicated_and_bounded():
-    c = daily.Check()
-    alert = dict(stage='linked', kind='zero_deletions_for_3_days_with_growth',
-                 path='/data/worktrees', bytes_by_day=[n * 2**30 for n in (7, 8, 11)],
-                 retention_reasons=['BB environment: e1', 'BB environment: e2',
-                                    'active within 24h', 'unpushed branch', 'locked'])
-    c.issue(8, 'git-alert', 'expectation', alert, 'command')
-    assert daily.render(NOW, c.issues).splitlines()[1] == (
-        '- 第 8 项 Git 日检：关联工作树｜/data/worktrees｜三天大小：7.00 GiB → 8.00 GiB → 11.00 GiB'
-        '｜主要保留原因：BB 环境或未归档线程、24 小时内活跃、分支未推送')
 
 
 def test_notice_renders_docker_run_and_growth_as_short_chinese_lines():
