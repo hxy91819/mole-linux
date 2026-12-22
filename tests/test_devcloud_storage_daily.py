@@ -204,20 +204,37 @@ def test_bb_ci_probe_reports_only_workspace_entries_older_than_48_hours(tmp_path
     assert daily.bb_ci_probe(tmp_path) == {'stale': str(old)}
 
 
-def test_daily_sweep_check_lists_trees_for_the_owner_and_tmp_size():
+def test_daily_sweep_check_lists_trees_for_the_owner_and_tmp_size(tmp_path, monkeypatch):
     stamp = (NOW - timedelta(hours=1)).astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-    decide = [{'path': '/data/system-tmp/lonely', 'bytes': 3 * daily.GIB, 'reason': 'no main workspace found'}]
-    tmp = {'items': 2, 'bytes': 5 * daily.GIB, 'top': [{'path': '/data/system-tmp/big', 'bytes': 4 * daily.GIB,
-                                                       'modified': '2026-12-01'}]}
+    decide = [{'path': f'/data/system-tmp/lonely-{i}', 'bytes': (9 - i) * daily.GIB,
+               'reason': 'no main workspace found (same origin or shared root commit)'} for i in range(7)]
+    listed = [{'path': f'/data/system-tmp/big-{i}', 'bytes': (9 - i) * daily.GIB, 'modified': '2026-12-01'}
+              for i in range(7)]
+    monkeypatch.setattr(daily, 'STATE', tmp_path)
+    monkeypatch.setattr(daily, 'immutable_script', lambda *_: tmp_path / 'devcloud_sweep_run.sh')
+    task = {'show': {'execution': {'script': 'devcloud_sweep_run.sh --execute'}}}
 
-    def check(listed):
-        latest = dict(path='/x/report.json', started=stamp, complete=True, summary={}, archived=[], decide=listed, tmp=tmp)
+    def check(decide, listed):
+        report = tmp_path / f'devcloud-sweep-{stamp}.json'
+        report.write_text(json.dumps({'mode': 'execute', 'started': stamp, 'complete': True, 'summary': {},
+                                      'archived': [], 'decide': decide, 'tmp': {
+                                          'items': len(listed), 'bytes': sum(r['bytes'] for r in listed),
+                                          'top': listed[:5], 'list': listed}}))
+        probe = daily.sweep_probe(task, NOW)
+        assert 'list' not in probe['latest']['tmp']  # the full list stays in the report file
         c = daily.Check()
-        daily.check_git(c, {'git': {'snapshot': 'x', 'contract': True, 'latest': latest}}, NOW)
+        daily.check_git(c, {'git': probe}, NOW)
         return c.issues
-    issues = check(decide)
-    [key] = [k for k in issues if k.startswith('8:git:decide:')]
-    assert '/data/system-tmp/lonely' in issues[key]['actual'] and '1 个' in issues[key]['actual']
-    assert '/data/system-tmp/big' in issues['8:git:tmp']['actual']
-    more = check(decide + [{'path': '/data/system-tmp/another', 'bytes': 1, 'reason': 'Git cannot read this tree'}])
-    assert [k for k in more if k.startswith('8:git:decide:')] != [key]  # a changed list is a new notice
+    issues = check(decide, listed)
+    [owner] = [k for k in issues if k.startswith('8:git:decide:')]
+    [tmp] = [k for k in issues if k.startswith('8:git:tmp:')]
+    message = daily.render(NOW, issues)
+    for i in range(5):  # the five largest of each list, untruncated, with the report file
+        assert f'/data/system-tmp/lonely-{i}' in message and f'/data/system-tmp/big-{i}' in message
+    assert '/data/system-tmp/lonely-5' not in message and message.count(str(tmp_path / f'devcloud-sweep-{stamp}.json')) >= 2
+    assert '7 个' in issues[owner]['actual'] and '7 项' in issues[tmp]['actual']
+    # Any change to a list is a new notice: another path, a changed reason, a replaced tmp entry.
+    renamed = listed[:-1] + [{**listed[-1], 'path': '/data/system-tmp/other'}]
+    changed = check(decide[:-1] + [{**decide[-1], 'reason': 'Git cannot read this tree'}], renamed)
+    assert owner not in changed and tmp not in changed
+    assert set(check(decide, listed)) == set(issues)

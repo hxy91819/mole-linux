@@ -47,8 +47,6 @@ SKIP_PATHS = ['/proc', '/sys', '/dev', '/run', '/var/lib', '/data/docker',
               '/root/.local/state', '/data/.Trash-0', '/root/internal-agent-uninstall-backup-*', '/root/tkc-backups',
               '/data/opencraft-cd', '/data/home/*']
 SKIP_NAMES = ['node_modules', '.pnpm-store', '.venv', 'site-packages']
-# OS and session entries of tmp, as in systemd-tmpfiles defaults.
-TMP_SYSTEM = re.compile(r'systemd-private-.*|\.(X11|ICE|font|XIM|Test)-unix|tmux-\d+|snap-private-tmp')
 SECRETS_DIR = '.local/devcloud-secrets'
 STATE = Path('/root/.local/state/devcloud-storage-upkeep')
 BB_PAGE = 500
@@ -135,32 +133,48 @@ def bb_json(bb, *args):
 
 
 def bb_pages(bb, kind, *filters):
+    """(rows, None) for the whole list, or (the rows read so far, error) when a page fails."""
     rows = {}
-    while True:
-        page = bb_json(bb, kind, 'list', *filters, '--limit', str(BB_PAGE), '--offset', str(len(rows)))
-        if not isinstance(page, list):
-            raise RuntimeError(f'BB {kind} list is not a list')
-        new = 0
-        for row in page:
-            if isinstance(row, dict) and row.get('id') and row['id'] not in rows:
-                rows[row['id']] = row
-                new += 1
-        if len(page) < BB_PAGE or not new:
-            return list(rows.values())
+    try:
+        while True:
+            page = bb_json(bb, kind, 'list', *filters, '--limit', str(BB_PAGE), '--offset', str(len(rows)))
+            if not isinstance(page, list):
+                raise RuntimeError(f'BB {kind} list is not a list')
+            new = 0
+            for row in page:
+                if isinstance(row, dict) and row.get('id') and row['id'] not in rows:
+                    rows[row['id']] = row
+                    new += 1
+            if len(page) < BB_PAGE or not new:
+                return list(rows.values()), None
+    except Exception as exc:
+        return list(rows.values()), exc
 
 
 def thread_evidence(now):
     """Working directories of threads active within 14 days, and BB project sources.
     A thread counts by where it works and when it was last active, nothing else (archived or not,
-    running or not). BB is the only thread source today; missing or unreadable, the round goes on."""
+    running or not). BB is the only thread source today; missing or unreadable, the round goes on
+    with whatever was read."""
     found = {'threads': Paths([]), 'sources': {}, 'status': 'complete'}
     try:
         bb = bb_command()
-        threads = bb_pages(bb, 'thread', '--include-archived', '--include-hidden')
-        projects = bb_json(bb, 'project', 'list')
     except Exception as exc:
         found['status'] = f'unavailable: {exc}'[:300]
         return found
+    problems = []
+    threads, error = bb_pages(bb, 'thread', '--include-archived', '--include-hidden')
+    if error:
+        problems.append(f'thread list: {error}')
+    try:
+        projects = bb_json(bb, 'project', 'list')
+        if not isinstance(projects, list):
+            raise RuntimeError('BB project list is not a list')
+    except Exception as exc:
+        projects = []
+        problems.append(f'project list: {exc}')
+    if problems:
+        found['status'] = ('partial: ' + '; '.join(problems))[:300]
     active = {}
     for thread in threads:
         last = thread.get('updatedAt') or thread.get('createdAt')
@@ -179,68 +193,113 @@ def thread_evidence(now):
 
 # --- in use: processes ----------------------------------------------------
 
+def mount_table(text):
+    """(device, root inside its filesystem, mount point) for each line of a mountinfo file."""
+    unescape = lambda field: re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), field)  # noqa: E731
+    return [(parts[2], unescape(parts[3]), unescape(parts[4]))
+            for parts in (line.split() for line in text.splitlines()) if len(parts) > 4]
+
+
+def host_view(host, foreign):
+    """Mount points of another mount namespace (a container) as host paths: [(point, host path)], longest
+    point first. A mount is the same filesystem directory the host mounts somewhere (a bind mount or a
+    volume); a container's own overlay root or tmpfs has no host path and is left out."""
+    view = []
+    for device, root, point in foreign:
+        best = None
+        for host_device, host_root, host_point in host:
+            if host_device == device and inside(root, host_root) and (best is None or len(host_root) < len(best[0])):
+                best = (host_root, host_point)
+        if best:
+            rest = root if best[0] == '/' else root[len(best[0]):]
+            view.append((point, os.path.normpath(best[1] + '/' + rest)))
+    return sorted(view, key=lambda pair: -len(pair[0]))
+
+
+def translate(view, path):
+    """A path seen inside another mount namespace, as the host path, or None."""
+    for point, host in view:
+        if inside(path, point):
+            return os.path.normpath(host + '/' + (path if point == '/' else path[len(point):]))
+    return None
+
+
 def process_paths():
-    """cwd, exe, open files and mapped files of every process, bound unix sockets, mounts."""
+    """cwd, exe, open files and mapped files of every process, bound unix sockets, mounts. A process in
+    another mount namespace (a container) names paths as it sees them; they also count as host paths."""
     found, resolved = {}, {}  # many processes share the same files: resolve each path once per scan
     try:
         pids = [p for p in os.listdir('/proc') if p.isdigit() and int(p) != os.getpid()]
+        own = os.stat('/proc/self/ns/mnt').st_ino
+        host = mount_table(Path('/proc/self/mountinfo').read_text())
     except OSError as exc:
         raise Abort(f'/proc unreadable: {exc}') from exc
+    views = {}
 
-    def add(value, pid):
+    def add(value, why):
+        if value not in resolved:
+            resolved[value] = canonical(value)
+        found.setdefault(resolved[value], why)
+
+    def note(value, pid, view):
         if value.startswith('/'):
             value = value.removesuffix(' (deleted)')
-            if value not in resolved:
-                resolved[value] = canonical(value)
-            found.setdefault(resolved[value], f'process {pid}')
+            add(value, f'process {pid}')
+            mapped = translate(view, value) if view else None
+            if mapped:
+                add(mapped, f'process {pid} (container)')
     for pid in pids:
         base = f'/proc/{pid}'
         try:
+            namespace = os.stat(f'{base}/ns/mnt').st_ino
+            if namespace != own and namespace not in views:
+                views[namespace] = host_view(host, mount_table(Path(f'{base}/mountinfo').read_text()))
+                for _, path in views[namespace]:
+                    add(path, f'process {pid} (container mount)')
+            view = views.get(namespace)
             for name in ('cwd', 'exe'):
                 with contextlib.suppress(FileNotFoundError):
-                    add(os.readlink(f'{base}/{name}'), pid)
+                    note(os.readlink(f'{base}/{name}'), pid, view)
             for fd in os.listdir(f'{base}/fd'):
                 with contextlib.suppress(FileNotFoundError):
-                    add(os.readlink(f'{base}/fd/{fd}'), pid)
+                    note(os.readlink(f'{base}/fd/{fd}'), pid, view)
             for line in Path(f'{base}/maps').read_text().splitlines():
                 parts = line.split(None, 5)
                 if len(parts) == 6:
-                    add(parts[5], pid)
+                    note(parts[5], pid, view)
         except (FileNotFoundError, ProcessLookupError):
             continue  # the process exited during the scan
         except OSError as exc:
             raise Abort(f'/proc scan failed at {base}: {exc}') from exc
     try:
         sockets = Path('/proc/net/unix').read_text().splitlines()[1:]
-        mounts = Path('/proc/self/mountinfo').read_text().splitlines()
     except OSError as exc:
         raise Abort(f'/proc scan failed: {exc}') from exc
     for line in sockets:
         parts = line.split()
         if len(parts) == 8:
-            add(parts[7], 'socket')
-    for line in mounts:
-        point = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), line.split()[4])
+            note(parts[7], 'socket', None)
+    for _, _, point in host:
         if point != '/':
-            found.setdefault(canonical(point), 'mount point')
+            add(point, 'mount point')
     return Paths(found, found)
 
 
 # --- in use: recent change ------------------------------------------------
 
-def walk(path, extra=(), skip=(), quiet=None):
-    """Latest mtime and allocated bytes. Paths in `quiet` count as bytes, not as activity; by default
-    that is Git object storage (fetching objects for the merge check must not make a tree look used)."""
+def walk(path, extra=(), skip=()):
+    """Latest mtime and allocated bytes. Git object stores (.git/objects, and a submodule's under
+    .git/modules) count as bytes, not as activity: fetching or hashing for the merge check writes or
+    freshens objects there, also through hard links shared with local clones."""
     info = os.lstat(path)
     if not os.path.isdir(path) or os.path.islink(path):
         return info.st_mtime, info.st_blocks * 512
     latest, size, seen = info.st_mtime, info.st_blocks * 512, set()
-    quiet_paths = {os.path.join(path, '.git', 'objects')} if quiet is None else set(quiet)
+    git_dir = os.path.join(path, '.git')
     for root in extra:  # a linked tree's gitdir counts itself, like the tree root does
-        if root not in quiet_paths:
-            with contextlib.suppress(OSError):
-                latest = max(latest, os.lstat(root).st_mtime)
-    stack = [(path, False), *((e, e in quiet_paths) for e in extra)]
+        with contextlib.suppress(OSError):
+            latest = max(latest, os.lstat(root).st_mtime)
+    stack = [(path, False), *((e, False) for e in extra)]
     while stack:
         current, muted = stack.pop()
         try:
@@ -255,7 +314,7 @@ def walk(path, extra=(), skip=(), quiet=None):
             if (info.st_dev, info.st_ino) not in seen:
                 seen.add((info.st_dev, info.st_ino))
                 size += info.st_blocks * 512
-            hidden = muted or entry.path in quiet_paths
+            hidden = muted or (entry.name == 'objects' and inside(current, git_dir))
             if not hidden:
                 latest = max(latest, info.st_mtime)
             if entry.is_dir(follow_symlinks=False) and entry.path not in skip:
@@ -263,15 +322,15 @@ def walk(path, extra=(), skip=(), quiet=None):
     return latest, size
 
 
-def activity(path, kind, trees=(), files_only=False):
+def activity(path, kind, trees=()):
     """walk() plus a linked tree's own gitdir (index, HEAD, reflog); nested trees are their own items.
-    files_only ignores Git metadata, for the recheck after this round's own commit and push wrote it."""
+    The sweep itself writes only Git objects into a tree (fetch, archive commits; pushes go to URLs,
+    so no tracking refs), which keeps the same check valid right before deleting."""
     extra = []
     if kind == 'linked':
         probe = git(path, 'rev-parse', '--absolute-git-dir', check=False)
         extra = [probe.stdout.strip()] if probe.returncode == 0 else []
-    quiet = [os.path.join(path, '.git'), *extra] if files_only else None
-    return walk(path, extra, {t for t in trees if t != path and inside(t, path)}, quiet)
+    return walk(path, extra, {t for t in trees if t != path and inside(t, path)})
 
 
 # --- discovery ------------------------------------------------------------
@@ -305,8 +364,10 @@ def discover():
                 gitdir = ''
             gitdir = os.path.normpath(os.path.join(tree, gitdir)) if gitdir else ''
             if '/modules/' in gitdir:
-                continue  # a submodule checkout belongs to its parent tree
-            if '/worktrees/' not in gitdir:
+                # A submodule checkout: its own repository inside the parent, which an archive of the parent
+                # records only as a commit id. Listed so the parent counts as containing another Git tree.
+                kind = 'submodule'
+            elif '/worktrees/' not in gitdir:
                 kind = 'clone'
         trees[canonical(tree)] = kind
     return trees
@@ -319,8 +380,6 @@ def tmp_items(trees):
     for root in TMP_ROOTS:
         with contextlib.suppress(FileNotFoundError):
             for entry in os.scandir(root):
-                if TMP_SYSTEM.fullmatch(entry.name):
-                    continue
                 path = canonical(entry.path) if not entry.is_symlink() else entry.path
                 if trees.holder(path):
                     continue  # holds Git trees, which follow the Git rules
@@ -354,12 +413,19 @@ def gitleaks(*args, timeout=3600):
                      cwd='/', check=False, timeout=timeout)
         if result.returncode or result.stderr.strip():
             raise subprocess.SubprocessError('gitleaks failed: ' + ' '.join(result.stderr.split())[:200])
-        return json.loads(Path(report).read_text() or '[]')
+        try:
+            findings = json.loads(Path(report).read_text())
+        except (OSError, ValueError) as exc:
+            raise subprocess.SubprocessError(f'gitleaks wrote no readable report: {exc}') from exc
+        if not isinstance(findings, list) or not all(isinstance(f, dict) and isinstance(f.get('File'), str)
+                                                     for f in findings):
+            raise subprocess.SubprocessError('gitleaks report is not a list of findings')
+        return findings
 
 
 def scan_secrets(path, state):
     """Set state['secrets']: files gitleaks reports whose content is not in Git history (new, modified
-    or ignored), *.example templates aside. They do not count as changes: they are saved apart."""
+    or ignored), *.example templates aside. They are saved apart and kept out of the archive branch."""
     fresh = {rel for code, rel in state['changes'] if 'D' not in code}
     found = set()
     for finding in gitleaks('--no-git', '--source', path):
@@ -370,7 +436,43 @@ def scan_secrets(path, state):
         if rel in fresh or any(rel == e or rel.startswith(e + '/') for e in state['ignored']):
             found.add(rel)
     state['secrets'] = sorted(found)
-    state['changed'] = [rel for _, rel in state['changes'] if rel not in found]
+
+
+EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+
+
+def scratch_tree(path, state, base, add=False):
+    """Tree built in a scratch index from tree `base`, secrets taken out (back to HEAD's version, or left
+    out). With add, the working tree goes in too: tracked and untracked, not ignored, every file hashed
+    afresh (the scratch index has no cached stat data, so a write that kept the old mtime still shows)."""
+    with tempfile.TemporaryDirectory(prefix='devcloud-sweep-') as scratch:
+        env = dict(ARCHIVE_ENV, GIT_INDEX_FILE=os.path.join(scratch, 'index'))
+        git(path, 'read-tree', base, env=env)
+        if add:
+            git(path, 'add', '-A', env=env)
+        secrets = state['secrets'] if add else [rel for rel in state['secrets'] if staged_secret(path, state, rel)]
+        if secrets:
+            git(path, 'rm', '--cached', '-q', '--ignore-unmatch', '--pathspec-from-file=-', '--pathspec-file-nul',
+                env=env, input='\0'.join(secrets) + '\0')
+            tracked = [rel for rel in secrets if state['head'] and
+                       git(path, 'cat-file', '-e', f'{state["head"]}:{rel}', check=False).returncode == 0]
+            if tracked:
+                git(path, 'reset', '-q', state['head'], '--pathspec-from-file=-', '--pathspec-file-nul',
+                    env=env, input='\0'.join(tracked) + '\0')
+        return git(path, 'write-tree', env=env).stdout.strip()
+
+
+def staged_secret(path, state, rel):
+    """True when the index holds the secret itself (what `git add` makes of the file), not another version."""
+    staged = git(path, 'rev-parse', '-q', '--verify', f'{state["index"]}:{rel}', check=False).stdout.strip()
+    return bool(staged) and staged == git(path, 'hash-object', '--', rel).stdout.strip()
+
+
+def contents(path, state):
+    """Set the trees that must hold everything a tree has (secrets aside): 'staged' is the index (a staged
+    secret taken out; another staged version of a secret file stays), 'work' the working tree."""
+    state['staged'] = scratch_tree(path, state, state['index'])
+    state['work'] = scratch_tree(path, state, state['index'], add=True)
 
 
 def index_tree(path, gitdir):
@@ -411,23 +513,28 @@ def git_state(path):
     clone = gitdir == common
     # A clone's local branches and stashes are its own; a linked tree's live on in its main repository.
     stashes = git(path, 'stash', 'list', '--format=%H').stdout.split() if clone else []
-    branches = git(path, 'for-each-ref', '--format=%(objectname)', 'refs/heads').stdout.split() if clone else []
+    refs = git(path, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').stdout.splitlines() if clone else []
     origin = git(path, 'remote', 'get-url', 'origin', check=False)
     listing = git(path, 'worktree', 'list', '--porcelain').stdout.split('\n\n')
     # Other worktrees registered on a clone and still present (prunable ones are gone already).
     linked = sum(1 for entry in listing[1:] if entry.strip() and '\nprunable' not in entry) if clone else 0
     main = listing[0].split('\n', 1)[0].removeprefix('worktree ') if listing and listing[0].startswith('worktree ') else None
-    return {'gitdir': gitdir, 'common': common, 'head': head, 'stashes': stashes, 'linked': linked,
-            'changes': changes, 'ignored': ignored, 'changed': [rel for _, rel in changes], 'secrets': [],
-            'index': index_tree(path, gitdir), 'main': canonical(main) if main else None, 'branches': branches,
+    head_tree = git(path, 'rev-parse', head + '^{tree}').stdout.strip() if head else EMPTY_TREE
+    return {'gitdir': gitdir, 'common': common, 'head': head, 'head_tree': head_tree, 'stashes': stashes,
+            'linked': linked, 'changes': changes, 'ignored': ignored, 'secrets': [], 'refs': sorted(refs),
+            'branches': sorted({line.rsplit(' ', 1)[1] for line in refs}),
+            'index': index_tree(path, gitdir), 'main': canonical(main) if main else None,
             'registered': None if clone else registration(path, gitdir, common),
             'origin': origin.stdout.strip() if origin.returncode == 0 else None}
 
 
-def fingerprint(state):
-    """What must not change between saving a tree and deleting it."""
-    return (state['head'], tuple(sorted(state['branches'])), tuple(state['stashes']), state['index'],
-            tuple(state['changes']))
+def fingerprint(path, state):
+    """Everything that must not change between saving a tree and deleting it: where its Git data lives,
+    HEAD, branches, stashes, index, the content of the working tree and of each secret file."""
+    secrets = tuple((rel, hashlib.sha256(Path(path, rel).read_bytes()).hexdigest()) for rel in state['secrets'])
+    return tuple(json.dumps(state.get(key), sort_keys=True) for key in
+                 ('gitdir', 'common', 'registered', 'origin', 'head', 'refs', 'stashes', 'index', 'staged',
+                  'work', 'ignored')) + secrets
 
 
 def root_commits(path):
@@ -493,17 +600,17 @@ class Destinations:
         candidates = []
         if state['origin']:
             local = state['origin'].removeprefix('file://')
-            if local.startswith('/') and os.path.isdir(local):
-                owner = main_of(local)  # cloned from a repository on this host: its main workspace
+            # A path, absolute or relative to the tree (not scheme:// and not scp-style host:path).
+            if not re.match(r'^[a-z][a-z0-9+.-]*://|^[^/]+:', local) and os.path.isdir(os.path.join(path, local)):
+                owner = main_of(os.path.normpath(os.path.join(path, local)))  # cloned on this host: its main workspace
                 candidates = [owner] if owner in self.mains else []
             if not candidates:
                 candidates = self.origins.get(normal_url(state['origin']), [])
         if not candidates:
             if self.roots is None:
                 self.roots = {main: root_commits(main) for main in self.mains}
-            mine = root_commits(path)
-            candidates = [main for main, roots in self.roots.items() if mine & roots]
-        candidates = [c for c in candidates if not inside(c, path) and not inside(path, c)]
+            mine = root_commits(path)  # the same first commit(s): equal sets, so a merged-in history is no match
+            candidates = [main for main, roots in self.roots.items() if mine and mine == roots]
         return self.rank(candidates)[0] if candidates else None
 
 
@@ -526,31 +633,33 @@ def origin_default(path):
 
 
 def merged(path, state):
-    """Clean (secrets aside), and every local tip is in origin's default branch, checked live:
-    an ancestor of it, or patch-equivalent to it without merge commits of its own."""
-    if state['changed'] or state['stashes']:
+    """Nothing beyond HEAD (index and working tree equal HEAD, secrets aside; no stash), and every local
+    tip is in origin's default branch, checked live. Sets state['remote_default'] whenever origin answers:
+    it bounds the scan of what an archive push would upload."""
+    contents(path, state)
+    state['remote_default'], unreachable = None, False
+    if state['origin']:
+        try:
+            default = origin_default(path)
+            if default and not git(path, 'cat-file', '-e', default + '^{commit}', check=False).returncode:
+                state['remote_default'] = default
+        except subprocess.SubprocessError:
+            unreachable = True
+    if state['stashes'] or state['staged'] != state['head_tree'] or state['work'] != state['head_tree']:
         return False, 'uncommitted changes'
     tips = sorted(set(state['branches']) | ({state['head']} if state['head'] else set()))
     if not tips:
         return True, 'no commits and no changes'
     if not state['origin']:
         return False, 'no origin'
-    try:
-        default = origin_default(path)
-    except subprocess.SubprocessError:
+    if unreachable:
         return False, 'origin unreachable'
-    if not default or git(path, 'cat-file', '-e', default + '^{commit}', check=False).returncode:
+    default = state['remote_default']
+    if not default:
         return False, 'origin default branch unknown'
-    state['remote_default'] = default
-    pending = [tip for tip in tips if git(path, 'merge-base', '--is-ancestor', tip, default, check=False).returncode]
-    if not pending:
-        return True, 'in origin default branch'
-    for tip in pending:
-        if git(path, 'rev-list', '--merges', '--max-count=1', tip, '--not', default).stdout.strip():
-            return False, 'merge commits not in origin default branch'
-        if any(line.startswith('+') for line in git(path, 'cherry', default, tip).stdout.splitlines()):
-            return False, 'local commits not in origin default branch'
-    return True, 'patch-equivalent to origin default branch'
+    if any(git(path, 'merge-base', '--is-ancestor', tip, default, check=False).returncode for tip in tips):
+        return False, 'commits not in origin default branch'
+    return True, 'in origin default branch'
 
 
 def decide(row, state, destinations):
@@ -568,6 +677,8 @@ def decide(row, state, destinations):
         if main is None:
             return 'report', 'no main workspace found (same origin or shared root commit)'
     row['main'] = main
+    if state['index'] is None:
+        return 'keep', 'unreadable: the index cannot be saved (unresolved conflicts?)'
     scan_secrets(row['path'], state)
     if state['secrets']:
         row['secrets'] = len(state['secrets'])
@@ -582,6 +693,8 @@ def plan(trees, evidence, processes, now):
     for done, (path, kind) in enumerate(sorted(trees.items(), key=lambda pair: (pair[1] != 'linked', -pair[0].count('/')))):
         if done and done % 200 == 0:
             print(f'devcloud-sweep: planned {done}/{len(trees)} Git trees', file=sys.stderr, flush=True)
+        if kind == 'submodule':
+            continue  # not judged alone: its parent keeps it ("contains another Git tree")
         row = {'path': path, 'kind': kind}
         try:
             latest, row['bytes'] = activity(path, kind, trees)  # before any Git command runs here
@@ -611,8 +724,8 @@ def in_use(path, evidence, processes, latest, now):
 
 
 def recheck(row, trees, evidence):
-    """in_use() again right now, with a fresh process scan; Git metadata this round wrote is not activity."""
-    latest, _ = activity(row['path'], row['kind'], trees, files_only=True)
+    """in_use() again right now: the same 14-day check as planning, with a fresh process scan."""
+    latest, _ = activity(row['path'], row['kind'], trees)
     return in_use(row['path'], evidence, process_paths(), latest, time.time())
 
 
@@ -620,9 +733,11 @@ def tmp_report(items):
     """Every non-Git tmp entry with its size, largest first; listed for the owner, never deleted."""
     rows = []
     for path in items:
-        with contextlib.suppress(OSError):
+        try:
             latest, size = walk(path)
             rows.append({'path': path, 'bytes': size, 'modified': time.strftime('%Y-%m-%d', time.localtime(latest))})
+        except OSError as exc:  # listed all the same, unmeasured
+            rows.append({'path': path, 'bytes': 0, 'modified': None, 'error': str(exc)[:200]})
     rows.sort(key=lambda r: -r['bytes'])
     return {'items': len(rows), 'bytes': sum(r['bytes'] for r in rows), 'top': rows[:TOP], 'list': rows}
 
@@ -631,9 +746,10 @@ def tmp_report(items):
 
 def save_secrets(row, state, day):
     """Copy secret files to <main>/.local/devcloud-secrets/<day>/<dir>/ (0600), verify, return the dir.
+    <dir> is the tree's directory name as it is; a second tree of that name on the same day gets a suffix.
     A .gitignore of `*` keeps the whole secrets directory out of the main workspace's Git."""
     root = os.path.join(row['main'], SECRETS_DIR)
-    target = os.path.join(root, day, re.sub(r'[^A-Za-z0-9._-]+', '-', os.path.basename(row['path'])) or 'tree')
+    target = os.path.join(root, day, os.path.basename(row['path']))
     if os.path.exists(target):
         target += '-' + hashlib.sha256(row['path'].encode()).hexdigest()[:8]
     os.makedirs(root, mode=0o700, exist_ok=True)
@@ -651,55 +767,36 @@ def save_secrets(row, state, day):
     return target
 
 
+def secrets_saved(row, state):
+    """Each secret file still has the bytes of its copy."""
+    return all(Path(row['path'], rel).read_bytes() == Path(row['secrets_saved'], rel).read_bytes()
+               for rel in state['secrets'])
+
+
 ARCHIVE_ENV = dict(GIT_AUTHOR_NAME='devcloud-sweep', GIT_AUTHOR_EMAIL='devcloud-sweep@localhost',
                    GIT_COMMITTER_NAME='devcloud-sweep', GIT_COMMITTER_EMAIL='devcloud-sweep@localhost',
                    GIT_AUTHOR_DATE='@0 +0000', GIT_COMMITTER_DATE='@0 +0000', GIT_LITERAL_PATHSPECS='1')
 
 
-def drop_secrets(path, state, env):
-    """Take secrets out of the index named by env: tracked ones go back to HEAD, new ones are left out."""
-    if not state['secrets']:
-        return
-    git(path, 'rm', '--cached', '-q', '--ignore-unmatch', '--pathspec-from-file=-', '--pathspec-file-nul',
-        env=env, input='\0'.join(state['secrets']) + '\0')
-    tracked = [rel for rel in state['secrets'] if state['head'] and
-               git(path, 'cat-file', '-e', f'{state["head"]}:{rel}', check=False).returncode == 0]
-    if tracked:
-        git(path, 'reset', '-q', state['head'], '--pathspec-from-file=-', '--pathspec-file-nul',
-            env=env, input='\0'.join(tracked) + '\0')
-
-
 def archive_commit(path, state):
-    """A commit of the working tree (tracked and untracked, not ignored, no secrets). Its parents keep HEAD,
-    the staged index when it differs from HEAD, and a clone's other branches and stashes. Repeatable."""
-    if state['index'] is None:
-        raise Keep('the index cannot be saved (unresolved conflicts?)')
+    """A commit whose tree is the working tree (state['work']). Its parents keep HEAD, the index when it
+    differs from HEAD (state['staged']), and a clone's other branches and stashes. Repeatable."""
     head = state['head']
-    head_tree = git(path, 'rev-parse', head + '^{tree}').stdout.strip() if head else \
-        git(path, 'mktree', input='').stdout.strip()
-    with tempfile.TemporaryDirectory(prefix='devcloud-sweep-') as scratch:
-        env = dict(ARCHIVE_ENV, GIT_INDEX_FILE=os.path.join(scratch, 'index'))
-        if os.path.exists(os.path.join(state['gitdir'], 'index')):
-            shutil.copyfile(os.path.join(state['gitdir'], 'index'), env['GIT_INDEX_FILE'])
-        drop_secrets(path, state, env)
-        staged = git(path, 'write-tree', env=env).stdout.strip()
-        git(path, 'add', '-A', env=env)
-        drop_secrets(path, state, env)
-        tree = git(path, 'write-tree', env=env).stdout.strip()
     parents = [head] if head else []
-    if staged != head_tree:
-        parents.append(git(path, 'commit-tree', staged, *(('-p', head) if head else ()),
+    if state['staged'] != state['head_tree']:
+        parents.append(git(path, 'commit-tree', state['staged'], *(('-p', head) if head else ()),
                            '-m', 'devcloud-sweep index of ' + path, env=ARCHIVE_ENV).stdout.strip())
-    parents += sorted(set(state['branches']) - {head}) + state['stashes']
-    if head and tree == head_tree and parents == [head]:
+    parents += [sha for sha in state['branches'] if sha != head] + state['stashes']
+    if head and state['work'] == state['head_tree'] and parents == [head]:
         return head
-    return git(path, 'commit-tree', tree, *(arg for sha in parents for arg in ('-p', sha)),
+    return git(path, 'commit-tree', state['work'], *(arg for sha in parents for arg in ('-p', sha)),
                '-m', 'devcloud-sweep archive of ' + path, env=ARCHIVE_ENV).stdout.strip()
 
 
 def upload_findings(path, sha, base):
     """gitleaks findings in the commits pushing sha would upload: everything not in base (origin's
-    default branch). -m makes gitleaks read merge commits (stashes, the archive commit) too."""
+    default branch; all history when origin did not answer). -m makes gitleaks read merge commits
+    (stashes, the archive commit) too."""
     return gitleaks('--source', path, '--log-opts', f'-m {sha}' + (f' --not {base}' if base else ''))
 
 
@@ -722,26 +819,24 @@ def remote_refs(path, url, pattern):
 
 
 def push_archive(path, sha, day):
-    """Push sha to origin as devcloud-archive/<day>/<dir>; return the branch once every push URL reads it back."""
+    """Push sha as devcloud-archive/<day>/<dir> to every push URL of origin and read it back from each.
+    Pushing to the URLs (not to the remote name) leaves the tree's own refs untouched. Returns
+    (branch, urls)."""
     urls = git(path, 'remote', 'get-url', '--push', '--all', 'origin').stdout.split()
     if not urls:
         raise subprocess.SubprocessError('origin has no push URL')
     name, done = branch_name(path, day, remote_refs(path, urls[0], 'refs/heads/devcloud-archive/*'), sha)
-    if not done:
-        git(path, 'push', '--no-verify', '-q', 'origin', f'{sha}:{name}', timeout=900)
     for url in urls:
+        if not done:
+            git(path, 'push', '--no-verify', '-q', url, f'{sha}:{name}', timeout=900)
         if remote_refs(path, url, name).get(name) != sha:
             raise Keep('pushed archive branch does not read back the same SHA')
-    return name
+    return name, urls
 
 
 def local_archive(row, state, sha, day):
-    """Store sha as devcloud-archive/<day>/<dir> in the main workspace; return the branch once read back."""
-    main = row['main']
-    if row['kind'] == 'linked':
-        target = state['common']  # the commit is already in the shared object store
-    else:
-        target = main
+    """Store sha as devcloud-archive/<day>/<dir> in the main workspace; return (branch, where) once read back."""
+    target = state['common'] if row['kind'] == 'linked' else row['main']  # a linked tree's objects are there already
     listing = git(target, 'for-each-ref', '--format=%(refname)\t%(objectname)', 'refs/heads/devcloud-archive').stdout
     existing = dict(line.split('\t') for line in listing.splitlines())
     name, done = branch_name(row['path'], day, existing, sha)
@@ -749,26 +844,34 @@ def local_archive(row, state, sha, day):
         if row['kind'] == 'linked':
             git(target, 'update-ref', name, sha, '')
         else:
-            git(row['path'], 'push', '--no-verify', '-q', main, f'{sha}:{name}', timeout=900)
+            git(row['path'], 'push', '--no-verify', '-q', target, f'{sha}:{name}', timeout=900)
     if git(target, 'rev-parse', '-q', '--verify', name + '^{commit}', check=False).stdout.strip() != sha:
         raise Keep('local archive branch does not read back the same SHA')
-    return name
+    return name, target
+
+
+class Report(Keep):
+    """Kept, and on the owner's list."""
 
 
 def remove(row, trees, saved, evidence):
-    """Delete a saved tree once it is still unused right now and unchanged since it was saved."""
+    """Delete a saved tree once it is unchanged since it was saved and still unused right now."""
     path = row['path']
-    reason = recheck(row, trees, evidence)
-    if reason:
-        raise Keep('in use: ' + reason)
     state = git_state(path)
     if state is None:
         raise Keep('Git cannot read this tree any more')
-    if fingerprint(state) != fingerprint(saved):
+    if row['kind'] == 'linked' and not state['registered']:
+        raise Report('worktree registration names another directory')
+    if state['index'] is None:
         raise Keep('changed after it was saved')
+    state['secrets'] = saved['secrets']
+    contents(path, state)
+    if fingerprint(path, state) != saved['print'] or (saved['secrets'] and not secrets_saved(row, saved)):
+        raise Keep('changed after it was saved')
+    reason = recheck(row, trees, evidence)  # last, right before deleting
+    if reason:
+        raise Keep('in use: ' + reason)
     if row['kind'] == 'linked':
-        if not state['registered']:
-            raise Keep('worktree registration names another directory')
         # Everything is saved by now, so --force only overrides "contains changes"; a locked tree stays.
         result = git(state['common'], 'worktree', 'remove', '--force', state['registered'], check=False)
         if result.returncode:
@@ -783,10 +886,11 @@ def remove(row, trees, saved, evidence):
 
 
 def execute(rows, trees, day, log):
+    """Save and delete each planned tree. A /proc failure stops the round where it is (Abort): what was
+    done before stays done and is in the report; nothing after it is touched."""
     evidence = thread_evidence(time.time())  # read again: planning takes a while
-    for row in rows:
-        if row['action'] not in ('delete', 'archive'):
-            continue
+    pending = [row for row in rows if row['action'] in ('delete', 'archive')]
+    for done, row in enumerate(pending):
         try:
             reason = recheck(row, trees, evidence)
             if reason:
@@ -795,11 +899,14 @@ def execute(rows, trees, day, log):
             if state is None:
                 raise Keep('Git cannot read this tree any more')
             if row['kind'] == 'linked' and not state['registered']:
-                raise Keep('worktree registration names another directory')
+                raise Report('worktree registration names another directory')
+            if state['index'] is None:
+                raise Keep('the index cannot be saved (unresolved conflicts?)')
             scan_secrets(row['path'], state)
             ok, why = merged(row['path'], state)
             if (row['action'] == 'delete') != ok:
                 raise Keep('state changed after plan: ' + why)
+            state['print'] = fingerprint(row['path'], state)  # what is saved below; checked again before deleting
             if state['secrets']:
                 row['secrets_saved'] = save_secrets(row, state, day)
             if row['action'] == 'archive':
@@ -807,22 +914,29 @@ def execute(rows, trees, day, log):
                 try:
                     if not state['origin']:
                         raise subprocess.SubprocessError('no origin')
-                    if upload_findings(row['path'], row['sha'], state.get('remote_default')):
+                    if upload_findings(row['path'], row['sha'], state['remote_default']):
                         raise Keep('gitleaks found secrets in the commits to upload')
-                    row['branch'] = push_archive(row['path'], row['sha'], day)
-                    row['stored'] = 'origin ' + redact(state['origin'])
+                    row['branch'], urls = push_archive(row['path'], row['sha'], day)
+                    row['stored'] = 'origin ' + ' '.join(redact(url) for url in urls)
                 except (subprocess.SubprocessError, Keep) as exc:
                     row['push_error'] = redact(' '.join((getattr(exc, 'stderr', '') or str(exc)).split()))[:300]
-                    row['branch'] = local_archive(row, state, row['sha'], day)
-                    row['stored'] = 'local ' + (state['common'] if row['kind'] == 'linked' else row['main'])
+                    row['branch'], where = local_archive(row, state, row['sha'], day)
+                    row['stored'] = 'local ' + where
             remove(row, trees, state, evidence)
             row['result'] = 'removed'
+        except Abort:
+            for rest in pending[done:]:
+                rest['result'] = 'not run'
+            raise
+        except Report as exc:
+            row.update(action='report', result='kept', reason=str(exc))
         except Keep as exc:
             row.update(result='kept', reason=str(exc))
         except (OSError, subprocess.SubprocessError) as exc:
             row.update(result='kept', reason=redact(f'failed: {exc}'))
-        with log.open('a') as stream:
-            stream.write(json.dumps(row) + '\n')
+        finally:
+            with log.open('a') as stream:
+                stream.write(json.dumps(row) + '\n')
 
 
 # --- report -----------------------------------------------------------------
@@ -853,10 +967,17 @@ def destination(url):
 
 
 def destinations(rows):
+    """Where archives go: planned (preview), or where each one was stored (execute)."""
     out = {}
     for row in rows:
-        if row['action'] == 'archive':
-            target = destination(row['origin']) if row.get('origin') else 'local branch in ' + row['main']
+        if row['action'] == 'archive' and row.get('result') in (None, 'removed'):
+            stored = row.get('stored', '')
+            if stored.startswith('local '):
+                target = 'local branch in ' + stored[6:]
+            elif stored:
+                target = ', '.join(destination(url) for url in stored[7:].split())
+            else:
+                target = destination(row['origin']) if row.get('origin') else 'local branch in ' + row['main']
             bucket = out.setdefault(target, {'items': 0, 'bytes': 0})
             bucket['items'] += 1
             bucket['bytes'] += row.get('bytes') or 0
@@ -885,6 +1006,7 @@ def main(argv=None):
     state_dir = Path(args.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
     report = {'mode': 'execute' if args.execute else 'preview', 'started': stamp, 'available_before': available()}
+    rows = []
     try:
         clock = time.monotonic()
         timings = report['seconds'] = {}
@@ -911,7 +1033,7 @@ def main(argv=None):
             lap('execute')
         report.update(complete=True, items=rows)
     except Abort as exc:
-        report.update(complete=False, error=str(exc), items=[])
+        report.update(complete=False, error=str(exc), items=rows)  # what an execute did before it stopped
     report['available_after'] = available()
     report['summary'] = summarize(report['items'])
     report['archive_destinations'] = destinations(report['items'])

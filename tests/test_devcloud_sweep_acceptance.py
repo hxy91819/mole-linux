@@ -124,7 +124,8 @@ def sandbox(tmp_path_factory):
         return target
 
     for name in ('thread-bound', 'thread-idle', 'busy', 'recent', 'merged-clean', 'merged-reachable',
-                 'merged-cherry', 'unmerged', 'secret', 'secret-ignored', 'staged-only', 'stash-secret'):
+                 'merged-cherry', 'unmerged', 'secret', 'secret-ignored', 'staged-only', 'stash-secret',
+                 'with-submodule'):
         t[name] = clone(name)
     # A clone whose origin has vanished; its tracking refs still hold HEAD.
     gone = root / 'gone.git'
@@ -175,6 +176,10 @@ def sandbox(tmp_path_factory):
     wip = git(t['stash-secret'], 'commit-tree', tree, '-p', 'HEAD', '-p', index, '-m', 'WIP on main')
     git(t['stash-secret'], 'update-ref', '--create-reflog', '-m', 'WIP on main', 'refs/stash', wip)
     (t['thread-idle'] / 'idle.txt').write_text('left by an idle thread\n')
+    # A checked-out submodule with its own unsaved work (source-audit): the parent is kept whole.
+    git(t['with-submodule'], 'submodule', 'add', '-q', str(remote), 'core')
+    git(t['with-submodule'], 'commit', '-qm', 'add core')
+    (t['with-submodule'] / 'core' / 'wip.txt').write_text('only in the submodule\n')
     # Linked worktrees of the main workspace: a dirty one, a locked one, and an orphan.
     t['linked-dirty'] = work / 'linked-dirty'
     git(t['main'], 'worktree', 'add', '-q', '-b', 'side', str(t['linked-dirty']))
@@ -260,6 +265,7 @@ def test_round_completes_with_bb_as_one_source(sandbox):
     ('lonely', 'no main workspace found'),
     ('orphan', 'Git cannot read this tree'),
     ('foreign-registration', 'worktree registration names another directory'),
+    ('with-submodule', 'contains another Git tree'),
 ])
 def test_kept_items_stay_with_their_reason(sandbox, key, reason):
     r = row(sandbox, key)
@@ -275,7 +281,7 @@ def test_trees_without_a_main_workspace_are_listed_for_the_owner(sandbox):
 @pytest.mark.parametrize('key, reason', [
     ('merged-clean', 'merged: in origin default branch'),
     ('merged-reachable', 'merged: in origin default branch'),
-    ('merged-cherry', 'merged: patch-equivalent to origin default branch'),
+    ('merged-cherry', 'commits not in origin default branch'),  # a rebased copy is not the default branch's commit
     ('thread-idle', 'uncommitted changes'),
     ('running-thread', 'merged: in origin default branch'),
     ('stale-origin', 'origin unreachable'),
@@ -346,7 +352,7 @@ def test_secrets_are_moved_before_deletion(sandbox):
     assert 'branch' not in row(sandbox, 'secret')  # merged: deleted without a branch
     # Its commit is only on another origin branch, not the default one: archived first.
     r = row(sandbox, 'secret-ignored')
-    assert r['reason'] == 'local commits not in origin default branch' and r['stored'].startswith('origin ')
+    assert r['reason'] == 'commits not in origin default branch' and r['stored'].startswith('origin ')
     assert 'conf' not in show(sandbox['remote'], r['sha'] + ':')
     assert git(sandbox['main'], 'status', '--porcelain', '--untracked-files=all') == ''  # .local stays out of Git
 
@@ -363,7 +369,7 @@ def test_dirty_linked_worktree_is_archived_then_removed_through_git(sandbox):
 def test_only_branches_this_round_created_exist(sandbox):
     remote = set(branches(sandbox['remote']))
     assert remote == {row(sandbox, k)['branch'] for k in ('unmerged', 'linked-dirty', 'thread-idle', 'staged-only',
-                                                         'secret-ignored')}
+                                                         'secret-ignored', 'merged-cherry')}
     local = set(branches(sandbox['main']))
     assert local == {row(sandbox, k)['branch'] for k in ('push-fails', 'no-origin', 'stale-origin', 'stash-secret')}
 

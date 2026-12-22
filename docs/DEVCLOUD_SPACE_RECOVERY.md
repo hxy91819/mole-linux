@@ -114,7 +114,7 @@ clone 与 linked worktree 由每天 06:30 的 `devcloud_sweep.py` 处理，规�
 [storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)。
 紧急时先跑预演（命令见 [DEVCLOUD_AUTOMATION.md](DEVCLOUD_AUTOMATION.md) 第 1 节），看报告的 `summary`；需要提前执行时用同一 launcher
 `devcloud_sweep_run.sh --execute`，不手工删 Git 树。归档过的树按报告 `archived[].stored` 和 `archived[].branch`
-找回分支（origin 或主工作区本地分支）；已合并删除的树从 origin 默认分支重新 clone。
+找回分支（origin 或主工作区本地分支）；已合并删除的树从 origin 默认分支重新 clone（没有提交也没有改动的空仓没有可找回的内容）。
 
 ## 5. Docker：优先 owner 缓存，精确对象删除
 
