@@ -525,6 +525,15 @@ def test_no_origin_with_a_main_workspace_is_archived_locally(m, tmp_path):
     assert decide(m, work, main)[0] == ('archive', 'no origin')
 
 
+def test_a_bundle_file_as_origin_counts_as_no_origin(m, tmp_path):
+    source, _ = repo(tmp_path / 'code', 'main')
+    bundle = tmp_path / 'snapshots.bundle'
+    git(source, 'bundle', 'create', '-q', str(bundle), '--all')
+    clone = tmp_path / 'replay'
+    git(tmp_path, 'clone', '-q', '-b', 'main', str(bundle), str(clone))
+    assert decide(m, clone, source)[0] == ('archive', 'no origin')
+
+
 def test_a_dirty_tree_still_learns_origin_s_default_branch_for_the_upload_scan(m, tmp_path):
     work, origin, _ = with_main(tmp_path)
     (work / 'a.txt').write_text('edit')
@@ -821,6 +830,15 @@ def test_push_reuses_a_branch_with_the_same_sha_and_avoids_name_clashes(m, tmp_p
     other = m.archive_commit(str(work), state_of(m, work))
     clash = m.push_archive(str(work), other, '20261221', m.push_urls(str(work)), [])
     assert clash.startswith(branch + '-') and git(origin, 'rev-parse', clash) == other
+
+
+@pytest.mark.parametrize('name', ['.publish.fdIK', 'a..b', 'topic.lock', 'dot.', '...'])
+def test_a_directory_name_git_takes_for_no_branch_is_still_archived(m, tmp_path, name):
+    work, origin = repo(tmp_path, name)
+    (work / 'a.txt').write_text('edited\n')
+    sha = m.archive_commit(str(work), state_of(m, work))
+    branch = m.push_archive(str(work), sha, '20261222', m.push_urls(str(work)), [])
+    assert git(origin, 'rev-parse', branch) == sha
 
 
 def test_push_reads_back_from_the_push_url(m, tmp_path):

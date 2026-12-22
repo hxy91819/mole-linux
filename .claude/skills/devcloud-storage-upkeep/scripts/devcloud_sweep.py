@@ -549,10 +549,11 @@ def local_origin(path, origin):
 
 
 def usable_origin(path):
-    """origin's URL; one in tmp is no place to keep anything, so it counts as none."""
+    """origin's URL; one in tmp, or a bundle file, is no place to keep anything, so it counts as none."""
     probe = git(path, 'remote', 'get-url', 'origin', check=False)
     origin = probe.stdout.strip() if probe.returncode == 0 else None
-    return None if origin and tmp_item(local_origin(path, origin) or '') else origin
+    local = local_origin(path, origin) if origin else None
+    return None if local and (tmp_item(local) or os.path.isfile(local)) else origin
 
 
 def git_state(path):
@@ -1043,7 +1044,9 @@ def branch_name(path, day, places, sha):
     same = sorted(ref for ref, values in taken.items() if values == {sha})
     if same:
         return same[0]
-    name = f'refs/heads/devcloud-archive/{day}/' + (re.sub(r'[^A-Za-z0-9._-]+', '-', os.path.basename(path)) or 'tree')
+    # Git takes no branch name that starts or ends with a dot, holds two in a row or ends with .lock.
+    base = re.sub(r'\.(?=\.|lock$|$)', '-', re.sub(r'[^A-Za-z0-9._-]+', '-', os.path.basename(path)).lstrip('.'))
+    name = f'refs/heads/devcloud-archive/{day}/' + (base or 'tree')
     if name in taken:
         name += '-' + hashlib.sha256(path.encode()).hexdigest()[:8]
         if name in taken:
