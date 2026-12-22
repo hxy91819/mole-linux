@@ -877,6 +877,24 @@ def test_a_partial_clone_whose_origin_lost_objects_goes_to_the_main_workspace(m,
     assert git(main, 'rev-parse', item['branch']) == item['sha']
 
 
+@pytest.mark.parametrize('origin, committer', [
+    ('git@git.example.com:team/app.git', 'Dev <dev@example.com>'),
+    ('git@github.com:owner/app.git', 'devcloud-sweep <devcloud-sweep@localhost>'),
+    (None, 'devcloud-sweep <devcloud-sweep@localhost>')])
+def test_only_a_non_github_remote_sees_the_owner_as_committer(m, tmp_path, origin, committer):
+    work, _ = repo(tmp_path)
+    git(work, 'config', 'user.name', 'Dev')
+    git(work, 'config', 'user.email', 'dev@example.com')
+    (work / 'a.txt').write_text('edited\n')
+    state = state_of(m, work)
+    if origin:
+        git(work, 'remote', 'set-url', 'origin', origin)
+        state['origin'] = origin
+    sha = m.archive_commit(str(work), state)
+    assert git(work, 'show', '-s', '--format=%cn <%ce>', sha) == committer
+    assert git(work, 'show', '-s', '--format=%an', sha) == 'devcloud-sweep'
+
+
 # --- archive branches -------------------------------------------------------
 
 def test_push_reuses_a_branch_with_the_same_sha_and_avoids_name_clashes(m, tmp_path):

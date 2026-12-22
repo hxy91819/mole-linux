@@ -1009,19 +1009,30 @@ ARCHIVE_ENV = dict(GIT_AUTHOR_NAME='devcloud-sweep', GIT_AUTHOR_EMAIL='devcloud-
                    GIT_AUTHOR_DATE='@0 +0000', GIT_COMMITTER_DATE='@0 +0000', GIT_LITERAL_PATHSPECS='1')
 
 
+def archive_env(path, state):
+    """The sweep's own name, except for a remote that is not GitHub: an internal server may refuse commits
+    whose committer is not the pushing account, so there it is the tree's Git identity. On GitHub that
+    identity could publish a work address."""
+    urls = [state['origin'], *push_urls(path)] if state['origin'] else []
+    who = [git(path, 'config', key, check=False).stdout.strip() for key in ('user.name', 'user.email')]
+    if not urls or not all(who) or any(github_repo(url) or local_origin(path, url) for url in urls):
+        return ARCHIVE_ENV
+    return dict(ARCHIVE_ENV, GIT_COMMITTER_NAME=who[0], GIT_COMMITTER_EMAIL=who[1])
+
+
 def archive_commit(path, state):
     """A commit whose tree is the working tree (state['work']). Its parents keep HEAD, the index when it
     differs from HEAD (state['staged']), and a clone's other branches and stashes. Repeatable."""
-    head = state['head']
+    head, env = state['head'], archive_env(path, state)
     parents = [head] if head else []
     if state['staged'] != state['head_tree']:
         parents.append(git(path, 'commit-tree', state['staged'], *(('-p', head) if head else ()),
-                           '-m', 'devcloud-sweep index of ' + path, env=ARCHIVE_ENV).stdout.strip())
+                           '-m', 'devcloud-sweep index of ' + path, env=env).stdout.strip())
     parents += [sha for sha in state['branches'] if sha != head] + state['stashes']
     if head and state['work'] == state['head_tree'] and parents == [head]:
         return head
     return git(path, 'commit-tree', state['work'], *(arg for sha in parents for arg in ('-p', sha)),
-               '-m', 'devcloud-sweep archive of ' + path, env=ARCHIVE_ENV).stdout.strip()
+               '-m', 'devcloud-sweep archive of ' + path, env=env).stdout.strip()
 
 
 def upload_findings(path, sha):
