@@ -167,7 +167,8 @@ BB 数据与自动化形态。它不覆盖 Mole 产品自身的清理逻辑，�
   `q /tmp 0700 root root -`（age 列为 `-`）。原来的按文件 3 天删除曾把闲置 worktree 里
   已跟踪的文件删掉（32 个 `/tmp` worktree 中 7 个受损），遇到孤立 FIFO 还会卡死，
   导致 tmpfiles 清理停过 4 天 20 小时。
-- `/data/system-tmp` 与 `/var/tmp` 里的 Git 仓库由每天 06:30 的 `devcloud_sweep.py` 处理，见 3.5；非 Git 的东西不自动删，只在每日报告里列出。
+- `/data/system-tmp` 与 `/var/tmp` 不存长期的东西：每天 06:30 的 `devcloud_sweep.py` 按顶层项删除 14 天没改动的，里面的 Git 仓库先归档；
+  不看进程，只留 `systemd-private-*`（owner 2026-12-22）。按整项判断，不会像逐文件清理那样弄坏还在改的 worktree。要长期保留的东西不要放 tmp。
 
 ### 3.3 Docker
 
@@ -226,7 +227,7 @@ Git 仓库（clone 与 linked worktree）由 `devcloud_sweep.py` 按 owner 2026-
 找不到主工作区的写进每日报告由 owner 决定；gitleaks 认出的密钥文件先复制到主工作区 `.local`；
 进了 origin 默认分支（实时核对）的删除；其余提交成 `devcloud-archive/` 分支推到 origin，
 推不上去、没有 origin 或要上传的提交里扫出密钥，就写进主工作区本地分支，然后删除。
-不是 Git 仓库的目录不删；tmp 里的非 Git 东西只计量、列进每日报告。方案原文与 owner 决策见
+submodule 从最里层开始同样处理，有一个存不下就整棵保留。tmp 之外不是 Git 仓库的目录不删；tmp 见 3.2。方案原文与 owner 决策见
 [Git 树清理 Spec](DEVCLOUD_GIT_SWEEP_SPEC.md)，规则全文见
 [storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)，
 任务与部署见 [DEVCLOUD_AUTOMATION](DEVCLOUD_AUTOMATION.md)。
@@ -343,7 +344,7 @@ Git 仓库（clone 与 linked worktree）由 `devcloud_sweep.py` 按 owner 2026-
 | 管道超时却报成功 | `timeout du` 接管道后，rc 是最后一个命令的 0 | 每段单独记 rc；不完整扫描不参与总量 | `$devcloud-storage-upkeep`「找增长源」；本文件 2.4 |
 | 深度盘点把大目录报成 0 | 错误/超时路径返回 0 哨兵；小写 `kB` 没被解析 | 0 先重测并标 unknown；不拿 0 与 `df` 对账 | `bin/devcloud.py`；本文件 2.4 |
 | `/tmp` 在一个会话里 0 项，另一个会话 12 万项 | `/tmp` 是 bind，且可能有会话私有 tmpfs；`findmnt -T` 只显示最上层 | 用 `/proc/self/mountinfo` 还原真实挂载，测 bind 源，`who-uses` 传物理路径 | `who-uses`；ledger 2026-09-14/15 |
-| `/tmp/.X11-unix` 被第一次执行删掉 | 已绑定 socket 在 `/proc/fd` 只暴露 inode，路径探针证明不了“无人用” | tmp 系统会话项不动；不靠“无路径引用”证明 socket 可删 | storage-rules「Git 树清理」；ledger 2026-09-01 |
+| `/tmp/.X11-unix` 被第一次执行删掉 | 已绑定 socket 在 `/proc/fd` 只暴露 inode，路径探针证明不了“无人用” | 当时改为不动；owner 2026-12-22 定为 tmp 一律按 14 天硬清，socket 不再例外 | storage-rules「Git 树清理」；ledger 2026-09-01 |
 | dangling 镜像漏数 7 个，删除前复查形同虚设 | `repo==<none>` 不是 dangling；`sha256:<hex>` 与裸 hex 比较永远不命中 | dangling 用 tag 判定；复查统一 ID 形式；查询失败 fail closed | `docker_leftovers.py`；ledger 2026-09-17 |
 | Docker 的 GB 与系统 GiB 对不上 | Docker 用十进制 GB，账本用 GiB；镜像/层还共享 | 分列 Docker 自报、对象实占、df 净变；不逐项相加 | storage-rules「Docker」；`docker_leftovers.py` |
 | 镜像年龄差 8 小时被误判到期 | 把 UTC `Z` 当本地时间解析 | 带时区解析；门限按绝对时间算，不按日期字符串 | `docker_leftovers.py`；ledger 2026-09-20 |

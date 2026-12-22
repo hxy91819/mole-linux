@@ -189,7 +189,7 @@ git -C "${reviewed_test_repo:?}" fsck --connectivity-only --no-dangling
 
 ## 8. 通用 tmp 清理
 
-`/data/system-tmp` 与 `/var/tmp` 里的 Git 仓库由每天 06:30 的 Git 树清理处理；非 Git 的东西只计量、不自动删（owner 2026-12-22），每日报告列出，由 owner 决定。规则见
+`/data/system-tmp` 与 `/var/tmp` 由每天 06:30 的 Git 树清理处理：14 天没改动的顶层项直接删，里面的 Git 仓库先归档（owner 2026-12-22）。规则见
 [storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)；
 预演命令见 [DEVCLOUD_AUTOMATION.md](DEVCLOUD_AUTOMATION.md) 第 1 节。
 

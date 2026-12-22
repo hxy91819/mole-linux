@@ -190,15 +190,15 @@ BB 的 succeeded 只表示已启动。密钥认定用 PATH 上的 `gitleaks`（�
 报告写 `~/.local/state/devcloud-storage-upkeep/devcloud-sweep-<UTC>.json`：`mode`、`complete`、`error`、
 `bb`（线程证据状态：complete/partial/unavailable，只作辅助）、`summary`（按结果、动作和原因分桶的数量与字节）、
 `archive_destinations`（未合并树的去向：预演按计划，执行按实际存放位置，存下后又保留的树也算；origin 主机/仓库，或主工作区本地分支；URL 去掉凭据）、
-`archived`（路径、存放位置、分支、SHA、推送失败原因）、`decide`（找不到主工作区、等 owner 决定的仓库）、
-`tmp`（tmp 所有非 Git 顶层项的项数、总量、最大 20 项 `top` 和完整清单 `list`，只计量不删）、两盘前后可用字节；
+`archived`（路径、存放位置、分支、SHA、推送失败原因）、`decide`（等 owner 决定的：找不到主工作区、被别的仓库借用对象、submodule 存不下、Git 读不了等）、
+`tmp`（顶层项数和总量、删除的项数和大小、最大 20 项 `top`、没有归档就删的 Git 仓库 `lost`；预演时为计划值）、两盘前后可用字节；
 执行时同名 `.jsonl` 逐项记录结果（含 `secrets_saved` 密钥副本目录）。退出码 3 表示本轮中止（`/proc` 或发现读不全、没有 gitleaks）：计划阶段中止时没有删除任何东西；
 执行中途中止时从出错处起不再删除，之前已处理的项仍在报告 `items` 里；当前这棵已存下的归档分支、密钥副本照记，树保留；其余标 `not run`。
 恢复：已合并删除的树内容就在 origin 默认分支，重新 clone 即可（空仓没有内容）；归档后删除的树从 `devcloud-archive/<北京日期>/<目录名>` 分支恢复，
 位置见报告 `archived[].stored`（列表，每项是 `{"origin": 推送地址}` 或 `{"local": 主工作区}`，带该处的 `branch`）。除 HEAD 外没有要另存的时，
 分支就指向原 HEAD 本身；否则它是一个归档提交：树是当时的工作区，父提交依次是原 HEAD（有的话）、与 HEAD 不同的暂存区、clone 的其他分支和 stash。密钥副本在主工作区 `.local/devcloud-secrets/<日期>/<目录名>/`。
 每日检查第 1 项核保存脚本含 `devcloud_sweep_run.sh --execute`；第 8 项读最新执行报告，
-没有、早于 26 小时或 `complete=false` 即报；另报 `decide` 列表和 tmp 非 Git 项清单（中止的一轮也报它已排好的清单）：消息给总数、最大 5 项和报告文件路径；只有清单变化（路径增减，或仓库的原因变了）才重新通知，总量变大不算。
+没有、早于 26 小时或 `complete=false` 即报；另报 `decide` 列表（中止的一轮也报它已排好的清单）：消息给总数、最大 5 项和报告文件路径；只有清单变化（路径增减，或仓库的原因变了）才重新通知，总量变大不算。
 
 预演用相同环境（root）去掉 `--execute`，可加 `--state-dir <dir>` 把报告写到别处：
 

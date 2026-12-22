@@ -20,7 +20,7 @@ description: 本机（Linux DevCloud）数据盘的长期存储维护：查清�
 | 类别 | 例子 | 处置 |
 |---|---|---|
 | 可重建缓存 | go-build、golangci-lint、npm `_cacache`、pnpm 各版本 store、Docker 悬空/旧标签镜像和 BuildKit、无主匿名测试 DB 卷 | Go build 与 golangci-lint 每小时只删 24 小时以上没用过的哈希普通文件（2026-11-14 owner 批准由 2 小时改为 24 小时）；npm 不自动清；pnpm 每周日 05:30 仅在无 pnpm store 写入子命令且探针完整时用 `scripts/pnpm_store_prune.py` 对 v3/v10/v11 分别用实测匹配的 pnpm 9/10/12 调 owner 命令，显式指定同一根。Docker 残留由 `scripts/docker_leftovers.py` 每小时清：2026-11-28 owner 修订为提交/版本 tag 只保留仓库最新整批及固定别名，旧批 Created >24h 且无容器引用才删；owner 保护标签保留；BuildKit 在 72h prune 外限总量 10GB，执行后超限/未测必须报警，锁忙最多重试 60 秒后明确报告跳过，完整判据见 storage-rules 的 owner 策略节 |
-| Git 树 | 两盘所有 clone / linked worktree（tmp 里非 Git 的东西只计量、不删） | 每天 06:30 由 `scripts/devcloud_sweep.py` 处理，规则见 storage-rules「Git 树清理」 |
+| Git 树与 tmp | 两盘所有 clone / linked worktree；tmp 里 14 天没改动的顶层项 | 每天 06:30 由 `scripts/devcloud_sweep.py` 处理，规则见 storage-rules「Git 树清理」 |
 | 数据 | 会话（`/data/codex`、`/data/bb-data`）、凭据、在用数据库、命名卷、备份与迁移副本 | 不自动删；列出大小和归属，交 owner 决定 |
 
 ## 1. 找增长源
@@ -80,7 +80,7 @@ python3 -I <本技能根>/scripts/pnpm_store_prune.py             # 发现的各
 - 本机推 GitHub 没有 SSH agent（`Permission denied (publickey)`），要走 `gh` 的 https 凭据。
 - 停进程用 PID。`pkill -f <模式>` 会匹配到执行它的 shell 自己的命令行，把自己也杀掉。
 - 在其他机器或共用生产宿主上复用这套清理（大量删树、全盘遍历、与发布共存）前，先读[设计文档 6.1](../../../docs/DEVCLOUD_STORAGE_DESIGN.md#61-共用生产宿主上的大规模删除2026-12-08opencraft-team)。要点：ext4 上删文件不加 cgroup `io.max` 或过紧的 `MemoryMax`，改用 rename 进回收站加用户态分批慢删；不开无内存上限的高并发 `systemd-run --collect` 遍历；发布锁只读 `/proc/locks`，不试探加锁；远端大目录探针加 `timeout` 并确认没有残留。
-- 清理器按恢复契约分工。`/data/system-tmp`、`/var/tmp` 里的 Git 树按 Git 树规则处理，非 Git 的顶层项只计量、不删；一直有新运行写入的容器目录（opencraft 本地 smoke）仍由创建任务自己收尾。
+- 清理器按恢复契约分工。`/data/system-tmp`、`/var/tmp` 里 14 天没改动的顶层项直接删，里面的 Git 仓库先归档；一直有新运行写入的容器目录（opencraft 本地 smoke）仍由创建任务自己收尾。
 - Go/lint 缓存恢复到 `/root/.cache/go-build` 和 `/root/.cache/golangci-lint`。新机器的 Codex 配置与验证见自动化手册第 6 节。
 - systemd-tmpfiles 已不再清理 /tmp（`/etc/tmpfiles.d/tmp.conf` 不再按年龄删），破坏闲置 worktree 的原因见[设计文档 3.2](../../../docs/DEVCLOUD_STORAGE_DESIGN.md#32-临时目录)。
 - 定时任务以 `bb automation list/show` 为准；Git 树清理的快照、部署与读回见自动化手册第 2 节，仅更新相关任务，不改其他维护任务的快照。

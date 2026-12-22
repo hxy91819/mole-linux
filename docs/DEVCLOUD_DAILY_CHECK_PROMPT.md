@@ -16,7 +16,7 @@
    - auto_u4kos3to-di（增长计量，每天 07:00）：25 小时。
    有不正常的运行时，用同样的 `--output <runId>` 取那次运行的输出作为证据。
 2. 核对 `go env GOCACHE` 返回 `/root/.cache/go-build`，且该路径与 `/root/.cache/golangci-lint` 都是真实目录（`test -d` 成功、`test -L` 失败）。分别核对 `du -sx -B1 "<缓存目录>"` 不超过 107374182400（100 GiB），且 `find "<缓存目录>" -mindepth 2 -maxdepth 2 -type f -name '*-[ad]' -mmin +1520 -print -quit` 无输出。每小时修剪 24 小时没用过的条目，分别列出实测路径、大小和最老条目检查结果。同一任务也清理工作区已不存在、且无活 Bazel server 的 output base；有清理时从任务输出列删除路径和计量字节。
-3. `/data/system-tmp` 与 `/var/tmp` 里的 Git 仓库由 Git 树清理处理；非 Git 的东西不自动删，见第 8 项。
+3. `/data/system-tmp` 与 `/var/tmp` 里 14 天没改动的顶层项由 Git 树清理删除，见第 8 项。
 4. systemd-tmpfiles 不再按年龄清 /tmp。`/etc/tmpfiles.d/tmp.conf` 里 `/tmp` 那一行的第 6 列（年龄）是 `-`；`systemctl show systemd-tmpfiles-clean.service -p Result --value` 输出 `success`。
 5. 两块盘的容量。`df -B1 --output=avail /data` 和 `df -B1 --output=avail /`（系统盘）的可用字节都不少于 161061273600（150 GiB）。
 6. 读取 `/var/lib/devcloud-storage-upkeep/metrics/latest.json`：`schema_version` 为3，`ts` 距 NOW 不超过25小时；07:00计量任务必须已经结束，单根预算780秒、全轮840秒、任务超时900秒，应在07:30前完成。
@@ -43,7 +43,7 @@
 7. 原 prompt 同步检查随 agent 模式下线。发布时先核对不可变快照及回放，再读回 BB 的保存脚本和调度配置。
 8. Git 树清理：在 `~/.local/state/devcloud-storage-upkeep/devcloud-sweep-<UTC>.json` 中取最新的 `mode=execute` 报告。
    没有报告、`started` 早于 NOW 26 小时以上，或 `complete=false`（列 `error`）算不符合。
-   列 `summary` 各类（结果、动作、原因）的数量与字节、`archived` 写入的分支与去向、`decide` 等 owner 决定的仓库、`tmp` 非 Git 项的总量与最大项，以及两盘前后可用字节。
+   列 `summary` 各类（结果、动作、原因）的数量与字节、`archived` 写入的分支与去向、`decide` 等 owner 决定的仓库、`tmp` 删除的项数、大小、最大项和 `lost`，以及两盘前后可用字节。
 
 9. BB 原生存储盘点：核对 `auto_ziaxnfa6kx4`（同项目每天 05:45）最近一次定时运行，须成功且距 NOW
    不超过 25 小时。用 `bb automation runs auto_ziaxnfa6kx4 --project proj_8d3wrcajxn --output <runId> --json`
@@ -57,7 +57,7 @@
 
 检查完成且无新增或恶化项时，stdout/stderr 为空、exit 0（BB silent tick）。包括重复异常在内的完整结果保存在 `~/.local/state/devcloud-storage-upkeep/daily-storage-check/`，不把缺采样写成 0。
 
-同一项、同一原因（有路径时按路径）首次出现时通知；持续存在时，累计比上次通知恶化至少 20 GiB 才重报。Git 清理等 owner 决定的两份清单（`decide`、tmp 非 Git 项）例外：清单有变化即重报，消息给总数、最大 5 项和报告文件路径。新增告警根独立通知；恢复结束这一轮异常，下次重新出现可通知。仅把应通知的异常合成一条发给 DSH 线程（只报告，不处理），使用固定模板：
+同一项、同一原因（有路径时按路径）首次出现时通知；持续存在时，累计比上次通知恶化至少 20 GiB 才重报。Git 清理等 owner 决定的清单（`decide`）例外：清单有变化即重报，消息给总数、最大 5 项和报告文件路径。新增告警根独立通知；恢复结束这一轮异常，下次重新出现可通知。仅把应通知的异常合成一条发给 DSH 线程（只报告，不处理），使用固定模板：
 
 ```text
 [每日存储检查 NOW] 不符合预期：

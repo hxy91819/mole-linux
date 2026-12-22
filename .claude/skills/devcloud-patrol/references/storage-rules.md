@@ -8,26 +8,26 @@
 
 ## Git 树清理
 
-owner 2026-12-22 确认的流程，原文与决策见 [Git 树清理 Spec](../../../../docs/DEVCLOUD_GIT_SWEEP_SPEC.md)。只治理 Git 仓库（clone 和 linked worktree）；不是 Git 仓库的目录一律不删。
+owner 2026-12-22 确认的流程，原文与决策见 [Git 树清理 Spec](../../../../docs/DEVCLOUD_GIT_SWEEP_SPEC.md)。tmp 按 14 天硬清；tmp 之外只治理 Git 仓库（clone 和 linked worktree，连同检出的 submodule），不是 Git 仓库的目录一律不删。
 
 执行器：`devcloud_sweep.py`（`devcloud-storage-upkeep/scripts/`），由 `devcloud_sweep_run.sh --execute` 经 systemd `devcloud-sweep.service` 运行；每天 06:30 定时（auto_hukidoavox0），水位刹车对 `/` 和 `/data` 都触发同一任务。不带 `--execute` 为预演。报告：`~/.local/state/devcloud-storage-upkeep/devcloud-sweep-<UTC>.json(l)`。
 
-**范围**：`/` 与 `/data` 上找到的所有 Git 仓库（含 `/data/system-tmp` 和 BB worktree 目录 `/root/.bb/plugins/environment-git-worktree/host-data/worktrees`），逐个判断。其他工具的存储和数据（会话、记忆、备份、服务、其他用户）不归这里清，整棵不进入：
+**范围**：`/` 与 `/data` 上找到的所有 Git 仓库（含 `/data/system-tmp` 和 BB worktree 目录 `/root/.bb/plugins/environment-git-worktree/host-data/worktrees`），逐个判断；tmp 见本节末尾。其他工具的存储和数据（会话、记忆、服务、其他用户）不归这里清，整棵不进入：
 - 系统与服务：`/proc /sys /dev /run`、`/var/lib`、`/data/docker`、`/data/opencraft-cd`（只计量）
 - 工具插件与缓存：`/root/.cache`、`/root/.npm`、Cargo registry/git、Go module cache（`/root/go/pkg/mod`、`/data/root-dev-cache/go-pkg-mod`）、`/root/.pyenv`、`/root/.tmux`、`/root/.codebuddy`、`/root/.factory`、`/root/.agentflow`、`/root/.deepseek`、`/root/.codexl`、`/root/.codexm`、`/root/.codexb`、`/root/.codex-profiles`、`/root/.gemini`、`/root/.copilot`，以及名为 `node_modules`、`.pnpm-store`、`.venv`、`site-packages` 的目录
 - BB 自己的数据：`/root/.bb`（上面的 worktree 目录除外）、`/data/bb-data`
 - 会话与记忆：`/data/codex`
-- 备份、状态、回收站：`/root/.local/state`、`/data/.Trash-0`、`/root/internal-agent-uninstall-backup-*`、`/root/tkc-backups`
+- 状态、回收站：`/root/.local/state`、`/data/.Trash-0`
 - 其他用户的 home：`/data/home/*`
 
-submodule 检出归父仓。
+submodule 随父仓处理：从最里层开始各自按下面的规则判断、存密钥、归档，全部存好才删整棵；有一个存不下，整棵保留并进日报。
 
 **在用**（任一条即不动）：
 1. 树内任何文件或目录 14 天内修改过（`.git` 里的 Git 对象库除外，含 submodule 的；linked 树含它的 gitdir，连同该目录自身）。删除前用同一条件再核一次。
-2. 有进程的 cwd、可执行文件、打开的文件、映射文件、unix socket 或挂载点在树内。容器等另一挂载命名空间里的进程，路径、挂载和它网络命名空间里的 unix socket 按宿主机路径换算后同样计入（同一挂载点叠了几层只认最上层，并核对进程看到的是同一目录）。`/proc` 读取失败（进程退出除外），整轮中止；执行中途失败时，从失败处起不再删除。
+2. 有进程的 cwd、可执行文件、打开的文件、映射文件、unix socket 或挂载点在树内。容器等另一挂载命名空间里的进程，路径和挂载按宿主机路径换算后同样计入（同一挂载点叠了几层只认最上层，并核对进程看到的是同一目录）。`/proc` 读取失败（进程退出除外），整轮中止；执行中途失败时，从失败处起不再删除。
 3. 线程检查（辅助）：有线程的工作目录在树内，且最后活动在 14 天内。只看工作目录和最后活动时间，不看是否归档、是否在运行。目前的线程来源是 BB；没装 BB、读不到或只读到一部分时，用已读到的部分加前两条，不中止。
 
-**主工作区**：接收密钥和本地分支，自己不被清理。主工作区指：BB 项目源码目录、`/data/code/<名字>` 顶层仓库、挂着 linked worktree 的仓库（按磁盘上 worktree 自己的 `.git` 认，Git 登记为 prunable 的也算）。别的 Git 树借用其对象库（alternates）的 clone 也不动。linked worktree 的主工作区是它所属的主仓（其 gitdir 的反向登记必须指回它自己，否则进日报）。clone 的主工作区按顺序找：origin 是本机路径时，该路径所属仓库的主仓；origin 地址相同的主工作区（比较主机/路径，不看协议、端口、用户名、`.git` 后缀和大小写）；HEAD 历史的根提交集合相同的主工作区；多个候选时优先 `/data/code` 顶层、目录层级浅的。树内还有别的 Git 树（含检出的 submodule）时先保留，等内层处理完；submodule 不单独处理，父仓一直保留。
+**主工作区**：接收密钥和本地分支，自己不被清理。主工作区指（tmp 里的除外）：`/data/code/<名字>` 顶层仓库、挂着 linked worktree 的仓库（按磁盘上 worktree 自己的 `.git` 认，Git 登记为 prunable 的也算）。别的 Git 树借用其对象库（alternates）的 clone 不删，进日报。linked worktree 的主工作区是它所属的主仓（其 gitdir 的反向登记必须指回它自己，否则进日报）。clone 的主工作区按顺序找：origin 是本机路径时，该路径所属仓库的主仓；origin 地址相同的主工作区（比较主机/路径，不看协议、端口、用户名、`.git` 后缀和大小写）；HEAD 历史的根提交集合相同的主工作区；多个候选时优先 `/data/code` 顶层、目录层级浅的。树内还有别的 Git 树（submodule 除外）时先保留，等内层处理完。
 
 **不在用的 Git 仓库**：
 1. 找不到主工作区（含 `.git` 已坏或对象丢失、暂存区写不出来、主仓已不存在的孤儿 worktree、登记指向别处的 worktree）→ 不动，写进每日报告由 owner 决定。
@@ -36,7 +36,10 @@ submodule 检出归父仓。
 4. 未合并 → 提交到 `devcloud-archive/<北京日期>/<目录名>`：树是工作区（含未跟踪文件，按内容重新计算），父提交是 HEAD、与 HEAD 不同的暂存区（密钥文件另有不同的暂存版本时，暂存版本留在这里）、clone 的其他本地分支和 stash。推送前用 gitleaks 扫这次要上传的全部提交（不在 origin 默认分支上的部分；origin 没应答时扫全部），没有发现才推到 origin 的每个推送地址（按行读取，公开仓库也推；已有同一 SHA 的地址不重推），逐个读回 SHA 一致。没有 origin、任一地址推送失败或扫出密钥 → 同一分支写入主工作区（linked 写入所属主仓），读回一致。gitleaks 报错或报告读不出，视为扫描失败：目录扫描失败的树保留，上传扫描失败的不推远程。
 5. 删除前当场再核一次：Git 目录位置、HEAD/分支/stash/暂存区、工作区内容、各密钥文件内容（且与副本一致）都与保存时相同，linked 的登记指回它自己（不一致的、Git 这时读不了的进日报）；然后重采进程、核 14 天修改。任何一条不符就保留。linked worktree 用 `git worktree remove --force` 删除（改动已保存；locked 的 Git 会拒绝，保留）；clone 确认是 Git 顶层仓库后删目录；Git 读不了的一律不删。
 
-**tmp 里非 Git 的东西**：只计量，不删除；报告的 `tmp.list` 是所有顶层项的完整清单（含系统会话目录；计量失败的也列出，带 `error`），每日报告列出项数、总量、最大 5 项和报告文件路径，清单变化时再提醒，由 owner 决定。
+**tmp**（`/data/system-tmp` 即 `/tmp`，和 `/var/tmp`）：不存长期的东西，按顶层项硬清，不看进程和线程，也不管是不是 Git 仓库。
+1. `systemd-private-*` 不动；整项 14 天内有任何修改（Git 对象库除外）不动。
+2. 其余删除。里面的 Git 仓库先按上面的办法存密钥、归档；计划时判断存不了的照删，记进报告的 `tmp.lost`。
+3. 到期也保留的：该归档的在执行时没存成（下一轮再试）；里面有挂载点，或 tmp 外的 Git 仓库还要用它（linked worktree 或对象库），这两种进日报。
 
 ## BB 宿主机升级备份
 
