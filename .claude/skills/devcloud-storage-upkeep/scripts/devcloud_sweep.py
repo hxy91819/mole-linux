@@ -593,7 +593,7 @@ def summarize(rows):
 
 
 def available():
-    return {disk: os.statvfs(disk).f_bavail * os.statvfs(disk).f_frsize for disk in ('/', '/data')}
+    return {disk: os.statvfs(disk).f_bavail * os.statvfs(disk).f_frsize for disk in ('/', '/data') if os.path.isdir(disk)}
 
 
 def main(argv=None):
