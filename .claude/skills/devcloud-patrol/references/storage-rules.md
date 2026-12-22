@@ -6,11 +6,13 @@
 现行任务和复现见 [DEVCLOUD_AUTOMATION](../../../../docs/DEVCLOUD_AUTOMATION.md)。
 新规则按 [本机账本与晋升条件](../../../../docs/DEVCLOUD_STORAGE_DESIGN.md#linux-devcloud-audit-ledger) 记账并晋升到这里。
 
-## Git 树与 tmp 清理
+## Git 树清理
+
+owner 2026-12-22 确认的流程。只治理 Git 仓库（clone 和 linked worktree）；不是 Git 仓库的目录一律不删。
 
 执行器：`devcloud_sweep.py`（`devcloud-storage-upkeep/scripts/`），由 `devcloud_sweep_run.sh --execute` 经 systemd `devcloud-sweep.service` 运行；每天 06:30 定时（auto_hukidoavox0），水位刹车对 `/` 和 `/data` 都触发同一任务。不带 `--execute` 为预演。报告：`~/.local/state/devcloud-storage-upkeep/devcloud-sweep-<UTC>.json(l)`。
 
-**范围**：`/` 与 `/data` 上每个含 `.git` 的目录（clone 和 linked worktree，含 `/data/system-tmp` 和 BB worktree 目录 `/root/.bb/plugins/environment-git-worktree/host-data/worktrees`）；`/data/system-tmp`、`/var/tmp` 的顶层项。其他工具的存储和数据（会话、记忆、备份、服务、其他用户）不归这里清，整棵不进入：
+**范围**：`/` 与 `/data` 上找到的所有 Git 仓库（含 `/data/system-tmp` 和 BB worktree 目录 `/root/.bb/plugins/environment-git-worktree/host-data/worktrees`），逐个判断。其他工具的存储和数据（会话、记忆、备份、服务、其他用户）不归这里清，整棵不进入：
 - 系统与服务：`/proc /sys /dev /run`、`/var/lib`、`/data/docker`、`/data/opencraft-cd`（只计量）
 - 工具插件与缓存：`/root/.cache`、`/root/.npm`、Cargo registry/git、Go module cache（`/root/go/pkg/mod`、`/data/root-dev-cache/go-pkg-mod`）、`/root/.pyenv`、`/root/.tmux`、`/root/.codebuddy`、`/root/.factory`、`/root/.agentflow`、`/root/.deepseek`、`/root/.codexl`、`/root/.codexm`、`/root/.codexb`、`/root/.codex-profiles`、`/root/.gemini`、`/root/.copilot`，以及名为 `node_modules`、`.pnpm-store`、`.venv`、`site-packages` 的目录
 - BB 自己的数据：`/root/.bb`（上面的 worktree 目录除外）、`/data/bb-data`
@@ -18,24 +20,25 @@
 - 备份、状态、回收站：`/root/.local/state`、`/data/.Trash-0`、`/root/internal-agent-uninstall-backup-*`、`/root/tkc-backups`
 - 其他用户的 home：`/data/home/*`
 
-submodule 检出归父仓。tmp 里的系统会话项（`systemd-private-*`、`.X11-unix` 等、`tmux-*`）不动。
+submodule 检出归父仓。
 
-**在用**（任一条即保留）：
-1. 有未归档 BB 线程绑定该环境或路径（含 BB worktree 目录 `thr_<id>-N`）。线程清单分页读全；读不全或有线程的环境不在清单里，整轮中止。
+**在用**（任一条即不动）：
+1. 树内任何文件或目录 14 天内修改过（Git 对象库除外；linked 树含它自己的 gitdir）。
 2. 有进程的 cwd、可执行文件、打开的文件、映射文件、unix socket 或挂载点在树内。`/proc` 读取失败（进程退出除外），整轮中止。
-3. 树内任何文件或目录 3 天内修改过（Git 对象库除外；linked 树含它自己的 gitdir）。
-4. 树内含 BB 项目登记的源码目录。
+3. 辅助来源 BB：对应的 BB 线程 14 天内有活动或正在运行（线程环境路径，或 BB worktree 目录 `thr_<id>-N`）。没装 BB、读不到或清单不全时只看前两条，不中止。
 
-**不在用的 Git 树**：
-- 已合并上游 → 删除。已合并指工作区干净（无改动、无未跟踪文件、无 stash；被忽略的文件不算），且本地提交全在上游：没有本地独有提交，或都能从 origin 某分支到达，或对 origin 默认分支 `git cherry` 全部等价。
-- 未合并且有 origin → 把改动（含未跟踪文件、其他本地分支和 stash）提交到 `devcloud-archive/<日期>/<目录名>`，推送到该树自己的 origin，读回 SHA 一致后删除。推送失败则保留，下一轮再试。
-- 没有 origin（含 Git 已读不了的树）→ 删除。
-- 唯一例外：改动或被忽略的文件里有凭据类文件名（`.env*`、`*.pem`、`*.key`、`*.p12`、`*.pfx`、`credentials*.json`、`id_rsa` 类）→ 不推也不删。
-- linked worktree 用 `git worktree remove`（不加 `--force`），Git 拒绝就保留；clone 直接删目录。主仓还登记着 linked worktree 时先保留，等 linked 处理完下一轮再判。树内还有别的 Git 树时同样等内层先处理。
+**主工作区**：接收密钥和本地分支，自己不被清理。linked worktree 的主工作区是它所属的主仓；clone 的主工作区按顺序找：本机同一 origin 地址的主工作区、origin 本身就是本机主工作区、首个提交相同的主工作区。主工作区指：BB 项目源码目录、`/data/code/<名字>` 顶层仓库、仍登记着 linked worktree 的仓库。树内还有别的 Git 树时先保留，等内层处理完。
 
-**不在用的 tmp 非 Git 项** → 删除。
+**不在用的 Git 仓库**：
+1. 找不到主工作区（含 `.git` 已坏、主仓已不存在的孤儿 worktree）→ 不动，写进每日报告由 owner 决定。
+2. 有密钥文件（尚未进 Git 历史的新增、修改或被忽略的 `.env*`、`*.pem`、`*.key`、`*.p12`、`*.pfx`、`credentials*.json`、`id_rsa` 类；删除和 `*.example`/`*.sample`/`*.template`/`*.dist` 不算）→ 复制到 `<主工作区>/.local/devcloud-secrets/<日期>/<目录名>/`，保留相对路径，文件 600；主工作区未忽略 `.local` 时写入其 `info/exclude`。密钥不进任何分支。
+3. 已合并上游 → 删除。已合并指除密钥外工作区干净（无改动、无未跟踪文件、无 stash），且本地提交全在上游：没有本地独有提交，或都能从 origin 某分支到达，或对 origin 默认分支 `git cherry` 全部等价。没有任何提交也没有改动的空仓同样算已合并。
+4. 未合并 → 把改动（含未跟踪文件、其他本地分支和 stash）提交到 `devcloud-archive/<日期>/<目录名>`，推送到该树的 origin（公开仓库也推），读回 SHA 一致后删除。没有 origin 或推送失败 → 同一分支写入主工作区（linked 写入所属主仓），读回一致后删除。
+5. linked worktree 用 `git worktree remove --force` 删除（改动已保存；locked 的 Git 会拒绝，保留）；clone 直接删目录。
 
-删除前对每项再核一次进程和 3 天修改。
+删除前对每项再核一次进程、14 天修改和合并状态，有变化就保留。
+
+**tmp 里非 Git 的东西**：只计量，不删除；每日报告列出项数、总量和最大的几项，由 owner 决定。
 
 ## BB 宿主机升级备份
 
@@ -63,13 +66,13 @@ PID 或监听端口证据的非当前实例执行 named 删除，防止误删仍
 
 BB 原生库存优先用于盘点；只有能把删除范围绑定到已核实对象、并保住活进程的接口才自动执行。
 当前孤儿删除仅提供汇总预览，开发实例批量删除会停止进程，残留 worktree 重试会重新选择退休环境，
-都先纳入每日盘点。BB 的 external worktree 删除不用于自动清理；Git 树按「Git 树与 tmp 清理」处理。
+都先纳入每日盘点。BB 的 external worktree 删除不用于自动清理；Git 树按「Git 树清理」处理。
 
 ## 本机可再生残留的长期授权
 
 - **owner 2026-11-03**：「所有不是近期在用、可恢复的东西都能清理。」按本机现有年龄及引用判据，
   自动处理须同时满足：非近期在用（至少 72 小时，完整检查待清对象与相关活动）以及恢复性已验证
-  （可重新下载、重新生成，或按「Git 树与 tmp 清理」推送到 origin）。查询不明、扫描不完整或恢复校验失败时保留。
+  （可重新下载、重新生成，或按「Git 树清理」推送到 origin）。查询不明、扫描不完整或恢复校验失败时保留。
   授权长期有效，在范围内自主 preview、执行、逐对象记录，不重复请求批准。
 - 仍保护活跃/排队任务、共享引用、会话、凭据、唯一数据、受保护主 checkout、数据库及明确 retained/备份。
   活跃的 Go/npm/pnpm 混合缓存不能因为部分对象旧就整库清空；对象的恢复性不等于整个父目录都可删。
@@ -83,7 +86,7 @@ BB 原生库存优先用于盘点；只有能把删除范围绑定到已核实�
 
 owner 在 `thr_tikzbd34dg` 看过增长诊断后确认：紧急释放「可以」；worktree「可以，只在本地的，如果是我的
 fork或者我的个人项目，推送上去，以分支形式存在不就行了。我觉得worktree，除了当下正在用得，没啥不能推送
-上去的吧」（现行规则见「Git 树与 tmp 清理」）；长期做法写成 `$devcloud-storage-upkeep` 技能。**底线（owner 2026-11-04 原话）**：
+上去的吧」（现行规则见「Git 树清理」）；长期做法写成 `$devcloud-storage-upkeep` 技能。**底线（owner 2026-11-04 原话）**：
 「如果是正在用的业务和 Agent 一定不要影响他们使用。这个是底线，我们要清理的那些是没有正在用的。」
 按恢复契约分三类：
 
@@ -174,7 +177,7 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
 - **数据类不自动删**：会话（codex、bb-data）、凭据、在用数据库、命名卷、备份与迁移副本只列给 owner 决定。 `/data/opencraft-cd` 是 OpenCraft 的 Vela 复刻环境，内含会话与演练状态，仅计量，不列为自动清理目标。
 - **2026-11-25 owner 批准的 BB 保留策略**：部署检查点保留当前成功部署和上一次成功部署，以版本或部署记录确认身份；旧检查点须确认无进程、配置或软链引用才可清理。目录 `~/.bb/deployment-checkpoints` 的物理路径为 `/data/root-migrated/agent-state/bb-deployment-checkpoints`，核对时也要查部署流程记录的实际检查点位置。BB 线程闲置 30 天自动归档（`archiveAfterDays=30`），`deleteAfterDays=null`、`deleteStorageOnArchive=false`，用 `bb storage retention` 核对线上策略和运行结果。
 
-执行入口：`$devcloud-storage-upkeep` 的 `scripts/devcloud_sweep.py`（规则见「Git 树与 tmp 清理」）、`scripts/docker_leftovers.py`、
+执行入口：`$devcloud-storage-upkeep` 的 `scripts/devcloud_sweep.py`（规则见「Git 树清理」）、`scripts/docker_leftovers.py`、
 `scripts/go_cache_trim.py`、`scripts/pnpm_store_prune.py`，默认预演。回归：`tests/test_devcloud_sweep.py`、
 `tests/test_devcloud_sweep_acceptance.py`、`tests/test_devcloud_storage_upkeep.py`；go_cache_trim：`test_old_go_cache_entries_are_deleted`、
 `test_recent_go_cache_entries_are_kept`、`test_non_matching_go_cache_names_are_kept`、
@@ -189,7 +192,7 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
 冷却避免同一波写入反复触发重扫，升到危险水位则及时重试。跳过运行中、查询结果未知和锁忙的任务，
 防止定时任务与水位同时清理同一批对象。
 
-每 15 分钟读取 `/` 与 `/data` 的 `statvfs` 可用字节；低于 150 GiB 预警、低于 50 GiB 危险。首次越线、warning→danger 升级或两小时冷却结束后照常派发。每盘仅在首次预警、danger 的每次派发、触发或运行查询失败、可用空间较上次成功通知又降低至少 20 GiB 时通知 DSH 报告线程 `thr_fzszc4xf2h`（只报告不处理，用户 2026-12-21 起替代协调线程；每日检查同此收件人）；其余 warning 派发无输出、退出 0。运行中或查询未知的任务仍跳过；恢复到 160 GiB 或以上才清除该盘状态；150 GiB 至不足 160 GiB 保留状态，不派发、不通知。派发任务：`/data` → Docker 残留 `auto_1ih1erjpbqo`、Git 树与 tmp 清理 `auto_hukidoavox0`、pnpm `auto_yfr5p14dvnc`；`/` → Go/Bazel 缓存 `auto_vad6yvkpdeq`、Git 树与 tmp 清理 `auto_hukidoavox0`（两盘同轮越线只派发一次）。派发后先保存冷却，通知成功后记可用字节；旧状态缺采样时以下次静默派发的值作为临时基线。通知失败仍非零退出。`--dry-run` 仅打印计划，不写状态、不调用 BB。有通知时 stdout 输出一行摘要，正常/冷却完全静默。每日07:00以全轮最多8并发、ionice空闲级计量，优先安排已登记的拆分子项；单根最多780秒、全轮840秒，BB超时900秒，须在07:30检查前结束。/data/docker不du，改Docker system df分类数值比较（镜像、容器、卷、构建缓存）；/data顶层未测根单列data_top_unknown。超时/失败/缺类不当0比较，历史保留30天。
+每 15 分钟读取 `/` 与 `/data` 的 `statvfs` 可用字节；低于 150 GiB 预警、低于 50 GiB 危险。首次越线、warning→danger 升级或两小时冷却结束后照常派发。每盘仅在首次预警、danger 的每次派发、触发或运行查询失败、可用空间较上次成功通知又降低至少 20 GiB 时通知 DSH 报告线程 `thr_fzszc4xf2h`（只报告不处理，用户 2026-12-21 起替代协调线程；每日检查同此收件人）；其余 warning 派发无输出、退出 0。运行中或查询未知的任务仍跳过；恢复到 160 GiB 或以上才清除该盘状态；150 GiB 至不足 160 GiB 保留状态，不派发、不通知。派发任务：`/data` → Docker 残留 `auto_1ih1erjpbqo`、Git 树清理 `auto_hukidoavox0`、pnpm `auto_yfr5p14dvnc`；`/` → Go/Bazel 缓存 `auto_vad6yvkpdeq`、Git 树清理 `auto_hukidoavox0`（两盘同轮越线只派发一次）。派发后先保存冷却，通知成功后记可用字节；旧状态缺采样时以下次静默派发的值作为临时基线。通知失败仍非零退出。`--dry-run` 仅打印计划，不写状态、不调用 BB。有通知时 stdout 输出一行摘要，正常/冷却完全静默。每日07:00以全轮最多8并发、ionice空闲级计量，优先安排已登记的拆分子项；单根最多780秒、全轮840秒，BB超时900秒，须在07:30检查前结束。/data/docker不du，改Docker system df分类数值比较（镜像、容器、卷、构建缓存）；/data顶层未测根单列data_top_unknown。超时/失败/缺类不当0比较，历史保留30天。
 
 thread-storage由一次物理du遍历拆成共享go-build、共享golangci-lint、thr_*真实目录合计（bb:threads）、非线程条目合计（bb:non-thread）；后者排除两共享Go缓存，包含共享缓存其他项与目录元数据。各项按下表登记归属。/data/bb-data、thread-storage、/data/system-tmp、/data/code与/root/.cache父根只进Top5、不重复报警；/data/code和/data/system-tmp分别计量直接子项，父根汇总不叠加嵌套指纹；失败标为partial，只加已测子项，不参与比较。独立du可能重复计入跨子项硬链接。/root/.cache仍以单次du遍历输出子项；两共享Go缓存也只观察，由每日检查第2项核≤100GiB与无超过1520分钟的哈希条目。`/root/.cache/bb-ci` 是 BB fork 本地 CI（`bb-codex-home-package/scripts/ci-docker.mjs`）的缓存，owner 每次运行自限（turbo≤4GiB、pnpm-store≤20GiB且删30天以上、workspaces删24h以上），不纳入本仓清理、不按增长告警；每日检查第6项仅在合计>30GiB或 workspaces 有超过48h的条目（owner 清理未运行）时报。unknown分项只在本次与前两次三样本有效、严格递增、累计≥3GiB时告警；缺测/缺项中断连续性，不足三样本明示insufficient_samples。已登记分项仍按单日>20GiB告警；Docker 镜像只观察体积，清理成功后的重新盘点发现仍符合旧批删除规则的标签才告警。前次无指标的新子项以0作合成基线进Top5并标baseline=new，告警只用真实历史，不把前次unknown改成0。
 

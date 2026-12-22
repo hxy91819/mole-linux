@@ -8,7 +8,7 @@
    - auto_1ih1erjpbqo（Docker 残留，每小时 07 分）：70 分钟；脚本 timeout=600 秒。核过去24小时定时运行输出（手动运行不计）；Docker 专属清理锁最多等60秒。相邻两个整点周期的定时轮都因锁忙跳过（新输出 Docker cleanup lock busy，旧输出 maintenance lock busy）即告警，列出两轮时间，即使之后恢复也报告。Docker build/push active 或 activity unknown 单列；cache prune not confirmed 不当成0B回收。10 GB 容量 prune 失败报错；不追加容量查询。镜像不按日增告警；成功清理后，只有输出 eligible Docker images remain after cleanup 才报老镜像并列出标签。可删性以清理器的同一复核为准：registry 版本 tag 按 storage-rules 核对近 24 小时的本机 tag、拉取和使用证据，本机 tag 时间缺失或为零时按首次见到 image ID 的台账计 24 小时。
    - auto_-vwoibpctju（OpenCraft owner prune，每天 06:20）：25 小时。工作目录必须为 `/data/code/opencraft`，保存脚本调用不可变快照的 `opencraft_local_runtime.py --apply`（owner 命令为 `npm run maintenance:local-runtime -- --apply`），timeout=900 秒。读取最新 schedule 的 stdout/stderr/exit，必须 exit=0 且有 `summary`、`mode=apply`；列 removed 数量、reclaimable（owner 逻辑字节估算，不冒充 df 释放量）及 kept 原因。核对包装器显式扫描 `.local`/`.runtime`、使用宿主 `/proc`、保护 `.runtime`/`.local/execution-separation` 和 personal-relay 的恢复配置等 19 个精确路径（对照仓库包装器 `PROTECTED_PATHS`）；不得存在 personal-relay/compose/releases 的整棵保护。Node=26.7.0，owner 限时 700 秒，工作台限时 180 秒，各有 5 秒终止宽限。owner 结束后运行同快照的 `opencraft_workspace_trim.mjs --apply`。读取 `owner_prune_elapsed_seconds`、工作台 `elapsed_ms` 和分步 `timings`。工作台扫描达 150 秒时输出 `complete=false` 及 `partial`；即使 exit=0 也须单列扫描不完整、停下的位置和未完成范围，不能报作无候选。自动识别的生成目录要求阶段和产物均闲置满 72 小时，登记的整目录产物仍要求闲置满 7 天；单列两类候选、移除与保留理由；无候选时报告 0。保存脚本必须逐字等于仓库 `opencraft_local_runtime_run.sh`，引用的快照包装器与工作台脚本也必须各自与源码字节相同。首次 schedule 尚未发生时明确未验收，不用 manual 冒充成功。
    - auto_vad6yvkpdeq（Go/Bazel 缓存修剪，每小时 37 分）：70 分钟。
-   - auto_hukidoavox0（Git 树与 tmp 清理，每天 06:30）：25 小时。保存脚本调用不可变快照的 `devcloud_sweep_run.sh --execute`，BB timeout=120 秒。BB succeeded 只表示 systemd 单元已启动，执行结果由第 8 项检查。
+   - auto_hukidoavox0（Git 树清理，每天 06:30）：25 小时。保存脚本调用不可变快照的 `devcloud_sweep_run.sh --execute`，BB timeout=120 秒。BB succeeded 只表示 systemd 单元已启动，执行结果由第 8 项检查。
    - auto_3jiqtmzreq8（旧 tmp clone）：必须 enabled=false，存储脚本必须为空操作且不含旧清理调用，不要求周期运行；不得手动触发或恢复。
    - auto_yfr5p14dvnc（pnpm 常见根和一层项目 store 逐格式 owner prune，周日 05:30）：8 天。核最近计划轮在 900 秒内结束，JSONL 是否覆盖 HOME 默认 store 的物理根与已发现的项目根；busy/unknown 逐版本列原因，发现或 prune 错误算不符合。
    - auto_idedelow-3g（水位刹车，每 15 分钟）：25 分钟。无输出的 skipped silent tick 正常；重复 warning 即使已派发清理也可能静默。150 GiB 至不足 160 GiB 保留水位刹车状态，不派发、不通知；达到 160 GiB 才清除该盘状态。两盘水位仍按第 5 项的 150 GiB 线检查。
@@ -16,7 +16,7 @@
    - auto_u4kos3to-di（增长计量，每天 07:00）：25 小时。
    有不正常的运行时，用同样的 `--output <runId>` 取那次运行的输出作为证据。
 2. 核对 `go env GOCACHE` 返回 `/root/.cache/go-build`，且该路径与 `/root/.cache/golangci-lint` 都是真实目录（`test -d` 成功、`test -L` 失败）。分别核对 `du -sx -B1 "<缓存目录>"` 不超过 107374182400（100 GiB），且 `find "<缓存目录>" -mindepth 2 -maxdepth 2 -type f -name '*-[ad]' -mmin +1520 -print -quit` 无输出。每小时修剪 24 小时没用过的条目，分别列出实测路径、大小和最老条目检查结果。同一任务也清理工作区已不存在、且无活 Bazel server 的 output base；有清理时从任务输出列删除路径和计量字节。
-3. `/data/system-tmp` 与 `/var/tmp` 由 Git 树与 tmp 清理处理，见第 8 项。
+3. `/data/system-tmp` 与 `/var/tmp` 里的 Git 仓库由 Git 树清理处理；非 Git 的东西不自动删，见第 8 项。
 4. systemd-tmpfiles 不再按年龄清 /tmp。`/etc/tmpfiles.d/tmp.conf` 里 `/tmp` 那一行的第 6 列（年龄）是 `-`；`systemctl show systemd-tmpfiles-clean.service -p Result --value` 输出 `success`。
 5. 两块盘的容量。`df -B1 --output=avail /data` 和 `df -B1 --output=avail /`（系统盘）的可用字节都不少于 161061273600（150 GiB）。
 6. 读取 `/var/lib/devcloud-storage-upkeep/metrics/latest.json`：`schema_version` 为3，`ts` 距 NOW 不超过25小时；07:00计量任务必须已经结束，单根预算780秒、全轮840秒、任务超时900秒，应在07:30前完成。
@@ -30,8 +30,8 @@
    - `/root/.cache/bb-ci`（owner=BB fork 本地 CI 缓存，由 `ci-docker.mjs` 每次运行自限：turbo ≤4 GiB、pnpm-store ≤20 GiB 且删 30 天以上、workspaces 删 24 小时以上）不按增长告警、不纳入本仓清理。只在计量 bytes >32212254720（30 GiB），或 `find /root/.cache/bb-ci/workspaces -mindepth 1 -maxdepth 1 -mmin +2880 -print -quit` 有输出（owner 清理未运行）时算不符合。
    - 单列 `/data/opencraft-cd`（owner=opencraft Vela 复刻演练环境；会话与演练状态仅计量）。
    - 单列 `/data/bb-archives`（owner=devcloud 存储维护的本地 git bundle 归档；父根同时包含历史归档）。
-   - 单列 `/data/code/opencraft-wt`（owner=opencraft linked worktrees，清理方=Git 树与 tmp 清理）。
-   - 单列 `/data/code/mono2/.worktrees`（owner=mono2 agent worktrees，清理方=Git 树与 tmp 清理；`/data/code/mono2` 总量只观察）、
+   - 单列 `/data/code/opencraft-wt`（owner=opencraft linked worktrees，清理方=Git 树清理）。
+   - 单列 `/data/code/mono2/.worktrees`（owner=mono2 agent worktrees，清理方=Git 树清理；`/data/code/mono2` 总量只观察）、
      `/data/root-migrated/agent-state/cursor/projects`（owner=BB Cursor provider sessions）和
      `/data/root-migrated/agent-state/bb-deployment-checkpoints`（owner=BB deployment checkpoints）。Cursor SDK 会话由 06:10 的 14 天清理任务处理；BB 检查点保留当前和上一次成功部署，旧检查点由部署维护方核对引用后清理。root-migrated 父根及中间目录只观察，子项按三次持续增长规则。
    - 只读执行 `bb storage retention`，核对 `archiveAfterDays=30`、`deleteAfterDays=null`、`deleteStorageOnArchive=false`；偏离策略算不符合。
@@ -41,9 +41,9 @@
    - 只对非排除项且有真实历史的指标检查 `alerts`：unknown和上述两个迁移子项的持续增长，必须最近三个独立样本（本次＋前两次）均有效、严格递增，累计 `growth_total_bytes` ≥3221225472（3 GiB），才算不符合并通知协调线程；已登记来源仍按本次和前次两个有效样本的单日 >21474836480（20 GiB）判断。检查 `history_samples` 与 `growth_status`，unknown不足三个连续有效样本应明示insufficient_samples而不判；缺项或未测不能向更早样本补凑，latest和其时间文件不能算两份。列 `insufficient_history_count`。小增长仍可列Top5。指标过期、缺失、关键分项未测或07:30时任务仍未完成也算不符合。
 
 7. 原 prompt 同步检查随 agent 模式下线。发布时先核对不可变快照及回放，再读回 BB 的保存脚本和调度配置。
-8. Git 树与 tmp 清理：在 `~/.local/state/devcloud-storage-upkeep/devcloud-sweep-<UTC>.json` 中取最新的 `mode=execute` 报告。
+8. Git 树清理：在 `~/.local/state/devcloud-storage-upkeep/devcloud-sweep-<UTC>.json` 中取最新的 `mode=execute` 报告。
    没有报告、`started` 早于 NOW 26 小时以上，或 `complete=false`（列 `error`）算不符合。
-   列 `summary` 各类（结果、动作、原因）的数量与字节、`pushed` 推送的分支，以及两盘前后可用字节。
+   列 `summary` 各类（结果、动作、原因）的数量与字节、`archived` 写入的分支与去向、`decide` 等 owner 决定的仓库、`tmp` 非 Git 项的总量与最大项，以及两盘前后可用字节。
 
 9. BB 原生存储盘点：核对 `auto_ziaxnfa6kx4`（同项目每天 05:45）最近一次定时运行，须成功且距 NOW
    不超过 25 小时。用 `bb automation runs auto_ziaxnfa6kx4 --project proj_8d3wrcajxn --output <runId> --json`

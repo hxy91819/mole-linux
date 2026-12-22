@@ -68,14 +68,14 @@ BB 数据与自动化形态。它不覆盖 Mole 产品自身的清理逻辑，�
 | `/root/go/pkg/mod` → `/data/root-dev-cache/go-pkg-mod` | Go module cache | 体积大、跨项目共享、重下载成本高 | 只有 owner 批准的 `go clean -modcache` |
 | `/data/.pnpm-store` | 共享 pnpm store，内含 v3/v10/v11 | 版本化 store 体积大、跨项目共享 | 每周日 05:30 逐版本 `pnpm store prune`；见 3.4 |
 | `/data/docker/lib` | Docker data-root（overlay2、volumes、buildkit） | 数据盘容量大；日志走 journald | 只用 Docker owner 命令；见 3.3 |
-| `/data/code` | 主 checkout、`*-worktrees` 附加 worktree | 这里是工作负载本身 | 按「Git 树与 tmp 清理」判定；见 3.5 |
+| `/data/code` | 主 checkout、`*-worktrees` 附加 worktree | 这里是工作负载本身 | 按「Git 树清理」判定；见 3.5 |
 | `/data/codex` | Codex home、sessions、worktrees、backups | 会话数据，体积大，不能当缓存 | 不自动删；备份待 owner 决策 |
 | `/data/bb-data` | BB `thread-storage` | BB 的线程产物，`/root/.bb/thread-storage` 软链到这里 | 线程目录按 BB/线程状态处理 |
 | `/root/.bb` | BB 主库 `bb.db`、artifacts、插件状态 | 系统盘上的 BB 自有数据 | 不自动删；升级备份按 3.6 处理 |
 | `/data/artifacts`、`/data/backups`、`/data/bb-backups`、`/data/bb-archives` | 产物与备份 | 数据类，可能含唯一副本 | 不自动删；owner 决策 |
 | `/data/root-storage-20260912` | 2026-09-12 迁到数据盘的 13 个目录的剩余部分 | 早期系统盘只有 100 GiB 时的迁移目标 | 现存 `.acpx/sessions`、`.cursor`、`.local` 等会话/状态；不按日期清 |
 | `/data/root-migrated` | Cursor/BB 部署检查点等 | 同上 | 增长计量拆为 Cursor provider sessions 与 deployment checkpoints；Cursor SDK 会话按 14 天策略清理，BB 部署检查点按部署保留策略处理 |
-| `/data/system-tmp` | `/tmp` 的物理目录 | 数据盘承接临时写入 | 每天 06:30 按「Git 树与 tmp 清理」处理；见 3.5 |
+| `/data/system-tmp` | `/tmp` 的物理目录 | 数据盘承接临时写入 | 每天 06:30 按「Git 树清理」处理；见 3.5 |
 | `/data/ops`、`/data/output`、`/data/metrics`、`/data/tools` | 运维产物、任务输出、账本、不可变快照 | 运行证据与部署物 | 各自保留策略；不是通用缓存 |
 | `/data/itfs` | ITFS FUSE 缓存与运行数据 | 长期服务，承载 Codex CLI 与凭据 | 全部保留；见 storage-rules「已知来源指纹」 |
 | `/data/swapfile` | 停用的 16 GiB 数据盘 swap | 历史遗留，`swapoff` 会拖慢关机 | 待 owner 决策；当前不自动删 |
@@ -167,7 +167,7 @@ BB 数据与自动化形态。它不覆盖 Mole 产品自身的清理逻辑，�
   `q /tmp 0700 root root -`（age 列为 `-`）。原来的按文件 3 天删除曾把闲置 worktree 里
   已跟踪的文件删掉（32 个 `/tmp` worktree 中 7 个受损），遇到孤立 FIFO 还会卡死，
   导致 tmpfiles 清理停过 4 天 20 小时。
-- `/data/system-tmp` 与 `/var/tmp` 的顶层项由每天 06:30 的 `devcloud_sweep.py` 处理，见 3.5。
+- `/data/system-tmp` 与 `/var/tmp` 里的 Git 仓库由每天 06:30 的 `devcloud_sweep.py` 处理，见 3.5；非 Git 的东西不自动删，只在每日报告里列出。
 
 ### 3.3 Docker
 
@@ -219,13 +219,14 @@ lightspace 侧收窄；全机共享资源统一由本仓的 `go_cache_trim.py`�
   它不参与自动修剪。重下载成本和“删了还能再下”是两件事，只有 owner 批准的
   `go clean -modcache` 才动。
 
-### 3.5 Git 树与 tmp
+### 3.5 Git 树
 
-Git 树（clone 与 linked worktree）和两个 tmp 根由同一个脚本 `devcloud_sweep.py` 按一条规则处理：
-在用就保留；不在用的已合并树删除，未合并的提交到分支推回自己的 origin 后删除，没有 origin 的删除；
-tmp 里不在用的非 Git 项删除。判据只用 BB 线程、进程、3 天修改和 BB 项目源这几类在用证据，
-恢复性交给 Git 和 origin 本身证明。规则全文见
-[storage-rules「Git 树与 tmp 清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树与-tmp-清理)，
+Git 仓库（clone 与 linked worktree）由 `devcloud_sweep.py` 按 owner 2026-12-22 确认的流程逐个处理：
+14 天内有改动、有进程或对应 BB 线程有活动就不动（BB 只是辅助来源，没有 BB 也照常判断）；
+找不到主工作区的写进每日报告由 owner 决定；密钥先复制到主工作区 `.local`；已合并的删除；
+未合并的提交成 `devcloud-archive/` 分支推到 origin，推不上去或没有 origin 就写进主工作区本地分支，然后删除。
+不是 Git 仓库的目录不删；tmp 里的非 Git 东西只计量、列进每日报告。规则全文见
+[storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)，
 任务与部署见 [DEVCLOUD_AUTOMATION](DEVCLOUD_AUTOMATION.md)。
 
 ### 3.6 BB 环境与 BB 自有数据
@@ -233,7 +234,7 @@ tmp 里不在用的非 Git 项删除。判据只用 BB 线程、进程、3 天�
 - `/root/.bb` 在系统盘，放 `bb.db`（2026-11-14 约 12.7 GB）、artifacts、插件和部署检查点；
   `/root/.bb/thread-storage` 软链到 `/data/bb-data/thread-storage`，放线程产物和共享缓存。
   BB 自有数据（主库、artifacts）不在自动清理范围。
-- 存储清理器不删除 BB 环境；有未归档线程绑定的环境路径按「Git 树与 tmp 清理」视为在用。
+- 存储清理器不删除 BB 环境；对应 BB 线程 14 天内有活动或正在运行的环境路径按「Git 树清理」视为在用。
   BB 本身的环境生命周期仍由 BB 管理，不由存储清理器代管。
 - 升级备份：`/data/bb-data/thread-storage/<thread>/upgrade-*` 只有在新版本稳定、owner 同意、
   且 `who-uses` 无引用、最新 mtime 早于升级窗口时才删。2026-11-14 已删 0.47 的
@@ -251,7 +252,7 @@ tmp 里不在用的非 Git 项删除。判据只用 BB 线程、进程、3 天�
 - 2026-11-05 起存储自动化统一为一套；重叠的旧任务（每周系统盘复盘、每周 DB 巡检、
   独立清理检查、fork-maintenance 09:00 闲置工作区清理）已退役。systemd 定时器不并入这套
   体系，继续由生产端自己维护（见自动化文档）。
-- 锁竞争是正常状态：Docker 使用 fork-maintenance 的 `run.lock`，Git 树与 tmp 清理以 systemd 单元 `devcloud-sweep.service` 单实例运行，拿不到就静默
+- 锁竞争是正常状态：Docker 使用 fork-maintenance 的 `run.lock`，Git 树清理以 systemd 单元 `devcloud-sweep.service` 单实例运行，拿不到就静默
   跳过；跳过不等于清理有效，但也不创建诊断会话、不重试、不把锁竞争当故障。
 
 ## 4. 设计原则
@@ -318,8 +319,8 @@ tmp 里不在用的非 Git 项删除。判据只用 BB 线程、进程、3 天�
 | Docker 每小时均 skipped，缓存超过10GB | 与 repair-queue 同时抢锁，非阻塞立即跳过且 quiet 无输出，实际没有跑 prune | 等锁最多60秒；超时明确输出；execute 后复测10GB，超限/未测报警；不能把正常退出当成清理有效 | `docker_leftovers.py`；每日检查 |
 | BuildKit 14 天规则只回收 130 B | `until` 按 last-used，条目都在窗口内 | 这是正常结论；不为凑数放宽门槛或改用创建时间 | storage-rules「Docker」；`docker_leftovers.py` |
 | 旧标签镜像被误当“很久没用” | 镜像不记录 last-used，`Created` 不是使用时间 | 2026-11-28 改为旧提交/版本批次 >24h + 无引用；保留最新整批/固定别名/保护标签 | storage-rules「2026-11-28 owner 修订：带提交/版本标签的镜像按构建批次保留」；`docker_leftovers.py` |
-| 删 worktree 可能丢唯一 `.env` | `git status` 不显示 ignored 文件 | 改动或被忽略的文件里有凭据类文件名时不推也不删 | storage-rules「Git 树与 tmp 清理」 |
-| 删 worktree 后 BB 子线程无法继续对话 | BB 子线程绑定 worktree 目录；目录删除后 resume 请求全部失败 | 有未归档 BB 线程绑定即在用，不删 | storage-rules「Git 树与 tmp 清理」 |
+| 删 worktree 可能丢唯一 `.env` | `git status` 不显示 ignored 文件 | 新增、修改或被忽略的凭据类文件先复制到主工作区 `.local/devcloud-secrets/`，不进任何分支 | storage-rules「Git 树清理」 |
+| 删 worktree 后 BB 子线程无法继续对话 | BB 子线程绑定 worktree 目录；目录删除后 resume 请求全部失败 | 对应 BB 线程 14 天内有活动或正在运行即在用，不删；14 天没动静的推分支后删 | storage-rules「Git 树清理」 |
 | Codex 沙箱写不了 `~/.cache/go-build` | 可写根不含缓存目录（只有工作区、TMPDIR、Git 目录和 thread-storage） | 为当前 Codex home 配置标准缓存路径的 `writable_roots` | 本文件 3.1；`go_cache_trim.py`；BB `runtimeWorkspaceWriteRoots` |
 | 当前 pnpm 清不到旧版本 store | v3/v10/v11 是不同格式 | 按版本用 pnpm 9/10/12；显式共同根；版本不可得跳过 | storage-rules「pnpm store 每周日 05:30 owner prune」；`pnpm_store_prune.py` |
 | `npm exec vite` 被当成包安装阻塞 | 它不是 pnpm store 写入命令 | 只拦 pnpm 写 store 子命令；npm/npx/vite/pnpm run 不拦 | `pnpm_store_prune.py`；`test_pnpm_only_store_writers_block` |
@@ -328,7 +329,7 @@ tmp 里不在用的非 Git 项删除。判据只用 BB 线程、进程、3 天�
 | 硬链接/共享 inode 让逐目录求和失真 | pnpm/node_modules/缓存共享块 | 按同一文件系统 `df` 记回收；扫描时按 inode 去重 | storage-rules「盘点的计量与只读要求」 |
 | 只读 `git status` 刷新了 index，伪造“近期活动” | 默认会刷新 stat cache | `GIT_OPTIONAL_LOCKS=0` 或 `git --no-optional-locks` | storage-rules「盘点的计量与只读要求」；ledger 2026-11-03 |
 | 迁移缓存时 `who-uses` 发现 Chrome/Vite 持有引用 | 浏览器/前端服务映射了旧缓存文件 | 先串行 `who-uses`；有引用就停或重启；两次 rsync + 原子 mv；再复核 | 本文件 2.3 / 3.1；ledger 2026-11-14 |
-| BB 环境/线程列表只读到首页，漏掉未归档线程的保护 | BB 0.51 列表有默认页长 | 线程清单分页读全并核总数，读不全整轮中止 | storage-rules「Git 树与 tmp 清理」 |
+| BB 环境/线程列表只读到首页，漏掉未归档线程的保护 | BB 0.51 列表有默认页长 | 线程清单分页读全；BB 只作辅助来源，读不全时照常按 14 天改动和进程判断，不再整轮中止 | storage-rules「Git 树清理」 |
 | 系统盘扩容后仍按旧的 100 GiB 布局思考 | 控制台扩容与分区扩容是两步 | 每次先 `lsblk`/`df`；分区/文件系统都扩了才算 | 本文件 2.1；ledger 2026-10-10 |
 | 把 `/data/swapfile` 当活跃 swap | 它 2026-06-23 已停用，根 swap 是 `/swapfile` | `swapon --show`/fstab 证明；停用文件待 owner 决策，不自动删 | 本文件 2.1；ledger 2026-09-12 |
 | DB 卷看起来“没人用” | 容器已删但匿名卷仍含数据；`pg_snapshots` 不是备份 | 匿名卷按 1h/无引用/内容；命名/retained 不动；`pg_snapshots` 不作恢复证据 | storage-rules「数据库卷」；`docker_leftovers.py` |
@@ -337,11 +338,11 @@ tmp 里不在用的非 Git 项删除。判据只用 BB 线程、进程、3 天�
 | 管道超时却报成功 | `timeout du` 接管道后，rc 是最后一个命令的 0 | 每段单独记 rc；不完整扫描不参与总量 | `$devcloud-storage-upkeep`「找增长源」；本文件 2.4 |
 | 深度盘点把大目录报成 0 | 错误/超时路径返回 0 哨兵；小写 `kB` 没被解析 | 0 先重测并标 unknown；不拿 0 与 `df` 对账 | `bin/devcloud.py`；本文件 2.4 |
 | `/tmp` 在一个会话里 0 项，另一个会话 12 万项 | `/tmp` 是 bind，且可能有会话私有 tmpfs；`findmnt -T` 只显示最上层 | 用 `/proc/self/mountinfo` 还原真实挂载，测 bind 源，`who-uses` 传物理路径 | `who-uses`；ledger 2026-09-14/15 |
-| `/tmp/.X11-unix` 被第一次执行删掉 | 已绑定 socket 在 `/proc/fd` 只暴露 inode，路径探针证明不了“无人用” | tmp 系统会话项不动；不靠“无路径引用”证明 socket 可删 | storage-rules「Git 树与 tmp 清理」；ledger 2026-09-01 |
+| `/tmp/.X11-unix` 被第一次执行删掉 | 已绑定 socket 在 `/proc/fd` 只暴露 inode，路径探针证明不了“无人用” | tmp 系统会话项不动；不靠“无路径引用”证明 socket 可删 | storage-rules「Git 树清理」；ledger 2026-09-01 |
 | dangling 镜像漏数 7 个，删除前复查形同虚设 | `repo==<none>` 不是 dangling；`sha256:<hex>` 与裸 hex 比较永远不命中 | dangling 用 tag 判定；复查统一 ID 形式；查询失败 fail closed | `docker_leftovers.py`；ledger 2026-09-17 |
 | Docker 的 GB 与系统 GiB 对不上 | Docker 用十进制 GB，账本用 GiB；镜像/层还共享 | 分列 Docker 自报、对象实占、df 净变；不逐项相加 | storage-rules「Docker」；`docker_leftovers.py` |
 | 镜像年龄差 8 小时被误判到期 | 把 UTC `Z` 当本地时间解析 | 带时区解析；门限按绝对时间算，不按日期字符串 | `docker_leftovers.py`；ledger 2026-09-20 |
-| `git worktree list` 看不到 `/tmp` 的独立 clone | 它只枚举已登记 worktree，不枚举普通 clone | 两盘发现所有含 `.git` 的目录；不把登记清单当全部 | storage-rules「Git 树与 tmp 清理」 |
+| `git worktree list` 看不到 `/tmp` 的独立 clone | 它只枚举已登记 worktree，不枚举普通 clone | 两盘发现所有含 `.git` 的目录；不把登记清单当全部 | storage-rules「Git 树清理」 |
 | 配置写的路径与实际写入路径不同 | 配置是声明，运行时的 fd/cwd 才是事实 | 用 `/proc` fd/cwd、`du` 设备号和 `df` 证明实际落盘；不按配置路径删除 | `who-uses`；ledger 2026-10-04 gitcrawl |
 | 保留声明中的对象仍可能消失 | retained 是“不自动删”，不是监控；外部删除不会通知 | 每轮重新核对 retained ID；消失也要记录，不假定是自己的清理 | storage-rules「数据库卷」；ledger 2026-11-01 |
 | 同一目录不同轮次的“使用率”不可比 | 分母是否含 ext4 保留块不同；扩容后总量也变了 | 固定写 `used/total` 或 `used/(used+avail)`；跨扩容不直接比百分比 | 本文件 2.4 |

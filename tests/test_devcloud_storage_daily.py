@@ -78,8 +78,8 @@ def test_daily_sweep_check_reads_the_latest_execute_report(tmp_path, monkeypatch
     if case != 'missing':
         (tmp_path / f'devcloud-sweep-{stamp}.json').write_text(json.dumps(dict(
             mode='execute', started=stamp, complete=case != 'incomplete',
-            error='BB thread list incomplete: 1 listed, count says 2' if case == 'incomplete' else None,
-            summary={'removed delete: merged': {'items': 1, 'bytes': 10}}, pushed=[])))
+            error='/proc scan failed at /proc/1' if case == 'incomplete' else None,
+            summary={'removed delete: merged': {'items': 1, 'bytes': 10}}, archived=[])))
     (tmp_path / 'devcloud-sweep-29991231T000000Z.json').write_text(json.dumps(dict(mode='preview', started='x')))
     script = f'exec /bin/bash {snap}/devcloud_sweep_run.sh' + ('' if case == 'old-launcher' else ' --execute')
     task = {'show': {'execution': {'script': script}}, 'runs': []}
@@ -202,3 +202,22 @@ def test_bb_ci_probe_reports_only_workspace_entries_older_than_48_hours(tmp_path
     stamp = datetime.now().timestamp() - 49 * 3600
     os.utime(old, (stamp, stamp))
     assert daily.bb_ci_probe(tmp_path) == {'stale': str(old)}
+
+
+def test_daily_sweep_check_lists_trees_for_the_owner_and_tmp_size():
+    stamp = (NOW - timedelta(hours=1)).astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    decide = [{'path': '/data/system-tmp/lonely', 'bytes': 3 * daily.GIB, 'reason': 'no main workspace found'}]
+    tmp = {'items': 2, 'bytes': 5 * daily.GIB, 'top': [{'path': '/data/system-tmp/big', 'bytes': 4 * daily.GIB,
+                                                       'modified': '2026-12-01'}]}
+
+    def check(listed):
+        latest = dict(path='/x/report.json', started=stamp, complete=True, summary={}, archived=[], decide=listed, tmp=tmp)
+        c = daily.Check()
+        daily.check_git(c, {'git': {'snapshot': 'x', 'contract': True, 'latest': latest}}, NOW)
+        return c.issues
+    issues = check(decide)
+    [key] = [k for k in issues if k.startswith('8:git:decide:')]
+    assert '/data/system-tmp/lonely' in issues[key]['actual'] and '1 个' in issues[key]['actual']
+    assert '/data/system-tmp/big' in issues['8:git:tmp']['actual']
+    more = check(decide + [{'path': '/data/system-tmp/another', 'bytes': 1, 'reason': 'Git cannot read this tree'}])
+    assert [k for k in more if k.startswith('8:git:decide:')] != [key]  # a changed list is a new notice

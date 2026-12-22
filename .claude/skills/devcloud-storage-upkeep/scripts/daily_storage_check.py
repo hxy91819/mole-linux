@@ -5,6 +5,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import gzip
 import json
 import os
@@ -50,7 +51,7 @@ FEATURED = (*CACHE, 'bb:threads', 'bb:non-thread', '/data/code/opencraft',
             '/data/root-storage-20260912/root/.local/share/cursor-agent/versions',
             '/data/root-storage-20260912/root/.local/share/pnpm/store')
 NAMES = {1: '定时任务', 2: 'Go/Bazel 缓存', 4: 'tmpfiles',
-         5: '磁盘容量', 6: '增长计量', 8: 'Git 与 tmp 清理', 9: 'BB 原生存储'}
+         5: '磁盘容量', 6: '增长计量', 8: 'Git 清理', 9: 'BB 原生存储'}
 
 
 def read(path):
@@ -168,7 +169,8 @@ def sweep_probe(task, now):
         report = read(path)
         if report.get('mode') == 'execute':
             latest = {'path': str(path), **{k: report.get(k) for k in
-                      ('started', 'complete', 'error', 'summary', 'pushed', 'available_before', 'available_after')}}
+                      ('started', 'complete', 'error', 'summary', 'archived', 'decide', 'tmp', 'bb',
+                       'available_before', 'available_after')}}
             break
     return {'snapshot': str(snap), 'latest': latest,
             'contract': 'devcloud_sweep_run.sh --execute' in task['show']['execution']['script']}
@@ -592,7 +594,21 @@ def check_git(c, data, now):
     if now - started > timedelta(hours=26):
         c.issue(8, 'git:stale', '26 小时内有执行报告', latest['started'], f'cat {latest["path"]}')
     elif not latest['complete']:
-        c.issue(8, 'git:incomplete', '整轮完成（BB 清单与 /proc 可读）', latest['error'], f'cat {latest["path"]}')
+        c.issue(8, 'git:incomplete', '整轮完成（/proc 与发现可读）', latest['error'], f'cat {latest["path"]}')
+        return
+    decide = latest.get('decide') or []
+    if decide:
+        # Trees without a main workspace wait for the owner; a changed list is a new notice.
+        total = sum(row.get('bytes') or 0 for row in decide)
+        top = '；'.join(f"{row['path']}（{info_size(row.get('bytes') or 0)}，{row['reason']}）" for row in decide[:5])
+        digest = hashlib.sha256('\n'.join(sorted(row['path'] for row in decide)).encode()).hexdigest()[:12]
+        c.issue(8, f'git:decide:{digest}', '没有等你决定的 Git 仓库',
+                f'{len(decide)} 个，共 {info_size(total)}；最大的：{top}', f'cat {latest["path"]}', total)
+    tmp = latest.get('tmp') or {}
+    if tmp.get('items'):
+        top = '；'.join(f"{row['path']}（{info_size(row['bytes'])}，{row['modified']}）" for row in tmp['top'][:5])
+        c.issue(8, 'git:tmp', 'tmp 里非 Git 的东西只列出、不清理，等你决定',
+                f"{tmp['items']} 项，共 {info_size(tmp['bytes'])}；最大的：{top}", f'cat {latest["path"]}', tmp['bytes'])
 
 
 def assess(data, now):

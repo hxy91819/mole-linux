@@ -2,7 +2,7 @@
 
 适用主机：`/data` 挂载于 `/dev/vdb`、`/tmp` 是 `/data/system-tmp` 的 bind 别名的这台 Linux 开发机。首次核实于 2026-10-29；换机器或路径变化后先重新确认。
 
-**2026-11-04 起**：阈值与授权以 [存储规则](../.claude/skills/devcloud-patrol/references/storage-rules.md) 的「owner 2026-11-04 存储维护策略」一节为准（工具缓存、Docker 残留的当前门槛都在那里，Git 树与 /tmp 见「Git 树与 tmp 清理」，本手册不复述数字）；设计背景、布局和教训见 [存储设计](DEVCLOUD_STORAGE_DESIGN.md)；自动化现状见 [现行任务与复现](DEVCLOUD_AUTOMATION.md) 的「现行任务」表。
+**2026-11-04 起**：阈值与授权以 [存储规则](../.claude/skills/devcloud-patrol/references/storage-rules.md) 的「owner 2026-11-04 存储维护策略」一节为准（工具缓存、Docker 残留的当前门槛都在那里，Git 树与 /tmp 见「Git 树清理」，本手册不复述数字）；设计背景、布局和教训见 [存储设计](DEVCLOUD_STORAGE_DESIGN.md)；自动化现状见 [现行任务与复现](DEVCLOUD_AUTOMATION.md) 的「现行任务」表。
 
 这是**手工操作入口和故障排查手册**，不增加自动删除权限。对象规则以 [存储规则](../.claude/skills/devcloud-patrol/references/storage-rules.md) 为准；有单独保留声明的数据库、卷、备份继续保护。已授权范围按现有规则执行，不重复索取许可；未知对象先保留并查归属。
 
@@ -26,10 +26,10 @@ findmnt -T /tmp -o TARGET,SOURCE,FSTYPE,OPTIONS
 | 优先级 | 做什么 | 适用前提与收益 |
 | --- | --- | --- |
 | 1 | 查看 Docker owner 的缓存报告，按到期条件回收 | 不递归扫描 overlay2；构建缓存可能回收数 GiB，也可能正常返回 0B |
-| 2 | 清理已结束测试的专属生成物，再预演 Git 树与 tmp 清理（第 4 节） | 规则见 storage-rules「Git 树与 tmp 清理」 |
+| 2 | 清理已结束测试的专属生成物，再预演 Git 树清理（第 4 节） | 规则见 storage-rules「Git 树清理」 |
 | 3 | 检查 Go、npm、pnpm、Cargo 的专属缓存 | 公共开发缓存不自动清；确需手动清理，只能在确认没有进程在用时进行（见第 6 节） |
 | 4 | 对确认重复 pack 的闲置测试 Git 库做保留对象的压缩 | 历史上曾减少约 34.6 GiB；不会凭目录名删除整个 Git 库，当前未必还有收益 |
-| 5 | 预演 Git 树与 tmp 清理 | 每日 06:30 任务已覆盖执行（见第 8 节）；手动多用于预演 |
+| 5 | 预演 Git 树清理 | 每日 06:30 任务已覆盖执行（见第 8 节）；手动多用于预演 |
 
 执行一个动作后马上重新 `df -h /data`，空间够用就停止扩大范围。不能保证每次都有几十 GiB 到期可回收；满 3 天或运行状态检查不通过时，保留对象，不改成 `--days 0`。
 
@@ -39,7 +39,7 @@ findmnt -T /tmp -o TARGET,SOURCE,FSTYPE,OPTIONS
 
 | 路径 | 内容 | 处理方式 |
 | --- | --- | --- |
-| `/data/code/mono2-worktrees`、各项目 `.worktrees` | 源码、依赖、生成缓存及可能唯一的本地状态 | 由 Git 树与 tmp 清理处理（第 4 节）；不能整棵按日期删 |
+| `/data/code/mono2-worktrees`、各项目 `.worktrees` | 源码、依赖、生成缓存及可能唯一的本地状态 | 由 Git 树清理处理（第 4 节）；不能整棵按日期删 |
 | `/data/system-tmp` | 手动 worktree、每轮测试目录、缓存、日志 | 先定位具体 run；共享父目录持续有新运行，不代表每个旧子项都在用 |
 | `/data/cache-migrated`、`/data/.pnpm-store`、`/data/root-dev-cache` | 下载和构建缓存，也可能有混合工具状态 | 确认实际 owner 路径，再按工具支持的方式回收 |
 | `/data/cache-migrated/.cache/claude-ollama-bb-task/backup` | BB 发布切换的数据库回滚备份，含 `bb.db`、WAL/SHM 与旧配置 | 按备份保护整族；owner metadata 位于同任务 `state.json`，不按 cache 目录名或年龄清空 |
@@ -111,7 +111,7 @@ PY
 ## 4. Git 树：交给每日清理
 
 clone 与 linked worktree 由每天 06:30 的 `devcloud_sweep.py` 处理，规则见
-[storage-rules「Git 树与 tmp 清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树与-tmp-清理)。
+[storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)。
 紧急时先跑预演（命令见 [DEVCLOUD_AUTOMATION.md](DEVCLOUD_AUTOMATION.md) 第 1 节），看报告的 `summary`；需要提前执行时用同一 launcher
 `devcloud_sweep_run.sh --execute`，不手工删 Git 树。推送过的树从其 origin 的报告 `pushed[].branch` 分支恢复。
 
@@ -188,8 +188,8 @@ git -C "${reviewed_test_repo:?}" fsck --connectivity-only --no-dangling
 
 ## 8. 通用 tmp 清理
 
-`/data/system-tmp` 与 `/var/tmp` 的顶层项由每天 06:30 的 Git 树与 tmp 清理处理，规则见
-[storage-rules「Git 树与 tmp 清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树与-tmp-清理)；
+`/data/system-tmp` 与 `/var/tmp` 里的 Git 仓库由每天 06:30 的 Git 树清理处理；非 Git 的东西只计量、不自动删（owner 2026-12-22），每日报告列出，由 owner 决定。规则见
+[storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)；
 预演命令见 [DEVCLOUD_AUTOMATION.md](DEVCLOUD_AUTOMATION.md) 第 1 节。
 
 ## 9. 收尾和长期防复发

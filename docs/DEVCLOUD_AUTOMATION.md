@@ -18,7 +18,7 @@
 | 增长计量 | `auto_u4kos3to-di` | `0 7 * * *` | `/usr/bin/python3 -I <snap>/storage_growth_measure.py` | 900 秒 |
 
 均用 bash 启动脚本 exec 上述命令；OpenCraft 工作目录为 `/data/code/opencraft`，其余为 `/var/tmp`。水位只调用既有任务：/data 对应
-Docker（`auto_1ih1erjpbqo`）、Git 树与 tmp 清理（`auto_hukidoavox0`）和 pnpm（`auto_yfr5p14dvnc`），/ 对应 Go/Bazel 缓存修剪（`auto_vad6yvkpdeq`）与 Git 树与 tmp 清理；两盘同轮越线时 Git 树与 tmp 清理只派发一次。
+Docker（`auto_1ih1erjpbqo`）、Git 树清理（`auto_hukidoavox0`）和 pnpm（`auto_yfr5p14dvnc`），/ 对应 Go/Bazel 缓存修剪（`auto_vad6yvkpdeq`）与 Git 树清理；两盘同轮越线时 Git 树清理只派发一次。
 首次越线、warning 升到 danger 或两小时冷却结束仍照常派发。只通知该盘首次预警、
 danger 的每次派发、派发或运行查询失败、或较该盘上次通知的可用空间再少至少 20 GiB。
 其余 warning 照常派发但无输出、退出 0（BB 记 skipped silent tick）；运行中、锁忙本身不触发通知。
@@ -91,7 +91,7 @@ Docker 使用快照 `257c1f9f1f486bc3`，Go/Bazel 缓存修剪使用快照 `714a
 |---|---|---|---|---|---|
 | Docker 残留 | `auto_1ih1erjpbqo` | 每小时第 7 分 | `/var/tmp` | `${PY} -I <snap>/docker_leftovers.py --execute --quiet` | `skipped`，exit 0 |
 | Go/Bazel 缓存修剪 | `auto_vad6yvkpdeq` | 每小时第 37 分 | `/var/tmp` | `${PY} -I <snap>/go_cache_trim.py --execute --quiet` | Go 旧缓存与失效 Bazel output base；`skipped`，exit 0 |
-| Git 树与 tmp 清理 | `auto_hukidoavox0` | 每天 06:30 | `/var/tmp` | `exec /bin/bash <snap>/devcloud_sweep_run.sh --execute` | 输出启动回执；结果以报告为准（见下文） |
+| Git 树清理 | `auto_hukidoavox0` | 每天 06:30 | `/var/tmp` | `exec /bin/bash <snap>/devcloud_sweep_run.sh --execute` | 输出启动回执；结果以报告为准（见下文） |
 | 旧 tmp 独立 clone | `auto_3jiqtmzreq8` | 已停用 | `/var/tmp` | 空操作 | enabled=false |
 | pnpm store prune | `auto_yfr5p14dvnc` | 周日 05:30 | `/data/code/mole-linux` | `${PY} -I <store-snap>/pnpm_store_prune.py --execute --quiet` | `skipped`，exit 0 |
 
@@ -150,7 +150,7 @@ SDK 升级时先用隔离 SQLite 副本核对删除边界，再更新运行时�
 日检按 `run_id` 对应定时记录。候选占用、实际删除字节和文件系统可用空间变化分别记录。
 首轮人工预演与执行使用同一目录下的 `initial-preview.json`、`initial-execution.json`。
 
-脚本任务超时：Docker/Go 600 秒，pnpm 900 秒（发现只访问常见 store 根和一层项目 store，不再全盘 find；删除前仍核物理布局及挂载）。Git 树与 tmp 清理的 BB 超时 120 秒（只启动 systemd 单元），单元上限 10800 秒。`--quiet` 只表示“没有实际
+脚本任务超时：Docker/Go 600 秒，pnpm 900 秒（发现只访问常见 store 根和一层项目 store，不再全盘 find；删除前仍核物理布局及挂载）。Git 树清理的 BB 超时 120 秒（只启动 systemd 单元），单元上限 10800 秒。`--quiet` 只表示“没有实际
 清理且命令没有失败时保持安静”，BB 把它记为 `skipped`；`skipped` 不是失败。
 
 每日检查 `auto_5gacevqssoe` 在每天 07:30（Asia/Shanghai）从独立不可变快照
@@ -173,23 +173,26 @@ BB owner 盘点任务 `auto_ziaxnfa6kx4` 每天 05:45（Asia/Shanghai），调�
 | remove-orphans | `usage` 只给孤儿数量和字节 | 无精确路径计划；会重新查归属，且可停止 cwd 在候选内的进程，暂不自动执行 |
 | remove-dev-instances | `developerStorage.entries` 的 missing、非 current 条目 | 复核 checkout 不存在、无进程引用 cwd/exe/argv、无活 PID 或监听端口，才逐项调用 `--instance`；未知来源保留，不使用批量模式 |
 | retry-worktree-cleanup | `leftoverWorktrees` 可列已测残留 | 无 dry-run；执行实时选退休环境，可能包含扫描未测的对象，不以列表当完整计划 |
-| remove-external-worktrees | `externalWorktrees` | 现有 BB 判断无活进程 cwd、24 小时或实时远端恢复证明，扫描只覆盖 BB 项目源；不用于自动清理，Git 树按 storage-rules「Git 树与 tmp 清理」 |
+| remove-external-worktrees | `externalWorktrees` | 现有 BB 判断无活进程 cwd、24 小时或实时远端恢复证明，扫描只覆盖 BB 项目源；不用于自动清理，Git 树按 storage-rules「Git 树清理」 |
 
 盘点结束后，同一任务执行 `bb_upgrade_retention.py`（最多 75 秒内开始逐项删除）。它按修改时间留最新 BB 升级备份，按运行进程、CLI 和成功 cutover 回执留运行包与回滚包。删前核对 cwd、exe、打开文件、挂载和路径身份；无证据或仍被使用时跳过。去掉 `--execute` 同时预演此步骤；逐项路径、`du` 字节和结果在 `upgrade_retention`，日检第 9 项检查执行报告与跳过原因。
 
-Git 树与 tmp 清理 `auto_hukidoavox0` 每天 06:30（Asia/Shanghai），BB 超时 120000 毫秒，保存脚本为
+Git 树清理 `auto_hukidoavox0` 每天 06:30（Asia/Shanghai），BB 超时 120000 毫秒，保存脚本为
 `exec /bin/bash /data/tools/devcloud-storage-upkeep/releases/<hash>/devcloud_sweep_run.sh --execute`。
 launcher 先用 `git_tree_sweep_bb_cli.py` 解析 `BB_CLI`（BB 注入优先，缺省由运行中 bb-dev-server 推导，不用 PATH 的 bb），
 再以 `systemd-run --unit=devcloud-sweep.service` 启动 `/usr/bin/python3 -I devcloud_sweep.py --execute`
 （`WorkingDirectory=/`、`RuntimeMaxSec=10800`）；单元仍在运行时本次跳过。BB 的 succeeded 只表示已启动。
-规则见 [storage-rules「Git 树与 tmp 清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树与-tmp-清理)。
+规则见 [storage-rules「Git 树清理」](../.claude/skills/devcloud-patrol/references/storage-rules.md#git-树清理)。
 
 报告写 `~/.local/state/devcloud-storage-upkeep/devcloud-sweep-<UTC>.json`：`mode`、`complete`、`error`、
-`summary`（按结果、动作和原因分桶的数量与字节）、`push_destinations`（推送去向：主机/仓库的项数与字节，URL 去掉凭据）、`pushed`（路径、origin、分支、SHA）、两盘前后可用字节；
-执行时同名 `.jsonl` 逐项记录结果。退出码 3 表示本轮中止（BB 清单或 `/proc` 读不全），没有删除任何东西。
-推送的树从其 origin 的 `devcloud-archive/<日期>/<目录名>` 分支恢复。
+`bb`（BB 证据状态：complete/partial/unavailable，只作辅助）、`summary`（按结果、动作和原因分桶的数量与字节）、
+`archive_destinations`（未合并树的去向：origin 主机/仓库，或主工作区本地分支；URL 去掉凭据）、
+`archived`（路径、存放位置、分支、SHA、推送失败原因）、`decide`（找不到主工作区、等 owner 决定的仓库）、
+`tmp`（tmp 非 Git 项的项数、总量和最大 20 项，只计量不删）、两盘前后可用字节；
+执行时同名 `.jsonl` 逐项记录结果（含 `secrets_saved` 密钥副本目录）。退出码 3 表示本轮中止（`/proc` 或发现读不全），没有删除任何东西。
+已删的树从 `devcloud-archive/<日期>/<目录名>` 分支恢复：在 origin，或在主工作区（报告 `stored` 字段）；密钥副本在主工作区 `.local/devcloud-secrets/<日期>/<目录名>/`。
 每日检查第 1 项核保存脚本含 `devcloud_sweep_run.sh --execute`；第 8 项读最新执行报告，
-没有、早于 26 小时或 `complete=false` 即报。
+没有、早于 26 小时或 `complete=false` 即报；另报 `decide` 列表（列表变化即重新通知）和 tmp 非 Git 项总量（增长 20 GiB 重新通知）。
 
 预演用相同环境（root）去掉 `--execute`，可加 `--state-dir <dir>` 把报告写到别处：
 
@@ -209,7 +212,7 @@ BB 会话保留策略只读核对 `bb storage retention`：`archiveAfterDays=30`
 
 ## 2. 不可变快照与发布
 
-仓库改动不会自动进入任务。Git 树与 tmp 清理使用独立快照 `<hash>`，包含 `devcloud_sweep.py`、
+仓库改动不会自动进入任务。Git 树清理使用独立快照 `<hash>`，包含 `devcloud_sweep.py`、
 `devcloud_sweep_run.sh`、`git_tree_sweep_bb_cli.py` 和 `manifest.json`。
 
 1. 各文件记 sha256 与 mode，manifest 稳定 JSON 加换行，目录名取 manifest 哈希前 16 位，文件 0444、目录 0555；
@@ -294,13 +297,13 @@ writable_roots = ["/root/.cache/go-build", "/root/.cache/golangci-lint"]
    `journald`；迁移已有 Docker 数据要在停写窗口做，不要热搬。
 4. **工具链**：Python 3.12.12、Node 24.22.1（pnpm 12）、Go；路径以本机实际安装为准。
 5. **共享缓存**：按第 6 节建标准目录、配置 Codex 可写根并验证。
-6. **快照**：按第 2 节分别部署 Git 树与 tmp 清理及其他 storage-upkeep 快照，复算 manifest、
+6. **快照**：按第 2 节分别部署 Git 树清理及其他 storage-upkeep 快照，复算 manifest、
    设 `0444/0555`、跑 `--help` 和预演。
 7. **crontab**：按第 3 节确认没有存储维护条目；`crontab -l` 回读。
 8. **tmpfiles**：按第 4 节写 `/etc/tmpfiles.d/tmp.conf`；`systemd-tmpfiles --cat-config` 回读。
 9. **BB 任务**：按第 1 节创建/更新现行启用脚本任务和每日存储检查，并停用旧 tmp clone 任务；时区 `Asia/Shanghai`；
    回读 ID、cron、工作目录、命令、enabled。每日检查见 [检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
-10. **验证**：先手动跑各入口的默认预演；Git 树与 tmp 清理看过预演报告再开启执行，其他已授权任务验证 exit 0 / skipped；
+10. **验证**：先手动跑各入口的默认预演；Git 树清理看过预演报告再开启执行，其他已授权任务验证 exit 0 / skipped；
     跑一次 DSH 检查（`manual` 不算周期）；确认两盘可用 ≥150 GiB、共享缓存可写、
     最新 devcloud-sweep 执行报告 `complete=true`、tmpfiles 的 `/tmp` 年龄为 `-`。
 
