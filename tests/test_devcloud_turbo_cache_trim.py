@@ -11,7 +11,7 @@ trim = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(trim)
 
 
-def entry(root, key='0123456789abcdef'):
+def entry(root, key='a' * 16):
     paths = [root / (key + suffix) for suffix in ('.tar.zst', '-manifest.json', '-meta.json')]
     old = time.time() - 31 * 86400
     for path in paths:
