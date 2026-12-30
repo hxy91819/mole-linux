@@ -151,6 +151,11 @@ fork或者我的个人项目，推送上去，以分支形式存在不就行了�
 - **匿名测试 DB 卷满 1 小时即清**：无任何容器引用、名称为 64 位十六进制且只带
   `com.docker.volume.anonymous` 标签、内容是 MySQL/PostgreSQL 数据目录或为空，创建满 1 小时即
   `docker volume rm <id>`。容器已删的匿名卷没有任何程序还能挂回去；命名卷、compose 卷与 retained 登记照旧。
+- **BB Turbo 构建缓存**（owner 2026-12-30）：每天 02:20 仅扫描系统盘 `/root/.cache/bb-turbo` 顶层。
+  BB 的 `scripts/run-resource-isolated` 默认在这里缓存构建输出，未命中时 Turbo 重跑对应任务。
+  同一 16 位小写十六进制键的 `.tar.zst`、`-meta.json`、`-manifest.json` 全为单链接普通文件，
+  三者访问和修改时间均超过 30 天才整组删除。扫描前及每组执行前查 Turbo 进程，活跃即停止，探测失败报错。
+  复查文件身份和时间，变化或不完整就保留。预演及执行记录组数和已分配字节。独立的 `bb-ci` 不动。
 - **npm 下载缓存 14 天没用就清**（用户 2026-12-22）：`npm_cache_trim.py` 每天 02:30 删 `/root/.npm/_cacache` 里访问和修改时间都超过 14 天的下载内容。指向它们的索引先删：只删内容时 `npm pack` 会报错，两者都没有时 npm 自己重新下载。`_npx` 不动。
 - **pnpm store 每周日 05:30 owner prune**：2026-11-21 扩至本机发现的所有根。枚举 PATH、
   NVM、pnpm 自管理工具目录和 Corepack 已下载的 pnpm，分别在任务目录、HOME 和中立目录运行 `store path`；

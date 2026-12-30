@@ -85,12 +85,13 @@ python3 -m pytest tests/test_devcloud_storage_upkeep.py -q
 维护脚本任务都属于 project `proj_8d3wrcajxn`，时区 `Asia/Shanghai`。
 它们跑的是 `/data/tools/devcloud-storage-upkeep/releases/<sha16>/` 下的不可变副本，
 不是仓库工作区。`<sha16>` 是 `manifest.json` 规范化内容 sha256 的前 16 位；
-Docker 使用快照 `b94259d7993d9d09`，旧产物使用快照 `77b0c7fdec0d9b60`，Go/Bazel 缓存修剪使用快照 `714a8d80278f17b8`；pnpm 使用 `4f952f28a61f2c59`。
+Docker 使用快照 `b94259d7993d9d09`，旧产物使用快照 `77b0c7fdec0d9b60`，Go/Bazel 缓存修剪使用快照 `714a8d80278f17b8`；pnpm 使用 `4f952f28a61f2c59`。 BB Turbo 使用 `6a3e143af6c51d66`，超时 600 秒。
 
 | 任务 | ID | 时间 | 工作目录 | 命令 | 无动作时 |
 |---|---|---|---|---|---|
 | Docker 残留 | `auto_1ih1erjpbqo` | 每小时第 7 分 | `/var/tmp` | `${PY} -I <snap>/docker_leftovers.py --execute --quiet` | `skipped`，exit 0 |
 | Go/Bazel 缓存修剪 | `auto_vad6yvkpdeq` | 每小时第 37 分 | `/var/tmp` | `${PY} -I <snap>/go_cache_trim.py --execute --quiet` | Go 旧缓存与失效 Bazel output base；`skipped`，exit 0 |
+| BB Turbo 缓存修剪 | `auto_kvzl_osgotu` | 每天 02:20 | `/var/tmp` | `/usr/bin/python3 -I <snap>/turbo_cache_trim.py --execute` | 输出 JSON，0 组或跳过原因。仅清理全组超过 30 天未读写的缓存 |
 | npm 缓存修剪 | `auto__ohu8t7rafm` | 每天 02:30 | `/var/tmp` | `/usr/bin/python3 -I <snap>/npm_cache_trim.py --execute` | 删 14 天没用过的下载内容 |
 | 旧测试产物和旧 DSH 版本 | `auto_wflhafoj6ho` | 每天 02:45 | `/var/tmp` | `/usr/bin/python3 -I <snap>/old_outputs_trim.py --execute` | 无输出，`skipped` |
 | Git 树清理 | `auto_hukidoavox0` | 每天 03:00 | `/var/tmp` | `exec /bin/bash <snap>/devcloud_sweep_run.sh --execute` | 输出启动回执；结果以报告为准（见下文） |
@@ -156,7 +157,7 @@ SDK 升级时先用隔离 SQLite 副本核对删除边界，再更新运行时�
 清理且命令没有失败时保持安静”，BB 把它记为 `skipped`；`skipped` 不是失败。
 
 每日检查 `auto_5gacevqssoe` 在每天 07:30（Asia/Shanghai）从独立不可变快照
-`8866a7d7bb7e3e45`（上一版 `46c2960d7a71779d`）运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
+`d789a01fba54465d`（上一版 `0cf22ef6c2ec34ee`）运行 `daily_storage_check.py`（BB 上限 900 秒，cwd=/var/tmp），规则见 [每日检查清单](DEVCLOUD_DAILY_CHECK_PROMPT.md)。
 先用 `--preview` 验证只读采集并回放历史证据，再更新保存脚本、读回模式、启用状态、时间、工作目录和入口。
 全符合或只剩重复异常时保持空输出；新增或明显恶化的异常合并通知 DSH 报告线程 `thr_fzszc4xf2h`（只报告、不处理；用户 2026-12-21 起替代协调线程）。原 prompt 同步脚本与 pre-commit 的 BB 检查已下线。
 

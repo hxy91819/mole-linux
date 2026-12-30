@@ -36,6 +36,7 @@ TASKS = {
     'cursor': ('auto_uj15re2dgsw', 1500, 600, 1),
     'growth': ('auto_u4kos3to-di', 1500, 900, 1),
     'native': ('auto_ziaxnfa6kx4', 1500, None, 9),
+    'turbo': ('auto_kvzl_osgotu', 1500, 600, 1),
     'npm': ('auto__ohu8t7rafm', 1500, None, 1),
     'outputs': ('auto_wflhafoj6ho', 1500, None, 1),
 }
@@ -686,6 +687,7 @@ TASK_LABELS = {'docker': 'Docker 清理', 'git': 'Git 清理', 'growth': '增长
                'cursor': 'Cursor 会话清理', 'cursor-update': 'Cursor CLI 更新',
                'opencraft': 'OpenCraft 修剪', 'pnpm': 'pnpm 清理', 'go': 'Go/Bazel 清理',
                'brake': '水位刹车', 'native': 'BB 原生清理', 'npm': 'npm 缓存修剪',
+               'turbo': 'BB Turbo 缓存修剪',
                'outputs': '旧产物清理', 'owner': '等你决定', 'retired': '旧 tmp clone 任务'}
 FIELD_LABELS = {
     'path': '路径', 'root': '路径', 'stage': '阶段', 'report': '报告', 'invocation': '执行编号',
